@@ -156356,6 +156356,29 @@ initStudyBoardDrawing(studyWrapper, studyBoardEl, studyDrawLayer);
 
 
 function onStudyDrop(source, target) {
+  if (!studyChess) return "snapback";
+
+  const p = studyChess.get(source);
+  const isPromo =
+    p &&
+    p.type === "p" &&
+    (
+      (p.color === "w" && target[1] === "8") ||
+      (p.color === "b" && target[1] === "1")
+    );
+
+  if (isPromo) {
+    const test = new Chess(studyChess.fen());
+    if (!test.move({ from: source, to: target, promotion: "q" })) return "snapback";
+
+    studyOpenPromotionModal(source, target);
+    return "snapback";
+  }
+
+  return onStudyDropCore(source, target);
+}
+
+function onStudyDropCore(source, target, promoChoice) {
  // ==========================================
 // 🎯 TRAINER MODE MOVE CHECK (DELAYED)
 // ==========================================
@@ -156365,7 +156388,7 @@ if (openingTrainerEnabled && trainerNode) {
   const attemptedMove = {
     from: source,
     to: target,
-    promotion: "q"
+    promotion: promoChoice || "q"
   };
 
   const correctMove = trainerNode.children?.[0];
@@ -156541,8 +156564,11 @@ trainerMistakes++;
     );
 
   if (isPromotion) {
+    const test = new Chess(studyChess.fen());
+    if (!test.move({ from: source, to: target, promotion: "q" })) return "snapback";
+
     studyOpenPromotionModal(source, target);
-    return;
+    return "snapback";
   }
 
   const move = studyChess.move({
@@ -156649,16 +156675,15 @@ document.dispatchEvent(new Event("studyBoardFlipped"));
 
 let studyPromoPending = null;
 
-// Hook modal buttons without touching live match logic
+// Hook ONLY the 4 piece buttons (not the ✕ cancel button)
 (function hookStudyPromotionButtons() {
   const modal = document.getElementById("mpPromoModal");
   if (!modal) return;
 
-  modal.querySelectorAll("button").forEach(btn => {
-    btn.addEventListener("click", e => {
+  modal.querySelectorAll("button:not(.mp-promo-cancel)").forEach(btn => {
+    btn.addEventListener("click", () => {
       if (!studyPromoPending) return;
-      e.stopPropagation();
-      studyCompletePromotion(btn.textContent);
+      studyCompletePromotion(btn.textContent.trim());
     });
   });
 })();
@@ -156673,6 +156698,14 @@ function studyClosePromotionModal() {
   studyPromoPending = null;
 }
 
+// Cancel promotion: close modal and put the board back as it was
+function studyCancelPromotion() {
+  studyClosePromotionModal();
+  if (studyBoard && studyChess) {
+    studyBoard.position(studyChess.fen(), false);
+  }
+}
+
 function studyCompletePromotion(pieceSymbol) {
   if (!studyPromoPending) return;
 
@@ -156683,10 +156716,20 @@ function studyCompletePromotion(pieceSymbol) {
     "♘": "n"
   };
 
-  const promo = map[pieceSymbol] || "q";
+  const promo = map[pieceSymbol];
+  if (!promo) return;               // unknown button: do nothing (no silent queen)
+
   const { source, target } = studyPromoPending;
 
   studyClosePromotionModal();
+
+  // Trainer mode: run the trainer check with the chosen piece
+  if (openingTrainerEnabled && trainerNode) {
+    onStudyDropCore(source, target, promo);
+    studyBoard.position(studyChess.fen(), false);   // show the promoted piece
+    return;
+  }
+
   studyFinishMove(source, target, promo);
 }
 
@@ -156698,13 +156741,14 @@ function studyFinishMove(source, target, promotion) {
   });
 
   if (!move) {
-  
+
     studyBoard.position(studyChess.fen(), false);
     // 🧠 ENGINE HOOK
     if (studyEngineEnabled) analyzeStudyPosition();
     return;
   }
-    // 🔊 PROMOTION MOVE SOUND
+
+  // 🔊 PROMOTION MOVE SOUND
   if (move.flags.includes("k") || move.flags.includes("q")) {
     playSound("castle");
 
@@ -156720,13 +156764,12 @@ function studyFinishMove(source, target, promotion) {
     playSound("check");
   }
 
-
   // =========================================
-// 🔥 ADD TO STUDY TREE (PROMOTION FIX)
-// =========================================
-addStudyMoveToTree(move);
-renderStudyNotationTree();
-showStudyMoveMarker(studyCurrentNode);
+  // 🔥 ADD TO STUDY TREE (PROMOTION FIX)
+  // =========================================
+  addStudyMoveToTree(move);
+  renderStudyNotationTree();
+  showStudyMoveMarker(studyCurrentNode);
 
   // 🔑 absolute move index
   const absoluteIndex =
@@ -156747,16 +156790,17 @@ showStudyMoveMarker(studyCurrentNode);
   );
 
   studyBoard.position(studyChess.fen(), false);
+
   // 🔶 highlight promotion move
-setTimeout(() => {
-  highlightLastMove(move.from, move.to, "studyBoard");
-}, 10);
+  setTimeout(() => {
+    highlightLastMove(move.from, move.to, "studyBoard");
+  }, 10);
+
   // 🧠 ENGINE HOOK
   if (studyEngineEnabled) analyzeStudyPosition();
 
   console.log("♟️ Study promotion:", move.san);
 }
-
 
 
 /* =====================================================
@@ -182601,6 +182645,7 @@ async function mpAfterMove() {
 
 
 function showMpPromotion() {
+studyPromoPending = null;     // 👈 NEW
   document.getElementById('mpPromoModal')
     .classList.remove('hidden');
 }
@@ -182650,6 +182695,16 @@ window.mpCompletePromotion = function(piece) {
   mpAfterMove()
 }
 window.mpCancelPromotion = function () {
+  // 👇 NEW: if the modal was opened by the Study board, cancel that instead
+  if (studyPromoPending) {
+    studyCancelPromotion()
+    return
+  }
+    // 👇 NEW: if the modal was opened by the Puzzle Trainer, cancel that instead
+  if (trainerPromoPending) {
+    trainerCancelPromotion()
+    return
+  }
   document.getElementById('mpPromoModal').classList.add('hidden')
 
   mpPendingPromotion = null
@@ -220520,10 +220575,15 @@ function handleTrainerMove(source, target) {
     piece.type === "p" &&
     (target[1] === "8" || target[1] === "1")
   ) {
+    // illegal pawn move -> just snap back, no modal
+    const test = new Chess(trainerChess.fen());
+    if (!test.move({ from: source, to: target, promotion: "q" })) return "snapback";
+
+    studyPromoPending = null;                      // clear the other system
     trainerPromoPending = { source, target };
     document.getElementById("mpPromoModal")
       ?.classList.remove("hidden");
-    return;
+    return "snapback";                             // pawn stays on its old square
   }
 
   const move = trainerChess.move({
@@ -220592,6 +220652,14 @@ highlightLastMove(move.from, move.to, "trainerBoard");
   return true;
 }
 
+function trainerCancelPromotion() {
+  trainerPromoPending = null;
+  document.getElementById("mpPromoModal")?.classList.add("hidden");
+  if (trainerBoard && trainerChess) {
+    trainerBoard.position(trainerChess.fen(), false);
+  }
+}
+
 function trainerCompletePromotion(pieceSymbol) {
 
   if (!trainerPromoPending) return;
@@ -220603,7 +220671,8 @@ function trainerCompletePromotion(pieceSymbol) {
     "♘": "n"
   };
 
-  const promo = map[pieceSymbol] || "q";
+  const promo = map[pieceSymbol];
+  if (!promo) return;
   const { source, target } = trainerPromoPending;
 
   trainerPromoPending = null;
@@ -220621,6 +220690,12 @@ function trainerCompletePromotion(pieceSymbol) {
     trainerBoard.position(trainerChess.fen(), false);
     return;
   }
+
+    // 👇 ADD THE LOG HERE
+  console.log("🧩 trainer promo", {
+    played: move.from + move.to + (move.promotion || ""),
+    expected: trainerSolutionMoves[trainerMoveIndex]
+  });
 
   const playedUci =
     move.from + move.to + (move.promotion ? move.promotion : "");
@@ -221194,11 +221269,10 @@ function hideFireBanner() {
   const modal = document.getElementById("mpPromoModal");
   if (!modal) return;
 
-  modal.querySelectorAll("button").forEach(btn => {
-    btn.addEventListener("click", e => {
+  modal.querySelectorAll("button:not(.mp-promo-cancel)").forEach(btn => {
+    btn.addEventListener("click", () => {
       if (!trainerPromoPending) return;
-      e.stopPropagation();
-      trainerCompletePromotion(btn.textContent);
+      trainerCompletePromotion(btn.textContent.trim());
     });
   });
 })();
