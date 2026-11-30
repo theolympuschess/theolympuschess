@@ -129697,6 +129697,8 @@ document.getElementById("studyEngineToggle").onclick = () => {
     initStudyEngine();
     analyzeStudyPosition();
   } else {
+    clearTimeout(studyTbRetryTimer);
+    if (studyCloudAbort) { try { studyCloudAbort.abort(); } catch (e) {} studyCloudAbort = null; }
     studyEngine.postMessage("stop");
     document.getElementById("studyPVLines").innerHTML = "";
     document.getElementById("studyEval").textContent = "--";
@@ -160237,6 +160239,27 @@ function analyzeStudyPosition() {
       if (generation !== studyEngineGeneration || !studyEngineEnabled) return;
       startStudyCloudEval(fen);
     });
+
+    // Some Study imports/navigation paths finish synchronizing studyChess just
+    // after the engine toggle. Re-probe the CURRENT eligible position once the
+    // first render settles, without waiting for a played move. This retry is
+    // cancelled/replaced on every new position and never restarts Stockfish.
+    clearTimeout(studyTbRetryTimer);
+    if (studyCfg.tablebase && sfxCanTablebase(fen)) {
+      studyTbRetryTimer = setTimeout(() => {
+        if (!studyEngineEnabled || generation !== studyEngineGeneration || !studyChess) return;
+        let currentFen = null;
+        try { currentFen = studyChess.fen(); } catch (e) {}
+        if (!currentFen || !sfxCanTablebase(currentFen)) return;
+        // If the imported Study position finished syncing after the first
+        // request, restart the normal engine pipeline for that exact FEN.
+        if (currentFen !== fen) { analyzeStudyPosition(); return; }
+        if (studyCloud && studyCloud.src === "tb" && sfxTbKey(studyCloud.fen) === sfxTbKey(currentFen)) return;
+        startStudyCloudEval(currentFen);
+      }, 650);
+    }
+  } else {
+    clearTimeout(studyTbRetryTimer);
   }
 
   // =====================================================
@@ -160514,10 +160537,16 @@ const SFX_CLOUD_MAX_LINES = 5;       // cloud-eval serves up to 5 lines
 const SFX_COOLDOWN_MS = 60000;       // after HTTP 429 Lichess asks for a full minute
 
 const sfxMem = new Map();            // key -> record (read-through memory layer)
-const sfxSession = new Map();        // "key|lines" -> record (network hits, always on)
-const sfxMissMemo = new Set();       // "key|lines" confirmed "not in cloud"
+const sfxSession = new Map();        // "position|lines" -> recent Lichess cloud result
+const sfxTbSession = new Map();      // exact tablebase position key -> Syzygy result
+const sfxMissMemo = new Map();       // "position|lines" -> time of last confirmed cloud miss
+const sfxPutQueues = new Map();      // serialize writes per position; cloud can never lose a race to local
 let sfxDb = null, sfxOpening = null, sfxBroken = false, sfxPuts = 0;
-let sfxCooldownUntil = 0;
+let sfxCloudCooldownUntil = 0;
+let sfxTbCooldownUntil = 0;
+const SFX_CLOUD_MISS_TTL_MS = 30000;      // retry a previous miss; a cloud entry may appear later
+const SFX_CLOUD_SESSION_TTL_MS = 120000;  // refresh cached cloud data periodically
+const SFX_FETCH_TIMEOUT_MS = 5000;        // a slow remote lookup must not hold up local fallback forever
 
 function sfxGoCommand(timeSec) {
   return timeSec > 60 ? "go infinite" : "go movetime " + (timeSec * 1000);
@@ -160525,8 +160554,35 @@ function sfxGoCommand(timeSec) {
 function sfxTimeLabel(timeSec) {
   return timeSec > 60 ? "∞" : timeSec + "s";
 }
+// chess.js writes an en-passant square after EVERY double pawn push, even when no
+// pawn can capture. Lichess (cloud-eval) only keeps it when a capture is possible, so the
+// raw FEN missed the cloud for most positions. Canonical form: drop a useless ep square.
+function sfxNormFen(fen) {
+  const p = String(fen || "").trim().split(/\s+/);
+  if (p.length < 4) return String(fen || "").trim();
+  if (p[3] !== "-") {
+    let keep = false;
+    try {
+      const ep = p[3], file = ep.charCodeAt(0) - 97, white = p[1] === "w";
+      const rows = p[0].split("/");                         // rows[0] = rank 8
+      const rowIdx = white ? 3 : 4;                         // rank 5 (white) / rank 4 (black)
+      const pawn = white ? "P" : "p";
+      const expand = (r) => r.replace(/\d/g, (d) => " ".repeat(+d));
+      const row = expand(rows[rowIdx] || "");
+      if ((file > 0 && row[file - 1] === pawn) || (file < 7 && row[file + 1] === pawn)) keep = true;
+    } catch (e) { keep = true; }
+    if (!keep) p[3] = "-";
+  }
+  return p.join(" ");
+}
 function sfxKey(fen) {
-  return String(fen).split(" ").slice(0, 4).join(" ");
+  // Cloud evaluations and ordinary engine evaluations are position-based.
+  return sfxNormFen(fen).split(/\s+/).slice(0, 4).join(" ");
+}
+function sfxTbKey(fen) {
+  // Syzygy's 50-move-rule result depends on the halfmove clock (FEN field 5).
+  // Keep it separate so a TB result at halfmove 0 is never reused at halfmove 99.
+  return String(fen).trim().split(/\s+/).slice(0, 5).join(" ") + "|tb";
 }
 
 function sfxOpen() {
@@ -160551,8 +160607,7 @@ function sfxOpen() {
   return sfxOpening;
 }
 
-async function sfxCacheGet(fen) {
-  const k = sfxKey(fen);
+async function sfxCacheGetByKey(k) {
   if (sfxMem.has(k)) return sfxMem.get(k);
   const db = await sfxOpen();
   if (!db) return null;
@@ -160560,7 +160615,10 @@ async function sfxCacheGet(fen) {
     try {
       const rq = db.transaction(SFX_STORE, "readonly").objectStore(SFX_STORE).get(k);
       rq.onsuccess = () => {
-        if (rq.result) { sfxMem.set(k, rq.result); if (sfxMem.size > 5000) sfxMem.delete(sfxMem.keys().next().value); }
+        if (rq.result) {
+          sfxMem.set(k, rq.result);
+          if (sfxMem.size > 5000) sfxMem.delete(sfxMem.keys().next().value);
+        }
         resolve(rq.result || null);
       };
       rq.onerror = () => resolve(null);
@@ -160568,18 +160626,68 @@ async function sfxCacheGet(fen) {
   });
 }
 
-// keeps the deeper evaluation (or the one with more lines at similar depth)
+async function sfxCacheGet(fen, kind) {
+  const k = kind === "tb" ? sfxTbKey(fen) : sfxKey(fen);
+  const rec = await sfxCacheGetByKey(k);
+  // Ignore legacy tablebase records stored under the old four-field key.
+  // They did not include the halfmove clock and therefore may be inexact.
+  if (kind !== "tb" && rec && rec.src === "tb") return null;
+  return rec;
+}
+
+function sfxSourceRank(src) {
+  return src === "tb" ? 3 : src === "cloud" ? 2 : 1;
+}
+
+// Tablebase always outranks cloud; cloud always outranks local regardless of depth.
+// Writes are serialized per key: if a local search finishes at the same moment as a
+// cloud fetch, the later cloud write still wins, and a following local write sees it.
 async function sfxCachePut(fen, e) {
-  try {
-    const ex = await sfxCacheGet(fen);
-    if (ex && !(e.depth >= ex.depth || (e.count > ex.count && e.depth >= ex.depth - 4))) return;
-    const rec = { k: sfxKey(fen), depth: e.depth, count: e.count, reqLines: e.reqLines || 0, src: e.src, rows: e.rows, t: Date.now() };
-    sfxMem.set(rec.k, rec);
-    const db = await sfxOpen();
-    if (!db) return;
-    db.transaction(SFX_STORE, "readwrite").objectStore(SFX_STORE).put(rec);
-    if (++sfxPuts % 200 === 0) sfxPrune(db);
-  } catch (err) {}
+  const isTb = e.src === "tb";
+  const k = isTb ? sfxTbKey(fen) : sfxKey(fen);
+  const previous = sfxPutQueues.get(k) || Promise.resolve();
+  const job = previous.catch(() => {}).then(async () => {
+    try {
+      const ex = await sfxCacheGetByKey(k);
+
+      // Old builds put TB data under the non-TB key without the halfmove clock.
+      // Treat that record as legacy and replace it with a properly keyed record.
+      const usableEx = (!isTb && ex && ex.src === "tb") ? null : ex;
+      if (usableEx) {
+        const incomingRank = sfxSourceRank(e.src);
+        const existingRank = sfxSourceRank(usableEx.src);
+        if (incomingRank < existingRank) return;
+        if (incomingRank === existingRank && e.src === "local" &&
+            !(e.depth >= (usableEx.depth || 0) ||
+              (e.count > (usableEx.count || 0) && e.depth >= (usableEx.depth || 0) - 4))) return;
+        if (incomingRank === 2 && existingRank === 2 &&
+            (e.rows || []).length < (usableEx.rows || []).length && (e.depth || 0) <= (usableEx.depth || 0)) return;
+        // Cloud/TB refreshes intentionally replace older server answers even at lower depth.
+      }
+
+      const rec = { k, depth: e.depth || 0, count: e.count || 0, reqLines: e.reqLines || 0,
+                    src: isTb ? "tb" : (e.src === "cloud" ? "cloud" : "local"),
+                    rows: e.rows,
+                    category: e.category || null,
+                    dtz: typeof e.dtz === "number" ? e.dtz : null,
+                    preciseDtz: typeof e.preciseDtz === "number" ? e.preciseDtz : null,
+                    t: Date.now() };
+      sfxMem.set(rec.k, rec);
+      const db = await sfxOpen();
+      if (!db) return;
+      await new Promise((resolve) => {
+        try {
+          const tx = db.transaction(SFX_STORE, "readwrite");
+          tx.objectStore(SFX_STORE).put(rec);
+          tx.oncomplete = tx.onerror = tx.onabort = () => resolve();
+        } catch (err) { resolve(); }
+      });
+      if (++sfxPuts % 200 === 0) sfxPrune(db);
+    } catch (err) {}
+  });
+  sfxPutQueues.set(k, job);
+  try { await job; }
+  finally { if (sfxPutQueues.get(k) === job) sfxPutQueues.delete(k); }
 }
 
 function sfxPrune(db) {
@@ -160612,7 +160720,7 @@ async function sfxCacheCount() {
 }
 
 async function sfxCacheClear() {
-  sfxMem.clear(); sfxSession.clear(); sfxMissMemo.clear();
+  sfxMem.clear(); sfxSession.clear(); sfxTbSession.clear(); sfxMissMemo.clear();
   const db = await sfxOpen();
   if (!db) return;
   await new Promise((resolve) => {
@@ -160646,53 +160754,104 @@ function sfxBuildPv(fen, rows) {
 }
 
 // record -> the object the engines treat as "the cloud slot"
-function sfxResult(fen, rec, srcLabel) {
+function sfxResult(fen, rec, badgeLabel) {
   const pv = sfxBuildPv(fen, rec.rows);
   if (!pv) return null;
-  return { fen: fen, depth: rec.depth || 0, pv: pv, count: Object.keys(pv).length, src: srcLabel };
+  const src = rec.src === "tb" ? "tb" : rec.src === "cloud" ? "cloud" : "local";
+  return {
+    fen: fen,
+    depth: rec.depth || 0,
+    pv: pv,
+    count: Object.keys(pv).length,
+    src: src,                          // authority: tb > cloud > local
+    badge: badgeLabel || src,         // presentation only; SAVED does not change authority
+    category: rec.category || null,
+    dtz: typeof rec.dtz === "number" ? rec.dtz : null,
+    preciseDtz: typeof rec.preciseDtz === "number" ? rec.preciseDtz : null
+  };
 }
 
 // ---------- network ----------
 async function sfxFetchJson(url, signal) {
+  const controller = new AbortController();
+  let timer = null;
+  const abortFromCaller = () => { try { controller.abort(); } catch (e) {} };
   try {
-    const res = await fetch(url, { signal: signal });
+    if (signal) {
+      if (signal.aborted) controller.abort();
+      else signal.addEventListener("abort", abortFromCaller, { once: true });
+    }
+    timer = setTimeout(() => { try { controller.abort(); } catch (e) {} }, SFX_FETCH_TIMEOUT_MS);
+    const res = await fetch(url, { signal: controller.signal });
     if (res.status === 404) return { status: "miss" };
-    if (res.status === 429) { sfxCooldownUntil = Date.now() + SFX_COOLDOWN_MS; return { status: "limited" }; }
+    if (res.status === 429) {
+      // The two Lichess services have separate hosts; cool down only the service
+      // that returned 429, without disabling the other source.
+      const until = Date.now() + SFX_COOLDOWN_MS;
+      if (String(url).startsWith(SFX_TB_URL)) sfxTbCooldownUntil = until;
+      else sfxCloudCooldownUntil = until;
+      return { status: "limited" };
+    }
     if (!res.ok) return { status: "error" };
     return { status: "ok", data: await res.json() };
-  } catch (e) { return { status: "error" }; }
+  } catch (e) {
+    return { status: "error" };
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+    if (signal) { try { signal.removeEventListener("abort", abortFromCaller); } catch (e) {} }
+  }
 }
 
 async function sfxFetchCloudRows(fen, reqLines, signal) {
-  const r = await sfxFetchJson(SFX_CLOUD_URL + "?fen=" + encodeURIComponent(fen) + "&multiPv=" + reqLines, signal);
-  if (r.status !== "ok") return { status: r.status };
-  const data = r.data;
-  if (!data || !Array.isArray(data.pvs) || !data.pvs.length) return { status: "miss" };
-  const rows = [];
-  data.pvs.slice(0, reqLines).forEach((p) => {
-    if (!p || !p.moves) return;
-    const isMate = typeof p.mate === "number";
-    rows.push({ uci: String(p.moves).trim(), cp: isMate ? null : p.cp, mate: isMate ? p.mate : null });
-  });
-  if (!rows.length) return { status: "miss" };
-  return { status: "hit", depth: data.depth || 0, rows: rows };
+  const cf = encodeURIComponent(sfxNormFen(fen));
+  // Lichess answers 404 when it stores fewer lines than requested, even though it has an
+  // evaluation. So ask for the wanted number of lines first, then fall back to fewer.
+  const tries = reqLines >= 4 ? [reqLines, 2, 1] : reqLines > 1 ? [reqLines, 1] : [1];
+  for (let i = 0; i < tries.length; i++) {
+    if (signal && signal.aborted) return { status: "error" };
+    const n = tries[i];
+    const r = await sfxFetchJson(SFX_CLOUD_URL + "?fen=" + cf + "&multiPv=" + n, signal);
+    if (r.status === "miss") continue;                    // try fewer lines
+    if (r.status !== "ok") return { status: r.status };   // limited / error: stop here
+    const data = r.data;
+    if (!data || !Array.isArray(data.pvs) || !data.pvs.length) continue;
+    const rows = [];
+    data.pvs.slice(0, reqLines).forEach((p) => {
+      if (!p || !p.moves) return;
+      const isMate = typeof p.mate === "number";
+      rows.push({ uci: String(p.moves).trim(), cp: isMate ? null : p.cp, mate: isMate ? p.mate : null });
+    });
+    if (!rows.length) continue;
+    return { status: "hit", depth: data.depth || 0, rows: rows };
+  }
+  return { status: "miss" };
 }
 
-// tablebase only knows <= 7 pieces, no castling rights
+// Probe every standard position with <= 7 pieces. Do not suppress the
+// request just because FEN still carries castling rights: the Lichess service
+// can answer the position as unknown/partially known, and sfxFetchTbRows below
+// only promotes a result when the ROOT category is tablebase-valid. This also
+// prevents the client from silently waiting for a later king/rook move before
+// attempting the first lookup.
 function sfxCanTablebase(fen) {
-  const p = String(fen).split(" ");
+  const p = String(fen || "").trim().split(/\s+/);
   if (!p[0]) return false;
-  const pieces = (p[0].match(/[pnbrqkPNBRQK]/g) || []).length;
-  return pieces <= 7 && (p[2] || "-") === "-";
+  const pieces = (p[0].match(/[pnbrqk]/gi) || []).length;
+  return pieces > 0 && pieces <= 7;
 }
 
-function sfxTbVerdict(cat) {       // category of the position AFTER the move (opponent to move) -> mover's result
-  if (cat === "loss") return "win";
-  if (cat === "win") return "loss";
+function sfxTbVerdict(cat) {       // category AFTER the move (opponent to move) -> mover's result
+  // Ordinary WDL categories, expressed from the mover's point of view.
+  if (cat === "loss" || cat === "syzygy-loss") return "win";
+  if (cat === "win" || cat === "syzygy-win") return "loss";
   if (cat === "draw") return "draw";
-  if (cat === "blessed-loss") return "cursed";    // mover has a win that the 50-move rule turns into a draw
-  if (cat === "cursed-win") return "blessed";     // mover is lost but the 50-move rule saves a draw
-  return null;
+  if (cat === "blessed-loss") return "cursed";    // mover wins, but the 50-move rule may draw
+  if (cat === "cursed-win") return "blessed";     // mover loses, but the 50-move rule may draw
+  // The API uses maybe-* when the 50-move counter leaves the exact WDL unclear.
+  // Preserve the uncertainty instead of dropping the tablebase move or claiming a win.
+  if (cat === "maybe-loss") return "maybe-win";
+  if (cat === "maybe-win") return "maybe-loss";
+  return null;                                   // e.g. unknown
 }
 
 async function sfxFetchTbRows(fen, maxRows, signal) {
@@ -160700,6 +160859,16 @@ async function sfxFetchTbRows(fen, maxRows, signal) {
   if (r.status !== "ok") return { status: r.status };
   const d = r.data;
   if (!d || d.checkmate || d.stalemate || !Array.isArray(d.moves) || !d.moves.length) return { status: "miss" };
+
+  // Positions that still have castling rights can be outside exact Syzygy
+  // coverage. The API reports category "unknown" in that case. Never promote
+  // a handful of known child moves into a fake exact root evaluation.
+  const rootCategory = String(d.category || "").toLowerCase();
+  const knownRootCategories = new Set([
+    "win", "loss", "draw", "syzygy-win", "syzygy-loss",
+    "maybe-win", "maybe-loss", "cursed-win", "blessed-loss"
+  ]);
+  if (!knownRootCategories.has(rootCategory)) return { status: "miss" };
 
   const sign = (String(fen).split(" ")[1] === "b") ? -1 : 1;     // to white-POV
   const rows = [];
@@ -160710,90 +160879,167 @@ async function sfxFetchTbRows(fen, maxRows, signal) {
     const moverVal = v === "win" ? 1 : v === "loss" ? -1 : 0;
     const w = sign * moverVal;
     let mate = null, ev = w > 0 ? "+TB" : w < 0 ? "-TB" : "0.0";
-    // position-level distance to mate belongs to the best move only
+    // Position-level distance to mate belongs to the best move only.
+    // maybe-* outcomes remain neutral and are explicitly labelled as uncertain.
     if (i === 0 && typeof d.dtm === "number" && d.dtm !== 0 && (v === "win" || v === "loss")) {
       const n = Math.ceil(Math.abs(d.dtm) / 2);
       mate = (v === "win" ? 1 : -1) * sign * n;
       ev = "#" + mate;
     }
-    const label = v === "win" ? "Win" : v === "loss" ? "Loss" : v === "draw" ? "Draw"
-                : v === "cursed" ? "Cursed win" : "Blessed loss";
+    const labels = {
+      win: "Win", loss: "Loss", draw: "Draw",
+      cursed: "Cursed win", blessed: "Blessed loss",
+      "maybe-win": "Maybe win (50-move rule)",
+      "maybe-loss": "Maybe loss (50-move rule)"
+    };
+    const label = labels[v] || "Tablebase result";
     const dz = typeof m.dtz === "number" ? " · DTZ " + Math.abs(m.dtz) : "";
     rows.push({ uci: m.uci, cp: w * 1000, mate: mate, ev: ev, suffix: "— " + label + dz });
   });
 
   if (!rows.length) return { status: "miss" };
-  return { status: "hit", depth: 999, rows: rows };
+  return {
+    status: "hit",
+    depth: 999,
+    rows: rows,
+    category: rootCategory,
+    dtz: typeof d.dtz === "number" ? d.dtz : null,
+    preciseDtz: typeof d.precise_dtz === "number" ? d.precise_dtz : null
+  };
 }
 
 /*
-  Looks one position up: saved cache -> tablebase -> Lichess cloud-eval.
-  onResult(result) may be called twice (cache first, then something deeper).
+  Source precedence for both Study and Live Classroom:
+    1. Syzygy tablebase (exact result, when enabled and eligible)
+    2. Lichess cloud-eval (authoritative whenever it has this position)
+    3. Live local Stockfish (the engine panels already run this in parallel)
+  Saved local evaluations are only an initial fallback; they never block cloud.
+  A cloud miss expires so a position can become available later in the same session.
   o = { lines, cache, tb, signal }, isStale() tells us the position changed.
 */
-async function sfxResolve(fen, o, isStale, onResult) {
-
+async function sfxResolve(fen, o, isStale, onResultRaw) {
+  // Delivery guard: a lower-authority result (saved local) can never replace a
+  // tablebase / cloud result already shown for this lookup.
+  let deliveredRank = 0;
+  const onResult = (r) => {
+    const rk = sfxSourceRank(r && r.src);
+    if (rk < deliveredRank) return;
+    deliveredRank = rk;
+    onResultRaw(r);
+  };
   const reqLines = Math.max(1, Math.min(o.lines, SFX_CLOUD_MAX_LINES));
   const sKey = sfxKey(fen) + "|" + reqLines;
+  const tbKey = sfxTbKey(fen);
 
-  let best = null;
-  let satisfied = false;
+  // 1. Exact Syzygy tablebase is checked before ordinary caches or cloud eval.
+  // A cached cloud/local evaluation must never hide a valid 7-piece tablebase.
+  if (o.tb && sfxCanTablebase(fen)) {
+    let tbRec = sfxTbSession.get(tbKey) || null;
+    if (!tbRec && o.cache) {
+      tbRec = await sfxCacheGet(fen, "tb");
+      if (isStale()) return;
+    }
+    if (tbRec) {
+      const cachedTb = sfxResult(fen, tbRec, "tb");
+      if (cachedTb) { onResult(cachedTb); return; }
+    }
 
-  // 1. this session's network answers, then the saved cache
-  let rec = sfxSession.get(sKey) || null;
+    // A cloud-eval miss or 429 must not suppress this independent tablebase service.
+    if (Date.now() >= sfxTbCooldownUntil) {
+      const t = await sfxFetchTbRows(fen, o.lines, o.signal);
+      if (isStale()) return;
+      if (t.status === "hit") {
+        const recTb = { depth: 999, count: t.rows.length, reqLines: o.lines,
+                        src: "tb", rows: t.rows, category: t.category || null,
+                        dtz: typeof t.dtz === "number" ? t.dtz : null,
+                        preciseDtz: typeof t.preciseDtz === "number" ? t.preciseDtz : null,
+                        t: Date.now() };
+        const resultTb = sfxResult(fen, recTb, "tb");
+        if (resultTb) {
+          sfxTbSession.set(tbKey, recTb);
+          if (sfxTbSession.size > 500) sfxTbSession.delete(sfxTbSession.keys().next().value);
+          if (o.cache) sfxCachePut(fen, recTb);
+          onResult(resultTb);
+          return;
+        }
+      }
+    }
+  }
+
+  // 2. Start the Lichess cloud request IMMEDIATELY (in parallel with the saved-cache read),
+  // so the cloud answer is never delayed by IndexedDB.
+  const sessionRec = sfxSession.get(sKey) || null;
+  const sessionFresh = !!sessionRec && sessionRec.src === "cloud" &&
+    (sessionRec.reqLines || 0) >= reqLines && (Date.now() - (sessionRec.t || 0)) < SFX_CLOUD_SESSION_TTL_MS;
+
+  let cloudPromise = null;
+  if (!sessionFresh) {
+    const missedAt = sfxMissMemo.get(sKey) || 0;
+    const missActive = missedAt && (Date.now() - missedAt) < SFX_CLOUD_MISS_TTL_MS;
+    if (missedAt && !missActive) sfxMissMemo.delete(sKey);
+    if (Date.now() >= sfxCloudCooldownUntil && !missActive) {
+      cloudPromise = sfxFetchCloudRows(fen, reqLines, o.signal);
+    }
+  }
+
+  // 3. Show the recent/saved result instantly while the cloud refresh is in flight.
+  let rec = sessionRec;
   const fromSession = !!rec;
   if (!rec && o.cache) {
     rec = await sfxCacheGet(fen);
     if (isStale()) return;
   }
   if (rec) {
-    const r = sfxResult(fen, rec, rec.src === "tb" ? "tb" : (fromSession ? "cloud" : "cache"));
-    if (r) {
-      best = r;
-      onResult(r);
-      satisfied = rec.src === "tb" || (rec.src === "cloud" && (rec.reqLines || 0) >= reqLines);
-    }
+    const cachedSource = rec.src === "cloud" ? "cache" : "local";
+    const cachedResult = sfxResult(fen, rec, fromSession ? "cloud" : cachedSource);
+    if (cachedResult) onResult(cachedResult);
   }
-  if (satisfied) return;
+  if (sessionFresh || !cloudPromise) return;
 
-  // 2. endgame tablebase
-  if (o.tb && sfxCanTablebase(fen) && Date.now() >= sfxCooldownUntil) {
-    const t = await sfxFetchTbRows(fen, o.lines, o.signal);
-    if (isStale()) return;
-    if (t.status === "hit") {
-      const rec2 = { depth: 999, count: t.rows.length, reqLines: o.lines, src: "tb", rows: t.rows };
-      const r = sfxResult(fen, rec2, "tb");
-      if (r) {
-        sfxSession.set(sKey, rec2);
-        if (o.cache) sfxCachePut(fen, rec2);
-        onResult(r);
-        return;
-      }
-    }
-  }
-
-  // 3. Lichess cloud-eval
-  if (Date.now() < sfxCooldownUntil || sfxMissMemo.has(sKey)) return;
-
-  const c = await sfxFetchCloudRows(fen, reqLines, o.signal);
+  const c = await cloudPromise;
   if (isStale()) return;
 
   if (c.status === "miss") {
     if (sfxMissMemo.size > 2000) sfxMissMemo.clear();
-    sfxMissMemo.add(sKey);
+    sfxMissMemo.set(sKey, Date.now());
     return;
   }
   if (c.status !== "hit") return;
 
-  const rec3 = { depth: c.depth, count: c.rows.length, reqLines: reqLines, src: "cloud", rows: c.rows };
-  const r3 = sfxResult(fen, rec3, "cloud");
-  if (!r3) return;
+  const recCloud = { depth: c.depth, count: c.rows.length, reqLines: reqLines,
+                     src: "cloud", rows: c.rows, t: Date.now() };
+  const resultCloud = sfxResult(fen, recCloud, "cloud");
+  if (!resultCloud) return;
 
   if (sfxSession.size > 500) sfxSession.delete(sfxSession.keys().next().value);
-  sfxSession.set(sKey, rec3);
-  if (o.cache) sfxCachePut(fen, rec3);
+  sfxSession.set(sKey, recCloud);
+  sfxMissMemo.delete(sKey);
+  if (o.cache) sfxCachePut(fen, recCloud);
 
-  if (!best || r3.depth >= best.depth) onResult(r3);
+  // Cloud is authoritative even when Stockfish's local depth is numerically higher.
+  onResult(resultCloud);
+}
+
+// When the cloud holds fewer lines than the panel shows, fill the free rows from the live
+// local search (never duplicating a cloud move). Tablebase rows are never mixed.
+function sfxMergeRows(cloud, localPv, localFen, n) {
+  if (!cloud) return localPv || {};
+  if (cloud.src !== "cloud") return cloud.pv;
+  const have = Object.keys(cloud.pv).length;
+  if (have >= n || !localFen || !localPv || sfxKey(localFen) !== sfxKey(cloud.fen)) return cloud.pv;
+  const out = Object.assign({}, cloud.pv);
+  const used = new Set();
+  Object.keys(cloud.pv).forEach((k) => { if (cloud.pv[k].uci) used.add(String(cloud.pv[k].uci).trim().split(/\s+/)[0]); });
+  let slot = have + 1;
+  for (let i = 1; i <= 10 && slot <= n; i++) {
+    const e = localPv[String(i)];
+    if (!e || !e.uci) continue;
+    const f = String(e.uci).trim().split(/\s+/)[0];
+    if (used.has(f)) continue;
+    used.add(f);
+    out[String(slot++)] = e;
+  }
+  return out;
 }
 
 // local engine rows ({uci, cp, mate}) -> saved cache (only deep enough, finished-looking searches)
@@ -161038,10 +161284,9 @@ const OlyAutoAnno = (function () {
     return rows.length ? { depth: depth | 0, rows } : null;
   }
 
-  // the better of the local and cloud result for the SAME position (cloud wins ties, like the engine panel)
+  // Match the engine panels: an actual cloud/TB result is authoritative over local depth.
   function pick(local, cloud) {
-    if (local && cloud) return cloud.depth >= local.depth ? cloud : local;
-    return local || cloud || null;
+    return cloud || local || null;
   }
 
   // ---------- drawer checkboxes + one shared timer ----------
@@ -161082,7 +161327,9 @@ const OlyAutoAnno = (function () {
       local = OlyAutoAnno.recFromStore(studyPV, studyLastDepth, studyCfg.lines);
     }
     if (studyCloud && studyCloud.fen && OlyAutoAnno.fenKey(studyCloud.fen) === k) {
-      cloud = OlyAutoAnno.recFromStore(studyCloud.pv, studyCloud.depth, studyCfg.lines);
+      const savedRec = OlyAutoAnno.recFromStore(studyCloud.pv, studyCloud.depth, studyCfg.lines);
+      if (studyCloud.src === "cloud" || studyCloud.src === "tb") cloud = savedRec;
+      else if (!local) local = savedRec; // remembered local cache is only a fallback
     }
     return OlyAutoAnno.pick(local, cloud);
   }
@@ -161130,10 +161377,9 @@ const OlyAutoAnno = (function () {
 // =====================================================
 // ☁️ STUDY ENGINE — LICHESS CLOUD EVAL (HYBRID)
 // =====================================================
-// Same idea as Lichess analysis board:
-//   1. Ask lichess.org/api/cloud-eval for the position (instant, depth 30-60+).
-//   2. Meanwhile the local Stockfish WASM keeps searching.
-//   3. Show whichever is DEEPER. Local takes over once it passes the cloud depth.
+// Shared resolver order: Syzygy tablebase, then Lichess cloud-eval.
+// Local Stockfish searches in parallel as an availability fallback; a valid
+// tablebase/cloud result remains authoritative when it arrives.
 // Cloud eval is white-POV, same as the values we already normalize from local.
 // =====================================================
 const studyCloudCache = new Map();       // "fen|multiPv" -> parsed cloud result | null (null = not in cloud)
@@ -161141,6 +161387,7 @@ const STUDY_CLOUD_CACHE_MAX = 500;
 let studyCloud = null;                   // { fen, depth, pv:{1:{eval,line,first,cp,mate}}, count }
 let studyCloudToken = 0;
 let studyCloudAbort = null;
+let studyTbRetryTimer = null;
 
 function setStudySrcBadge(kind) {
   sfxSourceBadge(document.getElementById("studyEngineSrc"), kind);
@@ -161148,9 +161395,10 @@ function setStudySrcBadge(kind) {
 
 function studyCloudWins() {
   if (!studyCloud) return false;
-  if (studyCloud.depth < studyLastDepth) return false;
-  const localCount = Object.keys(studyPV).length;
-  return studyCloud.count >= studyCfg.lines || localCount < studyCfg.lines;
+  // Cloud and tablebase are authoritative regardless of local depth or MultiPV count.
+  if (studyCloud.src === "tb" || studyCloud.src === "cloud") return true;
+  // A remembered local result is only a temporary fallback until live Stockfish responds.
+  return studyLastDepth <= 0 && Object.keys(studyPV).length === 0;
 }
 
 function setStudyEvalBox(cp, mate) {
@@ -161190,7 +161438,7 @@ function renderStudyPVLines() {
     pvBox.addEventListener("click", (ev) => { if (ev.detail === 0) toggle(ev); });  // keyboard
   }
   const n = studyCfg.lines;
-  const store = studyCloudWins() ? studyCloud.pv : studyPV;
+  const store = studyCloudWins() ? sfxMergeRows(studyCloud, studyPV, studyEngineSearchFen, n) : studyPV;
   pvBox.style.minHeight = (n * 30) + "px";
   pvBox.innerHTML = "";
   for (let i = 1; i <= n; i++) {
@@ -161262,7 +161510,7 @@ function studyReassertCloud() {
   const wantDepth = String(studyCloud.src === "tb" ? "TB" : studyCloud.depth);
   if (depthBox && depthBox.textContent !== wantDepth) depthBox.textContent = wantDepth;
   const srcBox = document.getElementById("studyEngineSrc");
-  if (srcBox && !srcBox.textContent) setStudySrcBadge(studyCloud.src || "cloud");
+  if (srcBox && !srcBox.textContent) setStudySrcBadge(studyCloud.badge || studyCloud.src || "cloud");
 }
 
 function studyApplyCloud(cloud, fen) {
@@ -161272,13 +161520,13 @@ function studyApplyCloud(cloud, fen) {
     setStudyEvalBox(top.cp, top.mate);
     const depthBox = document.getElementById("studyDepth");
     if (depthBox) depthBox.textContent = cloud.src === "tb" ? "TB" : cloud.depth;
-    setStudySrcBadge(cloud.src || "cloud");
+    setStudySrcBadge(cloud.badge || cloud.src || "cloud");
     if (top.first) { window.studyBestMove = top.first; window.studyBestMoveFen = fen; }
   }
   renderStudyPVLines();
 }
 
-// saved cache -> tablebase -> Lichess cloud-eval (see the shared engine extras above)
+// Syzygy tablebase -> Lichess cloud-eval -> saved local fallback (shared resolver)
 async function startStudyCloudEval(fen) {
   const token = ++studyCloudToken;
   studyCloud = null;
@@ -161406,7 +161654,7 @@ function updateStudyEngineUI(line) {
 
   /* ================= ONLY PV 1 CONTROLS EVAL ================= */
   const isPV1 = /multipv 1\b/.test(line);
-  const cloudWins = studyCloudWins();   // cloud deeper? then local must not overwrite eval/best move
+  const cloudWins = studyCloudWins();   // a valid cloud/TB result always controls eval and best move
 
   const evalBox = document.getElementById("studyEval");
   const cpMatch = line.match(/score cp (-?\d+)/);
@@ -249213,6 +249461,7 @@ let lpSfRenderScheduled = false;
 let lpSfCloud = null;               // { fen, depth, pv, count }
 let lpSfCloudToken = 0;
 let lpSfCloudAbort = null;
+let lpSfTbRetryTimer = null;
 const lpSfCloudCache = new Map();   // "fen|multiPv" -> result | null
 const LP_SF_CLOUD_CACHE_MAX = 500;
 
@@ -249273,15 +249522,17 @@ function lpSfSetHeader(cp, mate) {
 
 function lpSfCloudWins() {
   if (!lpSfCloud) return false;
-  if (lpSfCloud.depth < lpSfLastDepth) return false;
-  return lpSfCloud.count >= lpSfCfg.lines || Object.keys(lpSfPV).length < lpSfCfg.lines;
+  // Cloud and tablebase always control the displayed result when present.
+  if (lpSfCloud.src === "tb" || lpSfCloud.src === "cloud") return true;
+  // A remembered local result is only a temporary fallback until live Stockfish responds.
+  return lpSfLastDepth <= 0 && Object.keys(lpSfPV).length === 0;
 }
 
 function lpSfRenderRows(message) {
   const box = lpSfEl("lpSfPvLines");
   if (!box) return;
   const n = lpSfCfg.lines;
-  const store = lpSfCloudWins() ? lpSfCloud.pv : lpSfPV;
+  const store = lpSfCloudWins() ? sfxMergeRows(lpSfCloud, lpSfPV, lpSfSearchFen, n) : lpSfPV;
   box.style.minHeight = (n * 30) + "px";
   box.innerHTML = "";
   for (let i = 1; i <= n; i++) {
@@ -249356,7 +249607,7 @@ function lpSfReassertCloud() {
   const wantDepth = String(lpSfCloud.src === "tb" ? "TB" : lpSfCloud.depth);
   if (d && d.textContent !== wantDepth) d.textContent = wantDepth;
   const srcBox = lpSfEl("lpSfSrc");
-  if (srcBox && !srcBox.textContent) lpSfSetBadge(lpSfCloud.src || "cloud");
+  if (srcBox && !srcBox.textContent) lpSfSetBadge(lpSfCloud.badge || lpSfCloud.src || "cloud");
 }
 
 function lpSfApplyCloud(cloud) {
@@ -249365,12 +249616,12 @@ function lpSfApplyCloud(cloud) {
     const top = cloud.pv["1"];
     lpSfSetHeader(top.cp, top.mate);
     const d = lpSfEl("lpSfDepth"); if (d) d.textContent = cloud.src === "tb" ? "TB" : cloud.depth;
-    lpSfSetBadge(cloud.src || "cloud");
+    lpSfSetBadge(cloud.badge || cloud.src || "cloud");
   }
   lpSfRenderRows();
 }
 
-// saved cache -> tablebase -> Lichess cloud-eval (shared with the Study engine)
+// Syzygy tablebase -> Lichess cloud-eval -> saved local fallback (shared with the Study engine)
 async function lpSfStartCloud(fen) {
   const token = ++lpSfCloudToken;
   lpSfCloud = null;
@@ -249514,16 +249765,20 @@ function lpSfHandleInfo(line) {
   lpSfScheduleRender();
 }
 
+function lpSfGetCurrentPositionFen() {
+  let fen = null;
+  try {
+    if (isAnalysisMode) fen = analysisGame && analysisGame.fen ? analysisGame.fen() : null;
+    else fen = previewGame && previewGame.fen ? previewGame.fen() : (game && game.fen ? game.fen() : null);
+    if (!fen && game && game.fen) fen = game.fen();
+  } catch (e) {}
+  return fen || null;
+}
+
 function lpAnalyseCurrentPosition() {
   if (!lpSfEnabled || !lpSfWorker) return;
 
-  let fen = null;
-  if (isAnalysisMode) {
-    fen = analysisGame.fen();
-  } else {
-    fen = previewGame.fen ? previewGame.fen() : game.fen();
-    if (!fen) fen = game.fen();
-  }
+  const fen = lpSfGetCurrentPositionFen();
   if (!fen) return;
 
   lpSfSaveLocalToCache();                  // remember what the engine found for the position we are leaving
@@ -249555,7 +249810,24 @@ function lpAnalyseCurrentPosition() {
   lpSfRenderRows();
 
   lpSfCloudToken++;                        // invalidate any older lookup right now
-  Promise.resolve().then(() => { if (gen === lpSfGen && lpSfEnabled) lpSfStartCloud(fen); });   // cloud runs in parallel with the local search
+  Promise.resolve().then(() => { if (gen === lpSfGen && lpSfEnabled) lpSfStartCloud(fen); });   // TB/cloud run in parallel with the local search
+
+  // Re-check the current board once the classroom's initial render/state sync
+  // has settled. This makes a <=7-piece TB lookup available immediately after
+  // switching the engine on; it does not wait for a white+black move cycle.
+  clearTimeout(lpSfTbRetryTimer);
+  if (lpSfCfg.tablebase && sfxCanTablebase(fen)) {
+    lpSfTbRetryTimer = setTimeout(() => {
+      if (!lpSfEnabled) return;
+      const currentFen = lpSfGetCurrentPositionFen();
+      if (!currentFen || !sfxCanTablebase(currentFen)) return;
+      // If the live classroom finished loading its visible position after the
+      // toggle, align both local and remote analysis to that same FEN.
+      if (currentFen !== fen) { lpAnalyseCurrentPosition(); return; }
+      if (lpSfCloud && lpSfCloud.src === "tb" && sfxTbKey(lpSfCloud.fen) === sfxTbKey(currentFen)) return;
+      lpSfStartCloud(currentFen);
+    }, 650);
+  }
 
   if (!lpSfReady || lpSfInitializing) { lpSfPendingStart = { gen, fen }; return; }
   lpSfStartSearch(gen, fen);
@@ -249576,6 +249848,8 @@ function initLivePuzzleStockfish() {
       initLivePuzzleSfWorker();
       setTimeout(() => { lpAnalyseCurrentPosition(); }, 100);
     } else {
+      clearTimeout(lpSfTbRetryTimer);
+      if (lpSfCloudAbort) { try { lpSfCloudAbort.abort(); } catch (e) {} lpSfCloudAbort = null; }
       lpSfGen++;                                  // invalidate everything in flight
       lpSfPendingSearch = null;
       lpSfPendingStart = null;
@@ -249653,7 +249927,9 @@ function lpAutoCurrentRec(fen) {
     local = OlyAutoAnno.recFromStore(lpSfPV, lpSfLastDepth, lpSfCfg.lines);
   }
   if (lpSfCloud && lpSfCloud.fen && OlyAutoAnno.fenKey(lpSfCloud.fen) === k) {
-    cloud = OlyAutoAnno.recFromStore(lpSfCloud.pv, lpSfCloud.depth, lpSfCfg.lines);
+    const savedRec = OlyAutoAnno.recFromStore(lpSfCloud.pv, lpSfCloud.depth, lpSfCfg.lines);
+    if (lpSfCloud.src === "cloud" || lpSfCloud.src === "tb") cloud = savedRec;
+    else if (!local) local = savedRec; // remembered local cache is only a fallback
   }
   return OlyAutoAnno.pick(local, cloud);
 }
