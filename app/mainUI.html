@@ -160538,6 +160538,7 @@ const SFX_COOLDOWN_MS = 60000;       // after HTTP 429 Lichess asks for a full m
 
 const sfxMem = new Map();            // key -> record (read-through memory layer)
 const sfxSession = new Map();        // "position|lines" -> recent Lichess cloud result
+const sfxCloudInFlight = new Map();   // one shared network request per position/line-count across both engines
 const sfxTbSession = new Map();      // exact tablebase position key -> Syzygy result
 const sfxMissMemo = new Map();       // "position|lines" -> time of last confirmed cloud miss
 const sfxPutQueues = new Map();      // serialize writes per position; cloud can never lose a race to local
@@ -160802,29 +160803,100 @@ async function sfxFetchJson(url, signal) {
   }
 }
 
-async function sfxFetchCloudRows(fen, reqLines, signal) {
-  const cf = encodeURIComponent(sfxNormFen(fen));
-  // Lichess answers 404 when it stores fewer lines than requested, even though it has an
-  // evaluation. So ask for the wanted number of lines first, then fall back to fewer.
-  const tries = reqLines >= 4 ? [reqLines, 2, 1] : reqLines > 1 ? [reqLines, 1] : [1];
-  for (let i = 0; i < tries.length; i++) {
+async function sfxFetchCloudRowsNetwork(fen, reqLines, signal) {
+  // Match the known-working reference implementation: send the actual FEN produced
+  // by chess.js first. Only use the canonical no-useless-en-passant form as a
+  // final compatibility fallback when the exact FEN is not in the cloud database.
+  const rawFen = String(fen || "").trim().replace(/\s+/g, " ");
+  const normalizedFen = sfxNormFen(rawFen);
+  const attempts = [{ fen: rawFen, lines: reqLines }];
+  if (reqLines > 1) attempts.push({ fen: rawFen, lines: 1 });
+  if (normalizedFen && normalizedFen !== rawFen) attempts.push({ fen: normalizedFen, lines: 1 });
+
+  const tried = new Set();
+  for (const attempt of attempts) {
     if (signal && signal.aborted) return { status: "error" };
-    const n = tries[i];
-    const r = await sfxFetchJson(SFX_CLOUD_URL + "?fen=" + cf + "&multiPv=" + n, signal);
-    if (r.status === "miss") continue;                    // try fewer lines
-    if (r.status !== "ok") return { status: r.status };   // limited / error: stop here
+    const attemptKey = attempt.fen + "|" + attempt.lines;
+    if (tried.has(attemptKey)) continue;
+    tried.add(attemptKey);
+
+    const url = SFX_CLOUD_URL + "?fen=" + encodeURIComponent(attempt.fen) + "&multiPv=" + attempt.lines;
+    const r = await sfxFetchJson(url, signal);
+    if (r.status === "miss") continue;
+    if (r.status !== "ok") return { status: r.status };
+
     const data = r.data;
     if (!data || !Array.isArray(data.pvs) || !data.pvs.length) continue;
     const rows = [];
-    data.pvs.slice(0, reqLines).forEach((p) => {
+    data.pvs.slice(0, attempt.lines).forEach((p) => {
       if (!p || !p.moves) return;
       const isMate = typeof p.mate === "number";
-      rows.push({ uci: String(p.moves).trim(), cp: isMate ? null : p.cp, mate: isMate ? p.mate : null });
+      const cp = typeof p.cp === "number" ? p.cp : null;
+      if (!isMate && cp === null) return;
+      rows.push({ uci: String(p.moves).trim(), cp: isMate ? null : cp, mate: isMate ? p.mate : null });
     });
     if (!rows.length) continue;
-    return { status: "hit", depth: data.depth || 0, rows: rows };
+
+    return {
+      status: "hit",
+      depth: data.depth || 0,
+      rows: rows,
+      usedLines: attempt.lines,
+      queryFen: attempt.fen
+    };
   }
   return { status: "miss" };
+}
+
+// Study and Live Classroom often analyze the same FEN at the same time.
+// Share that HTTP request. Each engine has its own AbortSignal; cancelling one
+// engine must not cancel the shared request while the other engine still needs it.
+function sfxFetchCloudRows(fen, reqLines, signal) {
+  const safeLines = Math.max(1, Math.min(SFX_CLOUD_MAX_LINES, reqLines | 0));
+  const key = sfxKey(fen) + "|" + safeLines;
+  let job = sfxCloudInFlight.get(key);
+
+  if (!job || job.controller.signal.aborted) {
+    const controller = new AbortController();
+    job = { controller: controller, waiters: 0, settled: false, promise: null };
+    job.promise = sfxFetchCloudRowsNetwork(fen, safeLines, controller.signal)
+      .catch(() => ({ status: "error" }))
+      .finally(() => {
+        job.settled = true;
+        if (sfxCloudInFlight.get(key) === job) sfxCloudInFlight.delete(key);
+      });
+    sfxCloudInFlight.set(key, job);
+  }
+
+  job.waiters++;
+  return new Promise((resolve) => {
+    let finished = false;
+    let abortHandler = null;
+
+    const finish = (result) => {
+      if (finished) return;
+      finished = true;
+      if (signal && abortHandler) {
+        try { signal.removeEventListener("abort", abortHandler); } catch (e) {}
+      }
+      job.waiters = Math.max(0, job.waiters - 1);
+      if (!job.settled && job.waiters === 0) {
+        try { job.controller.abort(); } catch (e) {}
+      }
+      resolve(result);
+    };
+
+    if (signal) {
+      if (signal.aborted) {
+        finish({ status: "error" });
+        return;
+      }
+      abortHandler = () => finish({ status: "error" });
+      signal.addEventListener("abort", abortHandler, { once: true });
+    }
+
+    job.promise.then(finish, () => finish({ status: "error" }));
+  });
 }
 
 // Probe every standard position with <= 7 pieces. Do not suppress the
@@ -160966,11 +161038,12 @@ async function sfxResolve(fen, o, isStale, onResultRaw) {
     }
   }
 
-  // 2. Start the Lichess cloud request IMMEDIATELY (in parallel with the saved-cache read),
-  // so the cloud answer is never delayed by IndexedDB.
+  // 2. Check the shared cloud-session result. A saved one-line cloud result is
+  // still a valid hit even when the panel is configured for more candidate lines.
   const sessionRec = sfxSession.get(sKey) || null;
   const sessionFresh = !!sessionRec && sessionRec.src === "cloud" &&
-    (sessionRec.reqLines || 0) >= reqLines && (Date.now() - (sessionRec.t || 0)) < SFX_CLOUD_SESSION_TTL_MS;
+    (sessionRec.count || (sessionRec.rows || []).length) > 0 &&
+    (Date.now() - (sessionRec.t || 0)) < SFX_CLOUD_SESSION_TTL_MS;
 
   let cloudPromise = null;
   if (!sessionFresh) {
@@ -160982,42 +161055,59 @@ async function sfxResolve(fen, o, isStale, onResultRaw) {
     }
   }
 
-  // 3. Show the recent/saved result instantly while the cloud refresh is in flight.
-  let rec = sessionRec;
-  const fromSession = !!rec;
-  if (!rec && o.cache) {
-    rec = await sfxCacheGet(fen);
-    if (isStale()) return;
+  // 3. Deliver session/cache data immediately, but never await IndexedDB before
+  // the cloud request is allowed to update the visible engine panel.
+  if (sessionRec) {
+    const cachedSession = sfxResult(fen, sessionRec, "cloud");
+    if (cachedSession) onResult(cachedSession);
   }
-  if (rec) {
-    const cachedSource = rec.src === "cloud" ? "cache" : "local";
-    const cachedResult = sfxResult(fen, rec, fromSession ? "cloud" : cachedSource);
-    if (cachedResult) onResult(cachedResult);
+
+  const pending = [];
+  if (!sessionRec && o.cache) {
+    pending.push(
+      sfxCacheGet(fen).then((rec) => {
+        if (!rec || isStale()) return;
+        const badge = rec.src === "cloud" ? "cache" : "local";
+        const cachedResult = sfxResult(fen, rec, badge);
+        if (cachedResult) onResult(cachedResult);
+      }).catch(() => {})
+    );
   }
-  if (sessionFresh || !cloudPromise) return;
 
-  const c = await cloudPromise;
-  if (isStale()) return;
+  if (cloudPromise) {
+    pending.push(
+      cloudPromise.then((c) => {
+        if (isStale()) return;
+        if (c.status === "miss") {
+          if (sfxMissMemo.size > 2000) sfxMissMemo.clear();
+          sfxMissMemo.set(sKey, Date.now());
+          return;
+        }
+        if (c.status !== "hit") return;
 
-  if (c.status === "miss") {
-    if (sfxMissMemo.size > 2000) sfxMissMemo.clear();
-    sfxMissMemo.set(sKey, Date.now());
-    return;
+        const recCloud = {
+          depth: c.depth,
+          count: c.rows.length,
+          reqLines: c.usedLines || c.rows.length,
+          src: "cloud",
+          rows: c.rows,
+          t: Date.now()
+        };
+        const resultCloud = sfxResult(fen, recCloud, "cloud");
+        if (!resultCloud) return;
+
+        if (sfxSession.size > 500) sfxSession.delete(sfxSession.keys().next().value);
+        sfxSession.set(sKey, recCloud);
+        sfxMissMemo.delete(sKey);
+        if (o.cache) sfxCachePut(fen, recCloud);
+
+        // Cloud is authoritative even when Stockfish's local depth is numerically higher.
+        onResult(resultCloud);
+      }).catch(() => {})
+    );
   }
-  if (c.status !== "hit") return;
 
-  const recCloud = { depth: c.depth, count: c.rows.length, reqLines: reqLines,
-                     src: "cloud", rows: c.rows, t: Date.now() };
-  const resultCloud = sfxResult(fen, recCloud, "cloud");
-  if (!resultCloud) return;
-
-  if (sfxSession.size > 500) sfxSession.delete(sfxSession.keys().next().value);
-  sfxSession.set(sKey, recCloud);
-  sfxMissMemo.delete(sKey);
-  if (o.cache) sfxCachePut(fen, recCloud);
-
-  // Cloud is authoritative even when Stockfish's local depth is numerically higher.
-  onResult(resultCloud);
+  if (pending.length) await Promise.allSettled(pending);
 }
 
 // When the cloud holds fewer lines than the panel shows, fill the free rows from the live
