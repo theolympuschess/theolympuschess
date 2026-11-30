@@ -52766,6 +52766,11 @@ title="Voice volume"
       <input id="sfCache" type="checkbox">
       <button id="sfCacheClear" type="button" class="sf-clear" title="Clear saved evaluations">&#128465;</button>
     </div>
+    <div class="sf-set-row sf-chk" title="Automatically mark every move you play with a good / dubious / mistake / blunder sign from the live engine evaluation (you can still change or remove any sign by hand)">
+      <label for="sfaStudyChk">Auto annotation</label>
+      <input id="sfaStudyChk" type="checkbox">
+      <span></span>
+    </div>
   </div>
 
   <div id="studyPVLines" class="engine-lines"></div>
@@ -54154,6 +54159,7 @@ data-role="admin-only">
     <div class="lpx-set-row"><label for="lpSfHash">Memory</label><input id="lpSfHash" type="range" min="0" max="5" step="1"><span id="lpSfHashVal" class="lpx-val"></span></div>
     <div class="lpx-set-row lpx-chk" title="Exact results for positions with 7 pieces or fewer (Lichess tablebase)"><label for="lpSfTablebase">Cloud endgame tablebase</label><input id="lpSfTablebase" type="checkbox"><span></span></div>
     <div class="lpx-set-row lpx-chk" title="Remember evaluations on this device so revisited positions load instantly"><label for="lpSfCache">Remember evaluations on this device</label><input id="lpSfCache" type="checkbox"><button id="lpSfCacheClear" type="button" class="lpx-clear" title="Clear saved evaluations">&#128465;</button></div>
+    <div class="lpx-set-row lpx-chk" title="Automatically mark every move with a good / dubious / mistake / blunder sign from the live engine evaluation (you can still change or remove any sign by hand)"><label for="sfaLpChk">Auto annotation</label><input id="sfaLpChk" type="checkbox"><span></span></div>
   </div>
 
   <div id="lpSfPvLines" class="lpx-lines"></div>
@@ -160630,6 +160636,7 @@ function sfxBuildPv(fen, rows) {
     pv[String(i + 1)] = {
       line: line + (r.suffix ? "  " + r.suffix : ""),
       first: first,
+      uci: r.uci ? String(r.uci) : null,
       cp: typeof r.cp === "number" ? r.cp : null,
       mate: typeof r.mate === "number" ? r.mate : null,
       eval: r.ev || studyRowEval(r.cp, typeof r.mate === "number" ? r.mate : null)
@@ -160817,6 +160824,308 @@ function studySaveLocalToCache() {
   if (!studyCfg.cache) return;
   sfxSaveLocal(studyEngineSearchFen, studyPV, studyLastDepth, studyCfg.lines);
 }
+
+// =====================================================
+// 🏷️ OLYMPUS LIVE AUTO-ANNOTATION  ("Show annotation")
+// Fully isolated: everything lives inside OlyAutoAnno.
+// It only READS the engine state, and writes the same
+// annotation fields the manual annotation palette writes.
+// Same judging rules as the Olympus Game Review engine.
+// =====================================================
+const OlyAutoAnno = (function () {
+
+  const STORE_KEY = "olyAutoAnnoV1";
+  const cfg = { study: false, lp: false };
+  try {
+    const s = JSON.parse(localStorage.getItem(STORE_KEY) || "{}");
+    if (typeof s.study === "boolean") cfg.study = s.study;
+    if (typeof s.lp === "boolean") cfg.lp = s.lp;
+  } catch (e) {}
+  function save() { try { localStorage.setItem(STORE_KEY, JSON.stringify(cfg)); } catch (e) {} }
+
+  const MIN_DEPTH = 8;              // shallower evaluations are never judged
+  const MAX_KEEP = 600;
+  const ticks = [];
+
+  const fenKey = (f) => String(f || "").split(" ").slice(0, 4).join(" ");
+  const isNum = (v) => typeof v === "number" && isFinite(v);
+  const clampCp = (cp) => Math.max(-1000, Math.min(1000, cp));
+
+  // ---------- Game Review scoring (white POV) ----------
+  function evalCp(ev) {
+    if (isNum(ev.mate)) return (ev.mate > 0 ? 1 : -1) * (21 - Math.min(10, Math.abs(ev.mate))) * 100;
+    return ev.cp || 0;
+  }
+  function wc(cp) { return 2 / (1 + Math.exp(-0.00368208 * clampCp(cp))) - 1; }
+
+  function judge(prev, next, sign) {
+    const prevCp = evalCp(prev) * sign, nextCp = evalCp(next) * sign;
+    const prevMate = isNum(prev.mate) ? prev.mate * sign : null;
+    const nextMate = isNum(next.mate) ? next.mate * sign : null;
+    const loss = Math.max(0, wc(prevCp) - wc(nextCp));
+
+    if (prevMate === null && nextMate !== null && nextMate < 0) {
+      const before = (prev.cp || 0) * sign;
+      if (before < -999) return { j: "inaccuracy", loss };
+      if (before < -700) return { j: "mistake", loss };
+      return { j: "blunder", loss };
+    }
+    if (prevMate !== null && prevMate > 0 && nextMate === null) {
+      const after = (next.cp || 0) * sign;
+      if (after > 999) return { j: "inaccuracy", loss };
+      if (after > 700) return { j: "mistake", loss };
+      return { j: "blunder", loss };
+    }
+    if (prevMate !== null && prevMate > 0 && nextMate !== null && nextMate < 0) return { j: "blunder", loss };
+    if (loss >= 0.3) return { j: "blunder", loss };
+    if (loss >= 0.2) return { j: "mistake", loss };
+    if (loss >= 0.1) return { j: "inaccuracy", loss };
+    return { j: null, loss };
+  }
+
+  // ---------- sacrifice detection (port of the review engine) ----------
+  const PV = { p: 100, n: 300, b: 300, r: 500, q: 900, k: 10000 };
+  const KNIGHT_D = [[-2,-1],[-2,1],[-1,-2],[-1,2],[1,-2],[1,2],[2,-1],[2,1]];
+  const KING_D = [[-1,-1],[-1,0],[-1,1],[0,-1],[0,1],[1,-1],[1,0],[1,1]];
+  const BISHOP_D = [[-1,-1],[-1,1],[1,-1],[1,1]];
+  const ROOK_D = [[-1,0],[1,0],[0,-1],[0,1]];
+  const inB = (r, f) => r >= 0 && r < 8 && f >= 0 && f < 8;
+
+  function parseBoard(fen) {
+    const b = new Array(64).fill(null);
+    const rows = String(fen).split(" ")[0].split("/");
+    for (let r = 0; r < 8 && r < rows.length; r++) {
+      let f = 0;
+      for (const ch of rows[r]) {
+        if (ch >= "1" && ch <= "8") { f += +ch; continue; }
+        if (f > 7) break;
+        const lower = ch.toLowerCase();
+        b[r * 8 + f] = { c: ch === lower ? "b" : "w", t: lower };
+        f++;
+      }
+    }
+    return b;
+  }
+  const sqIdx = (s) => (8 - parseInt(s[1], 10)) * 8 + (s.charCodeAt(0) - 97);
+
+  function attackerValues(board, sq, color) {
+    const out = [], r = sq >> 3, f = sq & 7;
+    const pr = color === "w" ? r + 1 : r - 1;
+    for (const df of [-1, 1]) {
+      if (inB(pr, f + df)) { const p = board[pr * 8 + f + df]; if (p && p.c === color && p.t === "p") out.push(PV.p); }
+    }
+    for (const d of KNIGHT_D) {
+      const rr = r + d[0], ff = f + d[1];
+      if (inB(rr, ff)) { const p = board[rr * 8 + ff]; if (p && p.c === color && p.t === "n") out.push(PV.n); }
+    }
+    for (const d of KING_D) {
+      const rr = r + d[0], ff = f + d[1];
+      if (inB(rr, ff)) { const p = board[rr * 8 + ff]; if (p && p.c === color && p.t === "k") out.push(PV.k); }
+    }
+    [[BISHOP_D, "b"], [ROOK_D, "r"]].forEach((pair) => {
+      pair[0].forEach((d) => {
+        let rr = r + d[0], ff = f + d[1];
+        while (inB(rr, ff)) {
+          const p = board[rr * 8 + ff];
+          if (p) { if (p.c === color && (p.t === pair[1] || p.t === "q")) out.push(PV[p.t]); break; }
+          rr += d[0]; ff += d[1];
+        }
+      });
+    });
+    return out.sort((a, b) => a - b);
+  }
+
+  function materialAtRisk(boardAfter, to, mover) {
+    const opp = mover === "w" ? "b" : "w";
+    const on = boardAfter[to];
+    if (!on) return 0;
+    const att = [attackerValues(boardAfter, to, opp), attackerValues(boardAfter, to, mover)];
+    if (!att[0].length) return 0;
+    const gains = [PV[on.t]], used = [1, 0];
+    let side = 0, pieceOn = att[0][0];
+    for (let d = 1; d < 32; d++) {
+      side = 1 - side;
+      if (used[side] >= att[side].length) break;
+      gains[d] = pieceOn - gains[d - 1];
+      pieceOn = att[side][used[side]];
+      used[side]++;
+    }
+    for (let d = gains.length - 1; d > 0; d--) gains[d - 1] = -Math.max(-gains[d - 1], gains[d]);
+    return Math.max(0, gains[0]);
+  }
+
+  // ---------- classify one played move ----------
+  // before / after = { depth, rows:[{uci,cp,mate}] } (white POV). Returns annotation key, null (normal) or undefined (not enough data).
+  function classify(before, after, beforeFen, afterFen, uci) {
+    if (!before || !after || !before.rows.length || !after.rows.length) return undefined;
+    if (before.depth < MIN_DEPTH || after.depth < MIN_DEPTH) return undefined;
+
+    const mover = String(beforeFen).split(" ")[1] === "b" ? "b" : "w";
+    const sign = mover === "w" ? 1 : -1;
+    const prev = before.rows[0], next = after.rows[0];
+    const bestUci = String(prev.uci || "").trim().split(/\s+/)[0];
+    const isBest = !!bestUci && bestUci === uci;
+
+    const jj = judge(prev, next, sign);
+    if (!isBest && jj.j) return jj.j === "inaccuracy" ? "dubious" : jj.j;   // dubious / mistake / blunder
+    const loss = isBest ? 0 : jj.loss;
+
+    // brilliant: a sound sacrifice that keeps (or wins) the game
+    if (loss < 0.03) {
+      try {
+        const bb = parseBoard(beforeFen), ab = parseBoard(afterFen);
+        const from = sqIdx(uci.slice(0, 2)), to = sqIdx(uci.slice(2, 4));
+        const moving = bb[from], captured = bb[to];
+        if (moving && moving.t !== "k") {
+          const risk = materialAtRisk(ab, to, mover);
+          const capVal = captured ? PV[captured.t] : 0;
+          const promoGain = uci.length > 4 ? (PV[uci[4]] || 0) - PV.p : 0;
+          const netLoss = risk - capVal - promoGain;
+          const winAfter = 50 + 50 * wc(evalCp(next) * sign);
+          const winBefore = 50 + 50 * wc(evalCp(prev) * sign);
+          const mateAfter = isNum(next.mate) && next.mate * sign > 0;
+          const mateBefore = isNum(prev.mate) && prev.mate * sign > 0;
+          if (netLoss >= 250 && (winAfter >= 55 || mateAfter) && (winBefore < 90 || mateAfter) && !(mateBefore && !mateAfter)) return "brilliant";
+        }
+      } catch (e) {}
+    }
+
+    // good: the engine's top choice, clearly better than the alternatives (a real "only good move")
+    if (isBest && before.rows.length > 1) {
+      const alt = before.rows[1];
+      if (alt && (isNum(alt.cp) || isNum(alt.mate))) {
+        const gap = wc(evalCp(prev) * sign) - wc(evalCp(alt) * sign);
+        if (gap >= 0.12) return "good";
+      }
+    }
+    return null;
+  }
+
+  // ---------- evaluations seen by the live engines ----------
+  const seen = new Map();   // fenKey -> { depth, rows }
+  const tried = new Set();
+
+  function remember(fen, rec) {
+    if (!fen || !rec || !rec.rows || !rec.rows.length) return;
+    const k = fenKey(fen), ex = seen.get(k);
+    if (ex && !(rec.depth >= ex.depth || (rec.rows.length > ex.rows.length && rec.depth >= ex.depth - 4))) return;
+    seen.delete(k); seen.set(k, { depth: rec.depth, rows: rec.rows, fen: fen });
+    if (seen.size > MAX_KEEP) seen.delete(seen.keys().next().value);
+  }
+  const lookup = (fen) => seen.get(fenKey(fen)) || null;
+
+  // saved evaluations on this device (the engines' own cache) as a fallback for the position before the move
+  function fetchSaved(fen) {
+    const k = fenKey(fen);
+    if (seen.has(k) || tried.has(k)) return;
+    tried.add(k);
+    if (tried.size > 4000) tried.clear();
+    try {
+      sfxCacheGet(fen).then((r) => {
+        if (r && r.rows && r.rows.length) remember(fen, { depth: r.depth || 0, rows: r.rows });
+      }).catch(() => {});
+    } catch (e) {}
+  }
+
+  function recFromStore(store, depth, lines) {
+    if (!store) return null;
+    const rows = [];
+    for (let i = 1; i <= Math.max(1, lines | 0); i++) {
+      const e = store[String(i)];
+      if (!e || !(isNum(e.cp) || isNum(e.mate))) break;
+      rows.push({ uci: e.uci ? String(e.uci).trim() : "", cp: isNum(e.cp) ? e.cp : null, mate: isNum(e.mate) ? e.mate : null });
+    }
+    return rows.length ? { depth: depth | 0, rows } : null;
+  }
+
+  // the better of the local and cloud result for the SAME position (cloud wins ties, like the engine panel)
+  function pick(local, cloud) {
+    if (local && cloud) return cloud.depth >= local.depth ? cloud : local;
+    return local || cloud || null;
+  }
+
+  // ---------- drawer checkboxes + one shared timer ----------
+  function wire(id, key) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.checked = !!cfg[key];
+    el.addEventListener("change", () => {
+      cfg[key] = !!el.checked; save();
+      if (cfg[key]) runTicks();
+    });
+  }
+  function runTicks() { ticks.forEach((fn) => { try { fn(); } catch (e) {} }); }
+  function start() {
+    wire("sfaStudyChk", "study");
+    wire("sfaLpChk", "lp");
+    setInterval(() => { if (cfg.study || cfg.lp) runTicks(); }, 350);
+  }
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);
+  else start();
+
+  return {
+    cfg, fenKey, classify, remember, lookup, fetchSaved, recFromStore, pick,
+    onTick: (fn) => ticks.push(fn),
+    _keys: () => seen.keys(),
+    _fenOf: (k) => (seen.get(k) || {}).fen || null
+  };
+})();
+
+// ---------------- STUDY: live annotation of the move on the board ----------------
+(function () {
+  const own = new WeakMap();   // node -> { auto, locked }
+
+  function currentRec(fen) {
+    const k = OlyAutoAnno.fenKey(fen);
+    let local = null, cloud = null;
+    if (studyEngineSearchFen && OlyAutoAnno.fenKey(studyEngineSearchFen) === k) {
+      local = OlyAutoAnno.recFromStore(studyPV, studyLastDepth, studyCfg.lines);
+    }
+    if (studyCloud && studyCloud.fen && OlyAutoAnno.fenKey(studyCloud.fen) === k) {
+      cloud = OlyAutoAnno.recFromStore(studyCloud.pv, studyCloud.depth, studyCfg.lines);
+    }
+    return OlyAutoAnno.pick(local, cloud);
+  }
+
+  OlyAutoAnno.onTick(function () {
+    if (!OlyAutoAnno.cfg.study || !studyEngineEnabled || !studyChess) return;
+
+    const fen = studyChess.fen();
+    const rec = currentRec(fen);
+    if (rec) OlyAutoAnno.remember(fen, rec);
+
+    const node = studyCurrentNode;
+    if (!node || !node.move || !node.parent || !node.fen) return;
+    if (OlyAutoAnno.fenKey(node.fen) !== OlyAutoAnno.fenKey(fen)) return;
+
+    // manual control always wins
+    let st = own.get(node);
+    if (st && st.locked) return;
+    if (st && node.annotation !== st.auto) { st.locked = true; return; }
+    if (!st && node.annotation) return;
+
+    const parentFen = node.parent.fen;
+    if (!parentFen) return;
+    const before = OlyAutoAnno.lookup(parentFen);
+    if (!before) { OlyAutoAnno.fetchSaved(parentFen); return; }
+    const after = OlyAutoAnno.lookup(fen);
+
+    const m = node.move;
+    const uci = (m.from || "") + (m.to || "") + (m.promotion || "");
+    if (!m.from || !m.to) return;
+
+    const key = OlyAutoAnno.classify(before, after, parentFen, fen, uci);
+    if (key === undefined) return;
+    if (!st) { st = { auto: null, locked: false }; own.set(node, st); }
+    if (key === (node.annotation || null)) { st.auto = key; return; }
+
+    node.annotation = key;
+    st.auto = key;
+    try { renderStudyNotationTree(); } catch (e) {}
+    try { if (studyCurrentNode === node) showStudyMoveMarker(node); } catch (e) {}
+  });
+})();
+
 
 // =====================================================
 // ☁️ STUDY ENGINE — LICHESS CLOUD EVAL (HYBRID)
@@ -249326,6 +249635,122 @@ function initLivePuzzleStockfish() {
   }
   paint();
 }
+
+// =====================================================
+// 🏷️ LIVE CLASSROOM — AUTO ANNOTATION ("Show annotation")
+// Isolated: reads the lpSf engine state, writes through the
+// same lpLiveAnnotations + render + broadcast path as the
+// manual annotation palette.
+// =====================================================
+const lpAutoOwn = {};            // targetId -> { auto, locked }
+let lpAutoLastTarget = null;
+const lpAutoBefore = {};         // targetId|afterKey -> { fen, uci }
+
+function lpAutoCurrentRec(fen) {
+  const k = OlyAutoAnno.fenKey(fen);
+  let local = null, cloud = null;
+  if (!lpSfWaitingForStop && lpSfSearchFen && OlyAutoAnno.fenKey(lpSfSearchFen) === k) {
+    local = OlyAutoAnno.recFromStore(lpSfPV, lpSfLastDepth, lpSfCfg.lines);
+  }
+  if (lpSfCloud && lpSfCloud.fen && OlyAutoAnno.fenKey(lpSfCloud.fen) === k) {
+    cloud = OlyAutoAnno.recFromStore(lpSfCloud.pv, lpSfCloud.depth, lpSfCfg.lines);
+  }
+  return OlyAutoAnno.pick(local, cloud);
+}
+
+// find the position (already analysed) from which target.from -> target.to leads to the displayed position
+function lpAutoFindBefore(target, afterFen) {
+  const afterKey = OlyAutoAnno.fenKey(afterFen);
+  const memo = target.targetId + "|" + afterKey;
+  if (lpAutoBefore[memo]) return lpAutoBefore[memo];
+  const fromSq = target.from, toSq = target.to;
+  if (!fromSq || !toSq) return null;
+  const promos = [undefined, "q", "r", "b", "n"];
+  // candidates: every position the engine has produced a result for in this session (most recent first)
+  const keys = Array.from(OlyAutoAnno._keys()).reverse();
+  for (const k of keys) {
+    const fen = OlyAutoAnno._fenOf(k);
+    if (!fen || k === afterKey) continue;
+    let c;
+    try { c = new Chess(fen); } catch (e) { continue; }
+    const pc = c.get(fromSq);
+    if (!pc || pc.color !== c.turn()) continue;
+    for (const pr of promos) {
+      let mv = null;
+      try { mv = c.move({ from: fromSq, to: toSq, promotion: pr }); } catch (e) { mv = null; }
+      if (!mv) continue;
+      const res = OlyAutoAnno.fenKey(c.fen());
+      c.undo();
+      if (res === afterKey) {
+        const out = { fen: fen, uci: fromSq + toSq + (mv.promotion || "") };
+        lpAutoBefore[memo] = out;
+        return out;
+      }
+    }
+  }
+  return null;
+}
+
+function lpAutoBroadcast(target, key) {
+  const ch = window.movesChannel;
+  if (!ch) return;
+  try {
+    ch.send({
+      type: "broadcast",
+      event: "live_move_annotation",
+      payload: {
+        targetId: target.targetId,
+        annotation: key || null,
+        nag: key ? ((typeof annotationToNAG !== "undefined" && annotationToNAG[key]) || null) : null,
+        mode: target.mode || "live",
+        moveIndex: target.moveIndex ?? null,
+        from: target.from || null,
+        to: target.to || null,
+        fen: target.fen || null
+      }
+    });
+  } catch (e) {}
+}
+
+OlyAutoAnno.onTick(function () {
+  if (!OlyAutoAnno.cfg.lp || !lpSfEnabled || !isAdmin || !lpSfFen) return;
+
+  const fen = lpSfFen;
+  const rec = lpAutoCurrentRec(fen);
+  if (rec) OlyAutoAnno.remember(fen, rec);
+
+  const target = window.lpLiveCurrentTarget;
+  const id = target && target.targetId;
+
+  // moving to another move wipes the previous mark in the classroom, so forget what we owned there
+  if (id !== lpAutoLastTarget) {
+    if (lpAutoLastTarget) delete lpAutoOwn[lpAutoLastTarget];
+    lpAutoLastTarget = id || null;
+  }
+  if (!id || !target.from || !target.to) return;
+
+  const cur = window.lpLiveAnnotations[id] || null;
+  let st = lpAutoOwn[id];
+  if (st && st.locked) return;
+  if (st && cur !== st.auto) { st.locked = true; return; }
+  if (!st && cur) return;
+
+  const bf = lpAutoFindBefore(target, fen);
+  if (!bf) return;
+  const before = OlyAutoAnno.lookup(bf.fen);
+  const after = OlyAutoAnno.lookup(fen);
+  const key = OlyAutoAnno.classify(before, after, bf.fen, fen, bf.uci);
+  if (key === undefined) return;
+
+  if (!st) { st = { auto: null, locked: false }; lpAutoOwn[id] = st; }
+  if (key === cur) { st.auto = key; return; }
+
+  if (key) window.lpLiveAnnotations[id] = key;
+  else delete window.lpLiveAnnotations[id];
+  st.auto = key;
+  try { window.renderLiveMoveAnnotation(target); } catch (e) {}
+  lpAutoBroadcast(target, key);
+});
 
 function lpCreateAnalysisNode(parentId, move) {
   const id = "an_" + (++analysisNodeCounter) + "_" + Date.now().toString(36);
