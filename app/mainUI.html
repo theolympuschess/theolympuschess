@@ -160465,16 +160465,18 @@ function beginStudyEngineSearch() {
 
   studyEngineSearchFen = pending.fen;
   studyEngineSearching = true;
+  sfxResetLocalCheckpoint(studyLocalCheckpointState, pending.fen);
 
   studyApplyEngineOptions();
   studyEngine.postMessage("position fen " + pending.fen);
-  studyEngine.postMessage(sfxGoCommand(studyCfg.timeSec));   // > 60s = go infinite
+  studyEngine.postMessage(sfxLocalGoCommand(studyCfg.timeSec)); // exact selected timer, or infinite
 }
 
 
 // ===== ENGINE STATE =====
 let studyLastDepth = 0;
-const STUDY_MIN_EVAL_DEPTH = 6;
+const studyLocalCheckpointState = { fen: null, depth: 0, count: 0, savedAt: 0 };
+const STUDY_MIN_EVAL_DEPTH = 4; // show the local fallback earlier while it continues searching
 
 // =====================================================
 // 🎨 LICHESS-STYLE FORMATTING (figurines, numbered PVs, 1-decimal evals)
@@ -160530,7 +160532,7 @@ function studyFirstSan(fen, uciLine) {
 const SFX_DB_NAME = "olympus_engine_cache";
 const SFX_STORE = "pos";
 const SFX_MAX_ENTRIES = 40000;
-const SFX_MIN_LOCAL_DEPTH = 16;      // shallower local searches are not worth saving
+const SFX_MIN_LOCAL_DEPTH = 12;      // save a useful local fallback without waiting for a long search
 const SFX_TB_URL = "https://tablebase.lichess.ovh/standard";
 const SFX_CLOUD_URL = "https://lichess.org/api/cloud-eval";
 const SFX_CLOUD_MAX_LINES = 5;       // cloud-eval serves up to 5 lines
@@ -160551,6 +160553,50 @@ const SFX_FETCH_TIMEOUT_MS = 5000;        // a slow remote lookup must not hold 
 
 function sfxGoCommand(timeSec) {
   return timeSec > 60 ? "go infinite" : "go movetime " + (timeSec * 1000);
+}
+
+// Used only by the local Stockfish workers. Respect the exact user-selected
+// timer; the 65-second slider value is the existing infinite-analysis sentinel.
+// Cloud-eval and tablebase requests do not use this helper.
+function sfxLocalGoCommand(timeSec) {
+  const requested = Number(timeSec);
+  return sfxGoCommand(Number.isFinite(requested) && requested >= 5 ? requested : 30);
+}
+
+// Periodic local-only checkpoint for infinite searches. Each saved snapshot
+// contains only PV rows reported at the same Stockfish depth, avoiding a mix
+// of fresh and stale MultiPV rows. The normal cache rank guard still prevents
+// these local snapshots from replacing cloud or tablebase records.
+function sfxCheckpointLocalInfinite(enabled, fen, pvStore, depth, lines, state) {
+  if (!enabled || !fen || !pvStore || !state || depth < SFX_MIN_LOCAL_DEPTH) return;
+  const snapshot = {};
+  for (let i = 1; i <= lines; i++) {
+    const e = pvStore[String(i)];
+    if (!e || !e.uci || e._depth !== depth) break;
+    snapshot[String(i)] = e;
+  }
+  const count = Object.keys(snapshot).length;
+  if (!count || !snapshot["1"]) return;
+
+  const now = Date.now();
+  const advanced = depth >= (state.depth || 0) + 2;
+  const moreLinesAtSameDepth = depth === state.depth && count > (state.count || 0);
+  const periodic = depth > (state.depth || 0) && now - (state.savedAt || 0) >= 15000;
+  if (!advanced && !moreLinesAtSameDepth && !periodic) return;
+
+  state.fen = fen;
+  state.depth = depth;
+  state.count = count;
+  state.savedAt = now;
+  sfxSaveLocal(fen, snapshot, depth, lines);
+}
+
+function sfxResetLocalCheckpoint(state, fen) {
+  if (!state) return;
+  state.fen = fen || null;
+  state.depth = 0;
+  state.count = 0;
+  state.savedAt = 0;
 }
 function sfxTimeLabel(timeSec) {
   return timeSec > 60 ? "∞" : timeSec + "s";
@@ -161067,7 +161113,7 @@ async function sfxResolve(fen, o, isStale, onResultRaw) {
     pending.push(
       sfxCacheGet(fen).then((rec) => {
         if (!rec || isStale()) return;
-        const badge = rec.src === "cloud" ? "cache" : "local";
+        const badge = (rec.src === "cloud" || rec.src === "local") ? "cache" : "local";
         const cachedResult = sfxResult(fen, rec, badge);
         if (cachedResult) onResult(cachedResult);
       }).catch(() => {})
@@ -161157,7 +161203,11 @@ function sfxSourceBadge(el, kind) {
 }
 
 function studySaveLocalToCache() {
-  if (!studyCfg.cache) return;
+  if (!studyCfg.cache) return; // Remember evaluations on this device checkbox
+  if (studyCloud && studyCloud.fen && studyEngineSearchFen &&
+      sfxKey(studyCloud.fen) === sfxKey(studyEngineSearchFen) &&
+      (studyCloud.src === "cloud" || studyCloud.src === "tb")) return;
+  // Save only this engine's local fallback; the shared cache rank guard protects cloud/TB records.
   sfxSaveLocal(studyEngineSearchFen, studyPV, studyLastDepth, studyCfg.lines);
 }
 
@@ -161487,8 +161537,13 @@ function studyCloudWins() {
   if (!studyCloud) return false;
   // Cloud and tablebase are authoritative regardless of local depth or MultiPV count.
   if (studyCloud.src === "tb" || studyCloud.src === "cloud") return true;
-  // A remembered local result is only a temporary fallback until live Stockfish responds.
-  return studyLastDepth <= 0 && Object.keys(studyPV).length === 0;
+  // A saved local result remains the visible fallback while the current live
+  // search is at or below its stored depth. LOCAL takes over only after it
+  // produces a strictly deeper result.
+  if (studyCloud.src === "local" && studyCloud.badge === "cache") {
+    return studyLastDepth <= (studyCloud.depth || 0);
+  }
+  return Object.keys(studyPV).length === 0;
 }
 
 function setStudyEvalBox(cp, mate) {
@@ -161600,7 +161655,7 @@ function studyReassertCloud() {
   const wantDepth = String(studyCloud.src === "tb" ? "TB" : studyCloud.depth);
   if (depthBox && depthBox.textContent !== wantDepth) depthBox.textContent = wantDepth;
   const srcBox = document.getElementById("studyEngineSrc");
-  if (srcBox && !srcBox.textContent) setStudySrcBadge(studyCloud.badge || studyCloud.src || "cloud");
+  if (srcBox) setStudySrcBadge(studyCloud.badge || studyCloud.src || "cloud");
 }
 
 function studyApplyCloud(cloud, fen) {
@@ -161860,9 +161915,16 @@ let evalText = "";
     line: sanPv,
     cp: rowCp,
     mate: rowMate,
-    uci: uciPv
+    uci: uciPv,
+    _depth: studyLastDepth
   };
 
+  if (studyCfg.timeSec > 60 && studyEngineSearching) {
+    const studyHigherSourceActive = !!(studyCloud && studyCloud.fen &&
+      sfxKey(studyCloud.fen) === sfxKey(analysisFen) &&
+      (studyCloud.src === "cloud" || studyCloud.src === "tb"));
+    sfxCheckpointLocalInfinite(studyCfg.cache && !studyHigherSourceActive, analysisFen, studyPV, studyLastDepth, studyCfg.lines, studyLocalCheckpointState);
+  }
   renderStudyPVLines();
 }
 
@@ -249546,6 +249608,7 @@ let lpSfPendingSearch = null;       // { gen, fen } queued until old search stop
 let lpSfPendingStart = null;        // { gen, fen } queued until engine is ready
 let lpSfPV = {};                    // local PV rows
 let lpSfLastDepth = 0;
+const lpSfLocalCheckpointState = { fen: null, depth: 0, count: 0, savedAt: 0 };
 let lpSfRenderScheduled = false;
 
 let lpSfCloud = null;               // { fen, depth, pv, count }
@@ -249598,7 +249661,11 @@ function lpSfSetBadge(kind) {
   sfxSourceBadge(lpSfEl("lpSfSrc"), kind);
 }
 function lpSfSaveLocalToCache() {
-  if (!lpSfCfg.cache) return;
+  if (!lpSfCfg.cache) return; // Remember evaluations on this device checkbox
+  if (lpSfCloud && lpSfCloud.fen && lpSfSearchFen &&
+      sfxKey(lpSfCloud.fen) === sfxKey(lpSfSearchFen) &&
+      (lpSfCloud.src === "cloud" || lpSfCloud.src === "tb")) return;
+  // Save only this engine's local fallback; the shared cache rank guard protects cloud/TB records.
   sfxSaveLocal(lpSfSearchFen, lpSfPV, lpSfLastDepth, lpSfCfg.lines);
 }
 
@@ -249614,8 +249681,12 @@ function lpSfCloudWins() {
   if (!lpSfCloud) return false;
   // Cloud and tablebase always control the displayed result when present.
   if (lpSfCloud.src === "tb" || lpSfCloud.src === "cloud") return true;
-  // A remembered local result is only a temporary fallback until live Stockfish responds.
-  return lpSfLastDepth <= 0 && Object.keys(lpSfPV).length === 0;
+  // Keep a saved local evaluation visible until the live classroom search
+  // exceeds the depth stored on this device.
+  if (lpSfCloud.src === "local" && lpSfCloud.badge === "cache") {
+    return lpSfLastDepth <= (lpSfCloud.depth || 0);
+  }
+  return Object.keys(lpSfPV).length === 0;
 }
 
 function lpSfRenderRows(message) {
@@ -249697,7 +249768,7 @@ function lpSfReassertCloud() {
   const wantDepth = String(lpSfCloud.src === "tb" ? "TB" : lpSfCloud.depth);
   if (d && d.textContent !== wantDepth) d.textContent = wantDepth;
   const srcBox = lpSfEl("lpSfSrc");
-  if (srcBox && !srcBox.textContent) lpSfSetBadge(lpSfCloud.badge || lpSfCloud.src || "cloud");
+  if (srcBox) lpSfSetBadge(lpSfCloud.badge || lpSfCloud.src || "cloud");
 }
 
 function lpSfApplyCloud(cloud) {
@@ -249806,10 +249877,11 @@ function lpSfBeginSearch() {
   lpSfWaitingForStop = false;
   lpSfSearchFen = p.fen;
   lpSfSearching = true;
+  sfxResetLocalCheckpoint(lpSfLocalCheckpointState, p.fen);
 
   lpSfApplyOptions();
   lpSfWorker.postMessage("position fen " + p.fen);
-  lpSfWorker.postMessage(sfxGoCommand(lpSfCfg.timeSec));   // > 60s = go infinite
+  lpSfWorker.postMessage(sfxLocalGoCommand(lpSfCfg.timeSec)); // exact selected timer, or infinite
 }
 
 function lpSfHandleInfo(line) {
@@ -249847,7 +249919,14 @@ function lpSfHandleInfo(line) {
   try { text = studyFormatPV(fen, pvMatch[2]); } catch (err) {}
   if (!text) return;
 
-  lpSfPV[String(index)] = { eval: studyRowEval(cp, mate), line: text, cp, mate, uci: pvMatch[2] };
+  lpSfPV[String(index)] = { eval: studyRowEval(cp, mate), line: text, cp, mate, uci: pvMatch[2], _depth: lpSfLastDepth };
+
+  if (lpSfCfg.timeSec > 60 && lpSfSearching) {
+    const lpHigherSourceActive = !!(lpSfCloud && lpSfCloud.fen &&
+      sfxKey(lpSfCloud.fen) === sfxKey(fen) &&
+      (lpSfCloud.src === "cloud" || lpSfCloud.src === "tb"));
+    sfxCheckpointLocalInfinite(lpSfCfg.cache && !lpHigherSourceActive, fen, lpSfPV, lpSfLastDepth, lpSfCfg.lines, lpSfLocalCheckpointState);
+  }
 
   if (index === 1 && !lpSfCloudWins() && (mate !== null || lpSfLastDepth >= STUDY_MIN_EVAL_DEPTH)) {
     lpSfSetHeader(cp, mate);
