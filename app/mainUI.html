@@ -42966,7 +42966,7 @@ right:0;
 
 <button class="nav-btn" data-tab="openingRepertoire" id="openingRepertoireNavBtn">
   📗
- Opening Index
+ Opening Index ECO
 </button>
 
 
@@ -54667,7 +54667,7 @@ class="lp-admin-btn"
       </button>
 
       <button class="btn-primary" id="editorApply">
-        ✍🏻️ Use in Assignment Board
+        📘 Use in Study Board
       </button>
 
       <div class="editor-field">
@@ -119358,6 +119358,11 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
 
           </div>
 
+          <div id="opcrv-actions">
+            <button type="button" id="opcrvCopy" class="opcrv-btn">📋 Copy PGN</button>
+            <button type="button" id="opcrvStudy" class="opcrv-btn opcrv-study">📘 Use in Study Board</button>
+          </div>
+
           <div id="ogrMessage" class="ogr-hidden"></div>
 
         </div>
@@ -128523,7 +128528,7 @@ Submit solution</button>
       <button type="button"
         class="olab-tab"
         id="olab-openingStatsTabBtn">
-  📘 Opening Practice Stats
+  📘 Opening Index Stats
 </button>
       <button type="button" class="olab-tab" data-olab-tab="training" role="tab" aria-selected="false">🏆 Ratings</button>
       <button type="button" class="olab-tab" data-olab-tab="xpAnalytics" role="tab" aria-selected="false">📈 XP Analytics</button>
@@ -130449,36 +130454,40 @@ document
   document.getElementById("editorApply").addEventListener("click", () => {
   if (!editorBoard) return;
 
-  const fen = document.getElementById("editorFEN").value;
+  const rawFen = document.getElementById("editorFEN").value;
 
-  // ✅ switch to Analysis Board tab (correct key)
-  const analysisBtn = document.querySelector('[data-tab="board"]');
-  if (analysisBtn) analysisBtn.click();
+  // 🔒 normalise + validate the position before sending it anywhere
+  let fen = "";
+  try { fen = normalizeEditorFEN(rawFen); } catch (e) { fen = String(rawFen || "").trim(); }
 
-  // ✅ load FEN safely after board is visible
-  setTimeout(() => {
-    if (board && chess) {
-  // 🔥 HARD RESET engine (critical for castling)
-  chess.reset();
-
-  // 🔥 Load normalized FEN
-  const safeFen = normalizeEditorFEN(fen);
-  chess.load(safeFen);
-
-  // 🔥 Force board sync
-  board.position(safeFen, false);
-
-  // 🔄 reset UI state
-  moveHistory = [];
-
-  if (typeof renderMoveList === "function") {
-    renderMoveList();
+  const probe = new Chess();
+  if (!fen || probe.load(fen) === false) {
+    alert("This position is not valid, so it cannot be added to the Study Board.");
+    return;
   }
 
-  stopEngine();
-}
+  // 📘 One new Study chapter that starts from this exact position
+  const pgn =
+`[Event "Board Editor"]
+[ChapterName "Editor position"]
+[SetUp "1"]
+[FEN "${fen}"]
 
-  }, 120);
+*`;
+
+  // go to the Study tab, then add the chapter (never replaces existing chapters)
+  document.querySelector('.nav-btn[data-tab="study"]')?.click();
+
+  let tries = 0;
+  const addWhenReady = () => {
+    if (typeof window.olympusAddStudyChapter === "function") {
+      window.olympusAddStudyChapter("Editor position", pgn);
+      return;
+    }
+    if (++tries < 15) setTimeout(addWhenReady, 200);
+    else console.error("❌ Study Board is not ready");
+  };
+  setTimeout(addWhenReady, 180);   // let the Study tab finish opening first
 });
 
 document.getElementById("copyFenBtn").addEventListener("click", () => {
@@ -153665,6 +153674,54 @@ refreshStudyOpeningName();
   }
 
   console.log("📘 New chapter created (memory mode):", title);
+};
+
+
+// ============================================
+// 🔗 OLYMPUS STUDY BRIDGE (isolated)
+// Adds ONE new chapter from a PGN (never replaces existing chapters)
+// and opens it. Used by: Board Editor, Game Review.
+// ============================================
+window.olympusAddStudyChapter = function (title, pgn) {
+  try {
+    const text = String(pgn || "").trim();
+    if (!text) return false;
+
+    if (!studyState.chapters) studyState.chapters = [];
+    if (!studyState.chapterTrees) studyState.chapterTrees = {};
+
+    // unique chapter name
+    const base = (String(title || "").trim()) || `Chapter ${studyState.chapters.length + 1}`;
+    let name = base;
+    let n = 2;
+    while (studyState.chapters.some(c => c.title === name)) {
+      name = `${base} (${n++})`;
+    }
+
+    studyState.chapters.push({ title: name, pgn: text });
+    const newIndex = studyState.chapters.length - 1;
+
+    // build this chapter's tree now (exactly like a normal import)
+    buildStudyTreeFromPgn(text, extractFenFromPgn(text));
+    studyState.chapterTrees[newIndex] = studyMoveTreeRoot;
+
+    renderStudyChapters();
+
+    // open the new chapter
+    setTimeout(() => {
+      const els = document.querySelectorAll(".study-chapter");
+      const el = els[newIndex] || els[els.length - 1];
+      if (el) el.click();
+      // scroll ONLY the chapter list to the bottom (never the page)
+      const lst = document.getElementById("studyList");
+      if (lst) lst.scrollTop = lst.scrollHeight;
+    }, 60);
+
+    return true;
+  } catch (err) {
+    console.error("❌ olympusAddStudyChapter failed:", err);
+    return false;
+  }
 };
 
 
@@ -291644,6 +291701,224 @@ height: 34px;
 })();
 </script>
 <!-- ===================== /OLYMPUS POST-GAME REVIEW POPUP ===================== -->
+
+<!-- =====================================================================
+     OLYMPUS UI ADDITIONS (fully isolated, three independent parts)
+       1) opcrv-  : Game Review  → "Copy PGN" + "Use in Study Board"
+       2) opcsh-  : Study sidebar → empty-state hint
+       3) opcmp-  : Live-match replay modal → always fixed on screen
+     Every selector is prefixed, nothing global is overridden.
+     ===================================================================== -->
+<style id="opcadd-style">
+/* ---------- 1) Game Review action row ---------- */
+#opcrv-actions{ display:flex; gap:8px; flex-wrap:wrap; margin-top:8px; }
+#opcrv-actions .opcrv-btn{
+  all:unset; box-sizing:border-box;
+  flex:1 1 130px; min-height:38px; padding:9px 12px;
+  display:flex; align-items:center; justify-content:center; gap:6px;
+  border-radius:10px; border:1px solid rgba(255,255,255,.12) !important;
+  background:rgba(255,255,255,.07) !important; color:#fff !important;
+  font:800 13px/1.1 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  text-align:center; cursor:pointer; user-select:none;
+  transition:background .15s ease, transform .12s ease, border-color .15s ease;
+}
+#opcrv-actions .opcrv-btn:hover{ background:rgba(255,255,255,.13) !important; }
+#opcrv-actions .opcrv-btn:active{ transform:scale(.97); }
+#opcrv-actions .opcrv-btn:focus-visible{ outline:2px solid #8fd0ff; outline-offset:2px; }
+#opcrv-actions .opcrv-study{
+  background:linear-gradient(135deg,#ffd447,#f0a81c) !important;
+  border-color:rgba(255,255,255,.25) !important; color:#2b1d00 !important;
+}
+#opcrv-actions .opcrv-study:hover{ background:linear-gradient(135deg,#ffdd6b,#f6b633) !important; }
+#opcrv-actions .opcrv-btn.opcrv-ok{ background:rgba(47,191,113,.25) !important; border-color:rgba(47,191,113,.55) !important; color:#9df0c1 !important; }
+#opcrv-actions .opcrv-btn.opcrv-bad{ background:rgba(255,92,92,.2) !important; border-color:rgba(255,92,92,.5) !important; color:#ffb4b4 !important; }
+
+/* ---------- 2) Study sidebar empty hint ---------- */
+#opcsh-hint{
+  flex:0 0 auto; margin:14px 4px 0; padding:16px 14px;
+  border:1.5px dashed rgba(255,255,255,.2); border-radius:12px;
+  text-align:center; color:rgba(255,255,255,.55);
+  font:500 13px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  background:transparent; pointer-events:none; user-select:none;
+  opacity:0; transition:opacity .35s ease;
+}
+#opcsh-hint.opcsh-on{ opacity:1; }
+#opcsh-hint.opcsh-off{ display:none; }
+#opcsh-hint .opcsh-ico{ display:block; font-size:26px; margin-bottom:6px; opacity:.8; }
+#opcsh-hint .opcsh-t{ display:block; font-weight:800; font-size:14px; color:rgba(255,255,255,.7); margin-bottom:4px; }
+#opcsh-hint b{ color:rgba(255,215,0,.85); font-weight:700; }
+
+/* ---------- 3) Live-match replay modal: always on screen ---------- */
+#mpReplayModal{
+  position:fixed !important; inset:0 !important;
+  display:flex; align-items:center; justify-content:center;
+  z-index:1000000 !important;
+  padding:12px; box-sizing:border-box;
+  overflow:hidden; overscroll-behavior:contain;
+}
+#mpReplayModal.hidden{ display:none !important; }
+#mpReplayModal .mp-replay-box{
+  margin:auto;
+  width:min(92vw,520px,max(300px,calc(100vh - 215px)));
+  max-height:calc(100vh - 24px);
+  overflow:auto; overscroll-behavior:contain;
+}
+@supports (height:100dvh){
+  #mpReplayModal .mp-replay-box{
+    width:min(92vw,520px,max(300px,calc(100dvh - 215px)));
+    max-height:calc(100dvh - 24px);
+  }
+}
+</style>
+
+<script id="opcadd-script">
+(function () {
+  "use strict";
+  if (window.__opcAddLoaded) return;
+  window.__opcAddLoaded = true;
+
+  function $(id) { return document.getElementById(id); }
+
+  /* =====================================================
+     1) GAME REVIEW — Copy PGN / Use in Study Board
+     ===================================================== */
+  (function reviewButtons() {
+    var host = $("opcrv-actions");
+    if (!host) return;
+    var copyBtn = $("opcrvCopy"), studyBtn = $("opcrvStudy");
+    if (!copyBtn || !studyBtn) return;
+
+    function pgnText() {
+      var box = $("ogrPgnInput");
+      return box ? String(box.value || "").trim() : "";
+    }
+
+    function flash(btn, text, cls) {
+      var old = btn.getAttribute("data-label") || btn.textContent;
+      btn.setAttribute("data-label", old);
+      btn.textContent = text;
+      btn.classList.add(cls);
+      clearTimeout(btn._opcT);
+      btn._opcT = setTimeout(function () {
+        btn.textContent = btn.getAttribute("data-label");
+        btn.classList.remove("opcrv-ok", "opcrv-bad");
+      }, 1600);
+    }
+
+    function legacyCopy(text) {
+      var ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0";
+      document.body.appendChild(ta);
+      ta.select();
+      var ok = false;
+      try { ok = document.execCommand("copy"); } catch (e) {}
+      document.body.removeChild(ta);
+      return ok;
+    }
+
+    copyBtn.addEventListener("click", function () {
+      var t = pgnText();
+      if (!t) { flash(copyBtn, "Nothing to copy", "opcrv-bad"); return; }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(t).then(
+          function () { flash(copyBtn, "✅ Copied!", "opcrv-ok"); },
+          function () { var ok2 = legacyCopy(t); flash(copyBtn, ok2 ? "✅ Copied!" : "Copy failed", ok2 ? "opcrv-ok" : "opcrv-bad"); }
+        );
+      } else {
+        var ok = legacyCopy(t);
+        flash(copyBtn, ok ? "✅ Copied!" : "Copy failed", ok ? "opcrv-ok" : "opcrv-bad");
+      }
+    });
+
+    function tag(pgn, name) {
+      var m = pgn.match(new RegExp("\\[" + name + "\\s+\"([^\"]*)\"\\]", "i"));
+      return m ? m[1].trim() : "";
+    }
+
+    studyBtn.addEventListener("click", function () {
+      var t = pgnText();
+      if (!t) { flash(studyBtn, "Paste a PGN first", "opcrv-bad"); return; }
+
+      var title = tag(t, "ChapterName");
+      if (!title) {
+        var w = tag(t, "White"), b = tag(t, "Black");
+        title = (w && b && w !== "?" && b !== "?") ? (w + " vs " + b) : "Review game";
+      }
+
+      var nav = document.querySelector('.nav-btn[data-tab="study"]');
+      if (nav) nav.click();
+
+      var tries = 0;
+      function go() {
+        if (typeof window.olympusAddStudyChapter === "function") {
+          var ok = window.olympusAddStudyChapter(title, t);
+          flash(studyBtn, ok ? "✅ Added to Study" : "Could not add", ok ? "opcrv-ok" : "opcrv-bad");
+          return;
+        }
+        if (++tries < 15) setTimeout(go, 200);
+        else flash(studyBtn, "Study not ready", "opcrv-bad");
+      }
+      setTimeout(go, 180);   /* let the Study tab finish opening first */
+    });
+  })();
+
+  /* =====================================================
+     2) STUDY SIDEBAR — empty-state hint
+     ===================================================== */
+  (function studyHint() {
+    var list = $("studyList");
+    if (!list || !list.parentNode || $("opcsh-hint")) return;
+
+    var hint = document.createElement("div");
+    hint.id = "opcsh-hint";
+    hint.setAttribute("aria-hidden", "true");
+    hint.innerHTML =
+      '<span class="opcsh-ico">📘</span>' +
+      '<span class="opcsh-t">No chapters yet</span>' +
+      'Tap <b>➕ New</b> to add a chapter,<br>or <b>+ Import PGN</b> / <b>📂 Upload</b> to open a study.';
+    list.parentNode.insertBefore(hint, list);
+
+    function sync() {
+      var empty = !list.querySelector(".study-chapter");
+      if (empty) {
+        hint.classList.remove("opcsh-off");
+        requestAnimationFrame(function () { hint.classList.add("opcsh-on"); });
+      } else {
+        hint.classList.remove("opcsh-on");
+        hint.classList.add("opcsh-off");
+      }
+    }
+    new MutationObserver(sync).observe(list, { childList: true, subtree: true });
+    sync();
+  })();
+
+  /* =====================================================
+     3) LIVE-MATCH REPLAY MODAL — always fixed on screen
+     ===================================================== */
+  (function replayModal() {
+    var modal = $("mpReplayModal");
+    if (!modal) return;
+
+    /* move it out of the scrolling page container so it can never scroll away with it */
+    if (modal.parentNode !== document.body) document.body.appendChild(modal);
+
+    /* page behind must not scroll while the replay is open */
+    function box() { return modal.querySelector(".mp-replay-box"); }
+    function block(ev) {
+      if (modal.classList.contains("hidden")) return;
+      var b = box();
+      var inside = b && b.contains(ev.target);
+      if (inside && b.scrollHeight > b.clientHeight + 1) return;   /* the card itself can scroll on tiny screens */
+      if (ev.cancelable) ev.preventDefault();
+    }
+    modal.addEventListener("wheel", block, { passive: false });
+    modal.addEventListener("touchmove", block, { passive: false });
+  })();
+})();
+</script>
+<!-- ===================== /OLYMPUS UI ADDITIONS ===================== -->
 
 </body>
 <img id="academyLogo" src="favicons.png" style="display:none;" />
