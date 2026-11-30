@@ -13674,6 +13674,8 @@ body {
 .vs-replay-actions {
   display: flex;
   justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 
@@ -52688,6 +52690,11 @@ title="Voice volume"
 .study-engine-box.sf-lichess .sf-set-row input[type=range]{width:100%;accent-color:#5ba3e6;cursor:pointer}
 .study-engine-box.sf-lichess .sf-set-row input:disabled{opacity:.4;cursor:not-allowed}
 .study-engine-box.sf-lichess .sf-val{text-align:right;font-family:monospace;color:#e6e8f2}
+.study-engine-box.sf-lichess .sf-set-row.sf-chk{grid-template-columns:1fr 18px 52px}
+.study-engine-box.sf-lichess .sf-set-row.sf-chk label{line-height:1.25}
+.study-engine-box.sf-lichess .sf-set-row.sf-chk input[type=checkbox]{width:16px;height:16px;accent-color:#5ba3e6;cursor:pointer;margin:0}
+.study-engine-box.sf-lichess .sf-clear{justify-self:end;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.14);border-radius:6px;color:#e6e8f2;font-size:12px;padding:2px 7px;cursor:pointer}
+.study-engine-box.sf-lichess .sf-clear:hover{background:rgba(255,255,255,.15)}
 .study-engine-box.sf-lichess .engine-lines{margin-top:8px;padding-right:0;overflow:visible}
 .study-engine-box.sf-lichess .engine-lines .engine-line.sf-row{display:flex;align-items:baseline;gap:10px;height:30px;box-sizing:border-box;margin:0;padding:0 8px;border-radius:0;border:0;border-top:1px solid #2c3060;background:transparent;color:#d7dbe8;font-family:"Segoe UI Symbol","Noto Sans Symbols 2","JetBrains Mono",monospace;font-size:13px;font-weight:500;line-height:30px}
 .study-engine-box.sf-lichess .engine-lines .engine-line.sf-row:nth-child(odd){background:rgba(255,255,255,.035)}
@@ -52733,12 +52740,12 @@ title="Voice volume"
   <div id="studySfSettings" class="sf-settings" style="display:none">
     <div class="sf-set-row">
       <label for="sfLines">Multiple lines</label>
-      <input id="sfLines" type="range" min="1" max="5" step="1">
+      <input id="sfLines" type="range" min="1" max="10" step="1">
       <span id="sfLinesVal" class="sf-val"></span>
     </div>
     <div class="sf-set-row">
       <label for="sfTime">Search time</label>
-      <input id="sfTime" type="range" min="5" max="60" step="5">
+      <input id="sfTime" type="range" min="5" max="65" step="5" title="Above 60s the search runs until you move (infinite)">
       <span id="sfTimeVal" class="sf-val"></span>
     </div>
     <div class="sf-set-row">
@@ -52750,6 +52757,16 @@ title="Voice volume"
       <label for="sfHash">Memory</label>
       <input id="sfHash" type="range" min="0" max="5" step="1">
       <span id="sfHashVal" class="sf-val"></span>
+    </div>
+    <div class="sf-set-row sf-chk" title="Exact results for positions with 7 pieces or fewer (Lichess tablebase)">
+      <label for="sfTablebase">Cloud endgame tablebase</label>
+      <input id="sfTablebase" type="checkbox">
+      <span></span>
+    </div>
+    <div class="sf-set-row sf-chk" title="Remember evaluations on this device so revisited positions load instantly">
+      <label for="sfCache">Remember evaluations on this device</label>
+      <input id="sfCache" type="checkbox">
+      <button id="sfCacheClear" type="button" class="sf-clear" title="Clear saved evaluations">&#128465;</button>
     </div>
   </div>
 
@@ -53351,13 +53368,88 @@ data-role="admin-only">
 
       <div id="mpReplayBoard"></div>
 
-      <div class="mp-replay-controls">
-        <button id="mpPrevMove">⏮ Prev</button>
-        <button id="mpNextMove">Next ⏭</button>
-        <button id="mpCopyReplayPGN">📋 Copy PGN</button>
-        <button id="mpOpenInAnalysis" class="btn-success">🔎Analysis</button>
-        <button id="mpOpenInStudy" class="btn-warning">⭐Review</button>
-      </div>
+  <!-- ===== Replay buttons (isolated: every rule is scoped to #mpReplayModal .mpx-controls) ===== -->
+<style>
+#mpReplayModal .mpx-controls{
+  display:grid;
+  grid-template-columns:repeat(3,1fr);
+  gap:8px;
+  margin-top:12px;
+}
+#mpReplayModal .mpx-controls .mpx-btn{
+  all:unset;                       /* ignore any global button / .btn-* styles */
+  box-sizing:border-box;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  gap:6px;
+  min-height:40px;
+  padding:8px 10px;
+  border-radius:10px;
+  border:1px solid rgba(255,255,255,.12);
+  background:rgba(255,255,255,.07);
+  color:#e8ebf7;
+  font:700 13px/1.1 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  text-align:center;
+  white-space:nowrap;
+  cursor:pointer;
+  user-select:none;
+  -webkit-tap-highlight-color:transparent;
+  transition:transform .12s ease, background .15s ease, box-shadow .15s ease, border-color .15s ease;
+}
+#mpReplayModal .mpx-controls .mpx-btn:hover{
+  background:rgba(255,255,255,.13);
+  border-color:rgba(255,255,255,.22);
+  transform:translateY(-1px);
+}
+#mpReplayModal .mpx-controls .mpx-btn:active{ transform:translateY(0) scale(.97); }
+#mpReplayModal .mpx-controls .mpx-btn:focus-visible{ outline:2px solid #7cc4ff; outline-offset:2px; }
+
+/* Server Review = green */
+#mpReplayModal .mpx-controls .mpx-server{
+  grid-column:span 3;
+  background:linear-gradient(135deg,#2fbf71,#1e9a57);
+  border-color:rgba(255,255,255,.2);
+  color:#06210f;
+  box-shadow:0 4px 14px rgba(47,191,113,.28);
+}
+#mpReplayModal .mpx-controls .mpx-server:hover{
+  background:linear-gradient(135deg,#3ad07e,#25ab63);
+  border-color:rgba(255,255,255,.35);
+  box-shadow:0 6px 18px rgba(47,191,113,.42);
+}
+
+/* Local Review = gold */
+#mpReplayModal .mpx-controls .mpx-local{
+  grid-column:span 3;
+  background:linear-gradient(135deg,#ffd447,#f0a81c);
+  border-color:rgba(255,255,255,.25);
+  color:#2b1d00;
+  box-shadow:0 4px 14px rgba(240,168,28,.25);
+}
+#mpReplayModal .mpx-controls .mpx-local:hover{
+  background:linear-gradient(135deg,#ffdd6b,#f6b633);
+  box-shadow:0 6px 18px rgba(240,168,28,.4);
+}
+
+/* wide screens: Prev / Next / Copy on top, the two review buttons share the row below */
+@media (min-width:420px){
+  #mpReplayModal .mpx-controls .mpx-server,
+  #mpReplayModal .mpx-controls .mpx-local{ grid-column:span 3; }
+  #mpReplayModal .mpx-controls{ grid-template-columns:repeat(6,1fr); }
+  #mpReplayModal .mpx-controls .mpx-nav{ grid-column:span 2; }
+  #mpReplayModal .mpx-controls .mpx-server,
+  #mpReplayModal .mpx-controls .mpx-local{ grid-column:span 3; }
+}
+</style>
+
+<div class="mp-replay-controls mpx-controls">
+  <button id="mpPrevMove" class="mpx-btn mpx-nav">⏮ Prev</button>
+  <button id="mpNextMove" class="mpx-btn mpx-nav">Next ⏭</button>
+  <button id="mpCopyReplayPGN" class="mpx-btn mpx-nav">📋 Copy PGN</button>
+  <button id="mpOpenInAnalysis" class="btn-success mpx-btn mpx-server">🌐 Server Review</button>
+  <button id="mpOpenInStudy" class="btn-warning mpx-btn mpx-local">⭐ Local Review</button>
+</div>
 
     </div>
     
@@ -54025,6 +54117,11 @@ data-role="admin-only">
 #lpStockfishPanel.lpx .lpx-set-row input[type=range]{width:100%;accent-color:#5ba3e6;cursor:pointer}
 #lpStockfishPanel.lpx .lpx-set-row input:disabled{opacity:.4;cursor:not-allowed}
 #lpStockfishPanel.lpx .lpx-val{text-align:right;font-family:monospace;color:#e6e8f2}
+#lpStockfishPanel.lpx .lpx-set-row.lpx-chk{grid-template-columns:1fr 18px 52px}
+#lpStockfishPanel.lpx .lpx-set-row.lpx-chk label{line-height:1.25}
+#lpStockfishPanel.lpx .lpx-set-row.lpx-chk input[type=checkbox]{width:16px;height:16px;accent-color:#5ba3e6;cursor:pointer;margin:0}
+#lpStockfishPanel.lpx .lpx-clear{justify-self:end;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.14);border-radius:6px;color:#e6e8f2;font-size:12px;padding:2px 7px;cursor:pointer}
+#lpStockfishPanel.lpx .lpx-clear:hover{background:rgba(255,255,255,.15)}
 #lpStockfishPanel.lpx .lpx-lines{margin-top:8px}
 #lpStockfishPanel.lpx .lpx-row{display:flex;align-items:baseline;gap:10px;height:30px;box-sizing:border-box;padding:0 8px;border-top:1px solid rgba(255,255,255,.08);color:#d7dbe8;font-family:"Segoe UI Symbol","Noto Sans Symbols 2","JetBrains Mono",monospace;font-size:13px;line-height:30px}
 #lpStockfishPanel.lpx .lpx-row:nth-child(odd){background:rgba(255,255,255,.035)}
@@ -54053,10 +54150,12 @@ data-role="admin-only">
   </div>
 
   <div id="lpSfSettings" class="lpx-settings" style="display:none">
-    <div class="lpx-set-row"><label for="lpSfLines">Multiple lines</label><input id="lpSfLines" type="range" min="1" max="5" step="1"><span id="lpSfLinesVal" class="lpx-val"></span></div>
-    <div class="lpx-set-row"><label for="lpSfTime">Search time</label><input id="lpSfTime" type="range" min="5" max="60" step="5"><span id="lpSfTimeVal" class="lpx-val"></span></div>
+    <div class="lpx-set-row"><label for="lpSfLines">Multiple lines</label><input id="lpSfLines" type="range" min="1" max="10" step="1"><span id="lpSfLinesVal" class="lpx-val"></span></div>
+    <div class="lpx-set-row"><label for="lpSfTime">Search time</label><input id="lpSfTime" type="range" min="5" max="65" step="5" title="Above 60s the search runs until you move (infinite)"><span id="lpSfTimeVal" class="lpx-val"></span></div>
     <div class="lpx-set-row"><label for="lpSfThreads">Threads</label><input id="lpSfThreads" type="range" min="1" max="1" step="1"><span id="lpSfThreadsVal" class="lpx-val"></span></div>
     <div class="lpx-set-row"><label for="lpSfHash">Memory</label><input id="lpSfHash" type="range" min="0" max="5" step="1"><span id="lpSfHashVal" class="lpx-val"></span></div>
+    <div class="lpx-set-row lpx-chk" title="Exact results for positions with 7 pieces or fewer (Lichess tablebase)"><label for="lpSfTablebase">Cloud endgame tablebase</label><input id="lpSfTablebase" type="checkbox"><span></span></div>
+    <div class="lpx-set-row lpx-chk" title="Remember evaluations on this device so revisited positions load instantly"><label for="lpSfCache">Remember evaluations on this device</label><input id="lpSfCache" type="checkbox"><button id="lpSfCacheClear" type="button" class="lpx-clear" title="Clear saved evaluations">&#128465;</button></div>
   </div>
 
   <div id="lpSfPvLines" class="lpx-lines"></div>
@@ -118231,6 +118330,30 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
        - needs: stockfish.js (Web Worker) next to your page
 ========================================================= -->
 
+<!-- =========================================================
+     📊 OLYMPUS GAME REVIEW  (Lichess-style Stockfish analysis)
+     ---------------------------------------------------------
+     NAV BUTTON  (paste inside your nav bar, next to the others)
+
+     <button
+       class="nav-btn"
+       data-tab="gameReview"
+       id="gameReviewNavBtn"
+     >
+       📊
+       Game Review
+     </button>
+
+     Completely isolated:
+       - every CSS rule is scoped under #gameReview-section
+       - every id starts with "ogr"
+       - own chess rules engine (does NOT use chess_min.js)
+       - only global created: window.OlympusGameReview
+       - needs: stockfish/stockfish-19-lite-single.js (+ .wasm) next to your page
+       - optional: stockfish/stockfish-19-lite.js (multi-thread, needs COOP/COEP)
+       - cloud: Lichess cloud-eval + tablebase (same source as Study engine)
+========================================================= -->
+
 <style>
   #gameReview-section * { box-sizing: border-box; }
 
@@ -118840,6 +118963,131 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
     font-weight: 600;
     line-height: 1.55;
   }
+
+  /* ---------- speed & strength controls ---------- */
+  #gameReview-section .ogr-ctl-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: 12px;
+    color: #aeb3cf;
+    font-size: 12px;
+    font-weight: 800;
+  }
+  #gameReview-section .ogr-ctl-title b { color: #ffd700; font-size: 13px; }
+
+  #gameReview-section .ogr-presets {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+    margin-top: 8px;
+  }
+  #gameReview-section .ogr-preset {
+    padding: 8px 4px;
+    border-radius: 9px;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: rgba(255, 255, 255, 0.06);
+    color: #dfe3f5;
+    font-size: 11.5px;
+    font-weight: 800;
+    line-height: 1.25;
+    cursor: pointer;
+    text-align: center;
+  }
+  #gameReview-section .ogr-preset small {
+    display: block;
+    color: #858ba8;
+    font-size: 10px;
+    font-weight: 700;
+  }
+  #gameReview-section .ogr-preset:hover { background: rgba(255, 255, 255, 0.12); }
+  #gameReview-section .ogr-preset.ogr-on {
+    border-color: rgba(255, 215, 0, 0.6);
+    background: rgba(255, 215, 0, 0.14);
+    color: #ffd700;
+  }
+  #gameReview-section .ogr-preset:disabled { opacity: 0.45; cursor: not-allowed; }
+
+  #gameReview-section input[type="range"].ogr-range {
+    width: 100%;
+    margin: 8px 0 0;
+    accent-color: #ffd700;
+    cursor: pointer;
+  }
+
+  #gameReview-section .ogr-adv {
+    margin-top: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.03);
+  }
+  #gameReview-section .ogr-adv > summary {
+    padding: 9px 12px;
+    color: #aeb3cf;
+    font-size: 12px;
+    font-weight: 800;
+    cursor: pointer;
+    user-select: none;
+  }
+  #gameReview-section .ogr-adv[open] > summary { color: #ffd700; }
+  #gameReview-section .ogr-adv-body { padding: 4px 12px 12px; }
+
+  #gameReview-section .ogr-field {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 6px 0;
+    color: #aeb3cf;
+    font-size: 12px;
+    font-weight: 700;
+  }
+  #gameReview-section .ogr-field select {
+    flex: 0 0 52%;
+    max-width: 52%;
+    padding: 7px 8px;
+    border-radius: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: #171b2d;
+    color: #fff;
+    font-size: 12px;
+    font-weight: 800;
+    outline: none;
+    cursor: pointer;
+  }
+  #gameReview-section .ogr-check {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 5px 0;
+    color: #cfd3ea;
+    font-size: 12px;
+    font-weight: 700;
+    line-height: 1.35;
+    cursor: pointer;
+  }
+  #gameReview-section .ogr-check input { margin-top: 2px; accent-color: #78b887; cursor: pointer; }
+  #gameReview-section .ogr-check small { display: block; color: #858ba8; font-size: 10.5px; font-weight: 600; }
+
+  #gameReview-section .ogr-plan {
+    margin-top: 8px;
+    padding: 7px 10px;
+    border-radius: 8px;
+    background: rgba(120, 184, 135, 0.09);
+    color: #9fd3ac;
+    font-size: 11.5px;
+    font-weight: 700;
+    line-height: 1.45;
+  }
+  #gameReview-section .ogr-src-line {
+    margin-top: 8px;
+    color: #aeb3cf;
+    font-size: 11.5px;
+    font-weight: 700;
+    line-height: 1.5;
+  }
+  #gameReview-section .ogr-src-line b { color: #fff; }
 </style>
 
 <section
@@ -119002,38 +119250,85 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
             spellcheck="false"
             placeholder='[Event "Casual game"]&#10;[White "Player 1"]&#10;[Black "Player 2"]&#10;&#10;1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 ...'
           ></textarea>
-                    <div style="display:flex; align-items:center; gap:10px; margin-top:10px;">
-
-            <label
-              for="ogrTimeSelect"
-              style="color:#aeb3cf; font-size:12px; font-weight:800; white-space:nowrap;"
-            >
-              ⏱ Review time
-            </label>
-
-            <select
-              id="ogrTimeSelect"
-              style="
-                flex:1;
-                padding:9px 10px;
-                border-radius:10px;
-                border:1px solid rgba(255,255,255,0.12);
-                background:#171b2d;
-                color:#fff;
-                font-size:13px;
-                font-weight:800;
-                outline:none;
-                cursor:pointer;
-              "
-            >
-              <option value="1" selected>1 minute</option>
-              <option value="2">2 minutes</option>
-              <option value="3">3 minutes</option>
-              <option value="4">4 minutes</option>
-              <option value="5">5 minutes</option>
-            </select>
-
+          <!-- ===== SPEED & STRENGTH CONTROLS ===== -->
+          <div class="ogr-ctl-title">
+            <span>⏱ Review speed</span>
+            <b id="ogrSecLabel">30s</b>
           </div>
+
+          <div class="ogr-presets" id="ogrPresetRow">
+            <button type="button" class="ogr-preset" data-preset="lightning">⚡ Lightning<small>10s</small></button>
+            <button type="button" class="ogr-preset" data-preset="turbo">🚀 Turbo<small>20s</small></button>
+            <button type="button" class="ogr-preset" data-preset="fast">🔥 Fast<small>30s</small></button>
+            <button type="button" class="ogr-preset" data-preset="balanced">⚖️ Balanced<small>1 min</small></button>
+            <button type="button" class="ogr-preset" data-preset="deep">🧠 Deep<small>2 min</small></button>
+            <button type="button" class="ogr-preset" data-preset="max">🏔 Maximum<small>5 min</small></button>
+          </div>
+
+          <input type="range" id="ogrSecSlider" class="ogr-range" min="5" max="300" step="5" value="30"
+                 title="Total review time. The review never takes longer than this.">
+
+          <details class="ogr-adv" id="ogrAdv">
+            <summary>⚙️ Engine controls (cloud · threads · depth)</summary>
+            <div class="ogr-adv-body">
+
+              <div class="ogr-field">
+                <span>Evaluation source</span>
+                <select id="ogrSourceSel">
+                  <option value="hybrid">☁️ Cloud + Local (strongest)</option>
+                  <option value="local">🖥 Local only (offline)</option>
+                </select>
+              </div>
+
+              <div class="ogr-field">
+                <span>Engine workers</span>
+                <select id="ogrWorkersSel"></select>
+              </div>
+
+              <div class="ogr-field">
+                <span>Hash per worker</span>
+                <select id="ogrHashSel"></select>
+              </div>
+
+              <div class="ogr-field">
+                <span>Depth limit</span>
+                <select id="ogrDepthSel"></select>
+              </div>
+
+              <label class="ogr-check">
+                <input type="checkbox" id="ogrDeepenChk">
+                <span>Deepen critical moves
+                  <small>Second pass: re-searches mistakes, blunders and brilliant candidates much deeper.</small></span>
+              </label>
+
+              <label class="ogr-check">
+                <input type="checkbox" id="ogrSmartChk">
+                <span>Finish early when stable
+                  <small>Stops before the time limit once the result stops changing. Turn off to always use the full time.</small></span>
+              </label>
+
+              <label class="ogr-check">
+                <input type="checkbox" id="ogrTbChk">
+                <span>Cloud endgame tablebase
+                  <small>Exact results for positions with 7 pieces or fewer.</small></span>
+              </label>
+
+              <label class="ogr-check">
+                <input type="checkbox" id="ogrCacheChk">
+                <span>Remember evaluations on this device
+                  <small>Re-reviewing a game, or a shared opening, becomes almost instant.</small></span>
+              </label>
+
+              <div class="ogr-field" style="margin-top:4px;">
+                <span id="ogrCacheInfo">Cache: –</span>
+                <button type="button" id="ogrClearCacheBtn" class="ogr-btn" style="padding:6px 10px; font-size:11px;">🗑 Clear cache</button>
+              </div>
+
+            </div>
+          </details>
+
+          <div class="ogr-plan" id="ogrPlanText"></div>
+
 
           <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:10px;">
 
@@ -119080,7 +119375,7 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
             <div class="ogr-bar-label" id="ogrProgressLabel">0%</div>
           </div>
 
-          <div class="ogr-bar-thin" title="Time used of the 30 second limit">
+          <div class="ogr-bar-thin" title="Time used of your time limit">
             <div id="ogrTimeFill"></div>
           </div>
 
@@ -119100,6 +119395,8 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
             <span id="ogrProgressTime">0.0s / 30s</span>
           </div>
 
+          <div class="ogr-src-line" id="ogrProgressSources"></div>
+
         </div>
            <!-- SUMMARY -->
        
@@ -119115,8 +119412,8 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
      
 
               <div class="ogr-muted" style="padding:0 4px;">
-          Olympus AI runs inside your browser. The review is capped at the time you choose,
-          so the search depth depends on game length and your device. Keep this tab open while it runs.
+          Olympus AI uses Lichess cloud evaluations when they exist and Stockfish 19 in your browser for everything else.
+          The review never takes longer than the time you choose. Keep this tab open while it runs.
         </div>
 
       </div>
@@ -119145,30 +119442,114 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
      CONFIGURATION  (safe to edit)
   ========================================================= */
 
-  /* Path to your Stockfish web worker, relative to the page. */
-  const STOCKFISH_PATH = "stockfish/stockfish-19-lite-single.js";
+  /* Same engine files your Study + Classroom engines use. The .wasm must sit next to each .js */
+  const STOCKFISH_SINGLE = "stockfish/stockfish-19-lite-single.js";
+  const STOCKFISH_THREADED = "stockfish/stockfish-19-lite.js";   /* only used when cross-origin isolated */
+  const STOCKFISH_PATH = STOCKFISH_SINGLE;                       /* used by the diagnose helper */
 
   /* Piece images: assets/pieces/wK.png, bQ.png, ... */
   const ASSET_PATH = "assets/pieces/";
 
-  /* These four change when the user picks 1 to 5 minutes. */
-  let TOTAL_LIMIT_MS = 60000;     // the review never goes beyond this
-  let SOFT_LIMIT_MS = 56000;      // normal search time is planned to end here
-  let HARD_LIMIT_MS = 59000;      // anything unfinished is stopped here
-  let MAX_MOVETIME_MS = 5000;     // max thinking time per position
+  /* Lichess cloud services (free, CORS-enabled — same endpoint your Study engine uses) */
+  const CLOUD_EVAL_URL = "https://lichess.org/api/cloud-eval";
+  const TABLEBASE_URL = "https://tablebase.lichess.ovh/standard";
 
-  const MIN_MOVETIME_MS = 40;
-  const MAX_DEPTH = 40;           // raised so longer reviews can search deeper
-  const MAX_PLIES = 300;          // longer games are cut
-  const MAX_WORKERS = 4;          // parallel Stockfish workers
+  const MIN_MOVETIME_MS = 30;
+  const MAX_PLIES = 400;              /* longer games are cut */
+  const MAX_WORKERS = 8;              /* parallel Stockfish workers */
+  const CLOUD_CONCURRENCY = 6;        /* simultaneous cloud requests */
+  const CLOUD_TIMEOUT_MS = 4500;      /* one cloud request */
+  const CLOUD_COOLDOWN_MS = 60000;    /* after HTTP 429 Lichess asks for a full minute */
+  const POOL_IDLE_MS = 120000;        /* idle engines are closed after this */
+  const CACHE_MAX_ENTRIES = 30000;
+  const MAX_ROUNDS = 2;               /* deepening rounds: wide first, then only the real mistakes */
 
-  function applyReviewMinutes(minutes) {
-    const m = Math.max(1, Math.min(5, Number(minutes) || 1));
+  const PRESETS = {
+    lightning: { sec: 10 },
+    turbo:     { sec: 20 },
+    fast:      { sec: 30 },
+    balanced:  { sec: 60 },
+    deep:      { sec: 120 },
+    max:       { sec: 300 }
+  };
 
-    TOTAL_LIMIT_MS = m * 60000;
-    SOFT_LIMIT_MS = TOTAL_LIMIT_MS - 4000;
-    HARD_LIMIT_MS = TOTAL_LIMIT_MS - 1000;
-    MAX_MOVETIME_MS = m * 5000;
+  const HASH_CHOICES = [16, 32, 64, 128, 256];
+  const DEPTH_CHOICES = [14, 16, 18, 20, 22, 24, 26, 30, 40];
+
+  const CORES = (typeof navigator !== "undefined" && navigator.hardwareConcurrency) || 4;
+  const CAN_THREAD = (typeof SharedArrayBuffer !== "undefined") && !!self.crossOriginIsolated;
+  const AUTO_WORKERS = Math.max(1, Math.min(MAX_WORKERS, CORES <= 2 ? CORES : CORES - 1));
+
+  /* user settings (saved on this device) */
+  const SETTINGS_KEY = "ogrSettingsV2";
+
+  const cfg = {
+    preset: "fast",
+    seconds: 30,
+    source: "hybrid",     /* hybrid | local */
+    workers: 0,           /* 0 = auto */
+    hashMb: 0,            /* 0 = auto */
+    depthCap: 0,          /* 0 = auto (engine stops by time) */
+    deepen: true,
+    smart: true,
+    tablebase: true,
+    cache: true
+  };
+
+  (function loadSettings() {
+    try {
+      const s = JSON.parse(localStorage.getItem(SETTINGS_KEY) || "{}");
+      if (s.seconds >= 5 && s.seconds <= 300) cfg.seconds = Math.round(s.seconds / 5) * 5;
+      if (s.preset === "custom" || PRESETS[s.preset]) cfg.preset = s.preset;
+      if (s.source === "hybrid" || s.source === "local") cfg.source = s.source;
+      if (s.workers >= 0 && s.workers <= MAX_WORKERS) cfg.workers = s.workers | 0;
+      if (s.hashMb === 0 || HASH_CHOICES.indexOf(s.hashMb) >= 0) cfg.hashMb = s.hashMb | 0;
+      if (s.depthCap === 0 || DEPTH_CHOICES.indexOf(s.depthCap) >= 0) cfg.depthCap = s.depthCap | 0;
+      ["deepen", "smart", "tablebase", "cache"].forEach(function (k) {
+        if (typeof s[k] === "boolean") cfg[k] = s[k];
+      });
+    } catch (e) {}
+  })();
+
+  function saveSettings() {
+    try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(cfg)); } catch (e) {}
+  }
+
+  /* depth the review is aiming for at a given time budget */
+  function targetDepthFor(sec) {
+    if (sec <= 10) return 14;
+    if (sec <= 20) return 16;
+    if (sec <= 30) return 18;
+    if (sec <= 60) return 20;
+    if (sec <= 120) return 23;
+    return 26;
+  }
+
+  /* everything the scheduler needs, frozen at the moment Analyse is pressed */
+  function makePlan(c) {
+
+    const sec = c.seconds;
+    const totalMs = sec * 1000;
+    const safety = Math.max(500, Math.min(2500, totalMs * 0.05));
+
+    const workers = c.workers > 0 ? Math.min(MAX_WORKERS, c.workers) : AUTO_WORKERS;
+    const threads = CAN_THREAD ? Math.max(1, Math.floor(AUTO_WORKERS / workers)) : 1;
+    const hashMb = c.hashMb > 0 ? c.hashMb : (sec <= 30 ? 32 : sec <= 120 ? 64 : 128);
+
+    return {
+      sec: sec,
+      totalMs: totalMs,
+      softMs: totalMs - safety,          /* normal search ends here */
+      hardMs: totalMs - 300,             /* anything unfinished is stopped here */
+      workers: workers,
+      threads: threads,
+      hashMb: hashMb,
+      maxDepth: c.depthCap > 0 ? c.depthCap : 40,
+      targetDepth: c.depthCap > 0 ? Math.min(c.depthCap, targetDepthFor(sec)) : targetDepthFor(sec),
+      p1Share: c.deepen ? 0.6 : 1,
+      cap1: c.smart ? Math.max(1200, Math.min(6000, sec * 100)) : 1e9,
+      cap2: c.smart ? Math.max(2500, Math.min(20000, sec * 250)) : 1e9
+    };
   }
 
   const JUDGE = {
@@ -120212,17 +120593,364 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
   }
 
   /* =========================================================
+     SMALL ASYNC HELPERS
+  ========================================================= */
+
+  function sleep(ms) {
+    return new Promise(function (resolve) { setTimeout(resolve, ms); });
+  }
+
+  function clampNum(v, lo, hi) {
+    return Math.max(lo, Math.min(hi, v));
+  }
+
+  /* position key: board + side + castling + en passant (move counters ignored) */
+  function fenKey(fen) {
+    return String(fen).split(" ").slice(0, 4).join(" ");
+  }
+
+  function pieceCount(board) {
+    let n = 0;
+    for (let i = 0; i < 64; i++) if (board[i]) n++;
+    return n;
+  }
+
+  /* accepts engine / cloud UCI, fixes "king takes own rook" castling, returns a legal UCI or null */
+  function normalizeUci(state, uci) {
+
+    if (!uci || uci.length < 4) return null;
+
+    const from = sqIdx(uci.substring(0, 2));
+    const to = sqIdx(uci.substring(2, 4));
+
+    if (isNaN(from) || isNaN(to) || from < 0 || to < 0 || from > 63 || to > 63) return null;
+
+    let u = uci.toLowerCase();
+    const p = state.board[from];
+    const target = state.board[to];
+
+    if (p && p.t === "k" && target && target.c === p.c && target.t === "r") {
+      const rowStart = from - (from & 7);
+      u = sqName(from) + sqName(rowStart + ((to & 7) > (from & 7) ? 6 : 2));
+    }
+
+    return uciToMove(state, u) ? u : null;
+  }
+
+
+  /* =========================================================
+     PERSISTENT EVALUATION CACHE (IndexedDB + memory)
+     Stores white-POV evaluation + best move per position.
+  ========================================================= */
+
+  const EvalCache = (function () {
+
+    const DB_NAME = "olympus_game_review_cache";
+    const STORE = "evals";
+
+    const mem = new Map();
+    let db = null;
+    let opening = null;
+    let broken = false;
+
+    function open() {
+
+      if (db || broken) return Promise.resolve(db);
+      if (opening) return opening;
+
+      opening = new Promise(function (resolve) {
+        try {
+          if (typeof indexedDB === "undefined" || !indexedDB) {
+            broken = true;
+            resolve(null);
+            return;
+          }
+
+          const rq = indexedDB.open(DB_NAME, 1);
+
+          rq.onupgradeneeded = function () {
+            const store = rq.result.createObjectStore(STORE, { keyPath: "k" });
+            store.createIndex("t", "t");
+          };
+
+          rq.onsuccess = function () {
+            db = rq.result;
+            db.onclose = function () { db = null; opening = null; };
+            resolve(db);
+          };
+
+          rq.onerror = rq.onblocked = function () {
+            broken = true;
+            resolve(null);
+          };
+        } catch (e) {
+          broken = true;
+          resolve(null);
+        }
+      });
+
+      return opening;
+    }
+
+    async function load(keys) {
+
+      const need = keys.filter(function (k) { return !mem.has(k); });
+      if (!need.length) return;
+
+      const d = await open();
+      if (!d) return;
+
+      await new Promise(function (resolve) {
+        try {
+          const tx = d.transaction(STORE, "readonly");
+          const store = tx.objectStore(STORE);
+
+          need.forEach(function (k) {
+            const rq = store.get(k);
+            rq.onsuccess = function () {
+              if (rq.result) mem.set(k, rq.result);
+            };
+          });
+
+          tx.oncomplete = tx.onerror = tx.onabort = function () { resolve(); };
+        } catch (e) {
+          resolve();
+        }
+      });
+    }
+
+    function get(k) {
+      return mem.get(k) || null;
+    }
+
+    async function put(entries) {
+
+      if (!entries.length) return;
+
+      if (mem.size > 60000) mem.clear();
+
+      entries.forEach(function (e) { mem.set(e.k, e); });
+
+      const d = await open();
+      if (!d) return;
+
+      await new Promise(function (resolve) {
+        try {
+          const tx = d.transaction(STORE, "readwrite");
+          const store = tx.objectStore(STORE);
+          entries.forEach(function (e) { store.put(e); });
+          tx.oncomplete = tx.onerror = tx.onabort = function () { resolve(); };
+        } catch (err) {
+          resolve();
+        }
+      });
+
+      prune(d);
+    }
+
+    function prune(d) {
+      try {
+        const tx = d.transaction(STORE, "readwrite");
+        const store = tx.objectStore(STORE);
+        const cr = store.count();
+
+        cr.onsuccess = function () {
+          let extra = cr.result - CACHE_MAX_ENTRIES;
+          if (extra <= 0) return;
+          extra += Math.floor(CACHE_MAX_ENTRIES * 0.1);
+
+          const cur = store.index("t").openCursor();
+          cur.onsuccess = function () {
+            const c = cur.result;
+            if (c && extra > 0) {
+              mem.delete(c.value.k);
+              c.delete();
+              extra--;
+              c.continue();
+            }
+          };
+        };
+      } catch (e) {}
+    }
+
+    async function count() {
+
+      const d = await open();
+      if (!d) return mem.size;
+
+      return new Promise(function (resolve) {
+        try {
+          const rq = d.transaction(STORE, "readonly").objectStore(STORE).count();
+          rq.onsuccess = function () { resolve(rq.result); };
+          rq.onerror = function () { resolve(mem.size); };
+        } catch (e) {
+          resolve(mem.size);
+        }
+      });
+    }
+
+    async function clear() {
+
+      mem.clear();
+
+      const d = await open();
+      if (!d) return;
+
+      await new Promise(function (resolve) {
+        try {
+          const tx = d.transaction(STORE, "readwrite");
+          tx.objectStore(STORE).clear();
+          tx.oncomplete = tx.onerror = tx.onabort = function () { resolve(); };
+        } catch (e) {
+          resolve();
+        }
+      });
+    }
+
+    return { load: load, get: get, put: put, count: count, clear: clear };
+  })();
+
+
+  /* =========================================================
+     LICHESS CLOUD LAYER (cloud-eval + endgame tablebase)
+  ========================================================= */
+
+  let cloudCooldownUntil = 0;                 /* set after HTTP 429 */
+  const cloudMissMemo = new Map();            /* key -> time of a confirmed "not in cloud" */
+  const CLOUD_MISS_TTL = 30 * 60 * 1000;
+
+  async function fetchJson(url, run, timeoutMs) {
+
+    const ctrl = new AbortController();
+    run.aborts.add(ctrl);
+
+    const timer = setTimeout(function () { ctrl.abort(); }, timeoutMs);
+
+    try {
+      const res = await fetch(url, { signal: ctrl.signal });
+
+      if (res.status === 404) return { status: "miss" };
+      if (res.status === 429) return { status: "limited" };
+      if (!res.ok) return { status: "error" };
+
+      return { status: "ok", data: await res.json() };
+
+    } catch (e) {
+      return { status: "neterr" };
+    } finally {
+      clearTimeout(timer);
+      run.aborts.delete(ctrl);
+    }
+  }
+
+  /* Lichess cloud-eval is white-POV, same as the evals we keep. */
+  function parseCloud(state, data) {
+
+    if (!data || !Array.isArray(data.pvs) || !data.pvs.length) return null;
+
+    const p = data.pvs[0];
+    if (!p || !p.moves) return null;
+
+    const best = normalizeUci(state, String(p.moves).split(" ")[0]);
+    if (!best) return null;
+
+    const isMate = typeof p.mate === "number";
+    if (!isMate && typeof p.cp !== "number") return null;
+
+    return {
+      ev: { cp: isMate ? null : p.cp, mate: isMate ? p.mate : null, depth: data.depth || 0 },
+      best: best
+    };
+  }
+
+  /* Tablebase category is from the side to move; converted to white-POV. */
+  function parseTablebase(state, data) {
+
+    if (!data || data.checkmate || data.stalemate) return null;
+
+    const sign = state.turn === "w" ? 1 : -1;
+    const cat = data.category;
+
+    let ev = null;
+
+    if (cat === "draw" || cat === "cursed-win" || cat === "blessed-loss") {
+      ev = { cp: 0, mate: null };
+    } else if (cat === "win") {
+      ev = typeof data.dtm === "number" && data.dtm !== 0
+        ? { cp: null, mate: sign * Math.ceil(Math.abs(data.dtm) / 2) }
+        : { cp: sign * 2000, mate: null };
+    } else if (cat === "loss") {
+      ev = typeof data.dtm === "number" && data.dtm !== 0
+        ? { cp: null, mate: -sign * Math.ceil(Math.abs(data.dtm) / 2) }
+        : { cp: -sign * 2000, mate: null };
+    } else {
+      return null;
+    }
+
+    const first = data.moves && data.moves[0] ? data.moves[0].uci : null;
+    const best = normalizeUci(state, first);
+    if (!best) return null;
+
+    ev.depth = 99;
+    return { ev: ev, best: best };
+  }
+
+  /*
+    Looks one position up in the cloud.
+    Returns { status, result } — result is { ev, best, source } on a hit.
+  */
+  async function cloudLookup(fen, state, plan, c, run) {
+
+    const key = fenKey(fen);
+
+    if (c.tablebase && pieceCount(state.board) <= 7 &&
+        !state.castle.K && !state.castle.Q && !state.castle.k && !state.castle.q) {
+
+      const tb = await fetchJson(TABLEBASE_URL + "?fen=" + encodeURIComponent(fen), run, CLOUD_TIMEOUT_MS);
+
+      if (tb.status === "limited") return { status: "limited" };
+
+      if (tb.status === "ok") {
+        const parsed = parseTablebase(state, tb.data);
+        if (parsed) return { status: "hit", result: { ev: parsed.ev, best: parsed.best, source: "tb" } };
+      }
+    }
+
+    const memo = cloudMissMemo.get(key);
+    if (memo && Date.now() - memo < CLOUD_MISS_TTL) return { status: "miss" };
+
+    const r = await fetchJson(CLOUD_EVAL_URL + "?fen=" + encodeURIComponent(fen) + "&multiPv=1", run, CLOUD_TIMEOUT_MS);
+
+    if (r.status === "miss") {
+      cloudMissMemo.set(key, Date.now());
+      return { status: "miss" };
+    }
+
+    if (r.status === "limited") return { status: "limited" };
+    if (r.status === "neterr") return { status: "neterr" };
+    if (r.status !== "ok") return { status: "miss" };
+
+    const parsed = parseCloud(state, r.data);
+    if (!parsed) return { status: "miss" };
+
+    return { status: "hit", result: { ev: parsed.ev, best: parsed.best, source: "cloud" } };
+  }
+
+
+  /* =========================================================
      STOCKFISH WORKER WRAPPER
   ========================================================= */
 
-  function EngineWorker(path) {
+  function EngineWorker(threaded) {
 
     const self = this;
 
-    this.worker = new Worker(path);
+    this.threaded = !!threaded;
+    this.worker = new Worker(this.threaded ? STOCKFISH_THREADED : STOCKFISH_SINGLE);
     this.waiter = null;
     this.job = null;
     this.dead = false;
+    this.opts = {};
 
     this.worker.onmessage = function (e) {
       const data = e.data;
@@ -120234,27 +120962,39 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
 
     this.worker.onerror = function () {
       self.dead = true;
-
-      if (self.waiter) {
-        const w = self.waiter;
-        self.waiter = null;
-        clearTimeout(w.timer);
-        w.reject(new Error("Stockfish worker error"));
-      }
-
-      if (self.job) {
-        const j = self.job;
-        self.job = null;
-        clearTimeout(j.timer);
-        j.resolve(null);
-      }
+      self.settleAll();
     };
   }
+
+  EngineWorker.prototype.settleAll = function () {
+
+    if (this.waiter) {
+      const w = this.waiter;
+      this.waiter = null;
+      clearTimeout(w.timer);
+      w.reject(new Error("Stockfish worker error"));
+    }
+
+    if (this.job) {
+      const j = this.job;
+      this.job = null;
+      clearTimeout(j.timer);
+      j.finish(null);
+    }
+  };
 
   EngineWorker.prototype.send = function (cmd) {
     try {
       this.worker.postMessage(cmd);
     } catch (e) {}
+  };
+
+  EngineWorker.prototype.setOpt = function (name, value) {
+    const v = String(value);
+    if (this.opts[name] !== v) {
+      this.send("setoption name " + name + " value " + v);
+      this.opts[name] = v;
+    }
   };
 
   EngineWorker.prototype.waitFor = function (re, timeoutMs) {
@@ -120273,20 +121013,38 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
     });
   };
 
-  EngineWorker.prototype.init = async function () {
+  /* Same full-strength analysis options as the Study / Classroom engines. */
+  EngineWorker.prototype.applyOptions = function (hashMb, threads) {
+
+    this.setOpt("UCI_AnalyseMode", "true");
+    this.setOpt("UCI_LimitStrength", "false");
+    this.setOpt("Skill Level", "20");
+    this.setOpt("Move Overhead", "0");
+    this.setOpt("MultiPV", "1");
+    this.setOpt("Hash", hashMb);
+
+    if (this.threaded) this.setOpt("Threads", Math.max(1, threads));
+  };
+
+  EngineWorker.prototype.init = async function (hashMb, threads) {
 
     this.send("uci");
     await this.waitFor(/^uciok/, 20000);
 
-    this.send("setoption name Contempt value 0");
-    this.send("setoption name Analysis Contempt value Off");
-    this.send("setoption name Move Overhead value 0");
-    this.send("setoption name Minimum Thinking Time value 0");
-    this.send("setoption name UCI_AnalyseMode value true");
-    this.send("setoption name Hash value 32");
+    this.applyOptions(hashMb, threads);
 
     this.send("isready");
     await this.waitFor(/^readyok/, 20000);
+  };
+
+  EngineWorker.prototype.sync = async function () {
+    this.send("isready");
+    await this.waitFor(/^readyok/, 15000);
+  };
+
+  EngineWorker.prototype.newGame = async function () {
+    this.send("ucinewgame");
+    await this.sync();
   };
 
   EngineWorker.prototype.onLine = function (raw) {
@@ -120320,6 +121078,16 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
       job.score = { type: sm[1], value: parseInt(sm[2], 10) };
       if (dm) job.depth = parseInt(dm[1], 10);
       if (pm) job.pv = pm[1].trim().split(/\s+/);
+
+      /* a forced mate that is clearly proven: no need to keep searching */
+      if (job.early && !job.stopSent && sm[1] === "mate") {
+        const mv = Math.abs(parseInt(sm[2], 10));
+        if (mv > 0 && job.depth >= 2 * mv + 4) {
+          job.stopSent = true;
+          this.send("stop");
+        }
+      }
+
       return;
     }
 
@@ -120333,15 +121101,23 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
   };
 
   /* Resolves { ev (white POV), best, pv, depth } or null. */
-  EngineWorker.prototype.analyse = function (fen, turn, movetime, depth) {
+  EngineWorker.prototype.analyse = function (fen, turn, o) {
 
     const self = this;
 
     return new Promise(function (resolve) {
 
-      const job = { score: null, pv: [], depth: 0, timer: null, resolve: resolve };
+      const job = {
+        score: null, pv: [], depth: 0, timer: null,
+        early: !!o.early, stopSent: false, started: performance.now()
+      };
+
+      let finished = false;
 
       job.finish = function (bestmove) {
+
+        if (finished) return;
+        finished = true;
 
         let ev = null;
 
@@ -120357,131 +121133,142 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
           ? bestmove
           : (job.pv[0] || null);
 
-        resolve({ ev: ev, best: best, pv: job.pv, depth: job.depth });
+        resolve(ev || best ? { ev: ev, best: best, pv: job.pv, depth: job.depth, ms: performance.now() - job.started } : null);
       };
 
+      /* safety: ask the engine to stop, and if it still stays silent give up on it */
       job.timer = setTimeout(function () {
         self.send("stop");
         job.timer = setTimeout(function () {
           if (self.job === job) {
             self.job = null;
+            self.dead = true;             /* a silent engine is replaced */
             job.finish(null);
           }
         }, 1500);
-      }, movetime + 2500);
+      }, o.movetime + 2000);
 
       self.job = job;
 
       self.send("position fen " + fen);
-      self.send("go depth " + depth + " movetime " + movetime);
+      self.send("go depth " + o.depth + " movetime " + Math.max(1, Math.round(o.movetime)));
     });
   };
 
+  EngineWorker.prototype.stop = function () {
+    this.send("stop");
+  };
+
   EngineWorker.prototype.terminate = function () {
+    this.dead = true;
     try { this.worker.terminate(); } catch (e) {}
+    this.settleAll();
   };
 
 
   /* =========================================================
-     ANALYSIS RUNNER (worker pool + hard 30 s budget)
+     ENGINE POOL (kept warm between reviews, like the Study engine)
   ========================================================= */
 
-  async function runAnalysis(game, run, onProgress) {
+  let threadedFailed = false;
 
-    const n = game.plies.length;
-    const total = n + 1;
+  const Pool = {
 
-    const evals = new Array(total).fill(null);
-    const bests = new Array(total).fill(null);
-    const depths = [];
-    const pending = [];
+    list: [],
+    idleTimer: null,
+    epoch: 0,
+    lock: null,
 
-    let done = 0;
+    cancelIdle: function () {
+      if (this.idleTimer) { clearTimeout(this.idleTimer); this.idleTimer = null; }
+    },
 
-    /* finished positions need no engine */
-    for (let i = 0; i < total; i++) {
-      const st = game.states[i];
+    scheduleIdle: function () {
+      const self = this;
+      this.cancelIdle();
+      this.idleTimer = setTimeout(function () { self.terminateAll(); }, POOL_IDLE_MS);
+    },
 
-      if (!legalMoves(st).length) {
-        evals[i] = inCheck(st)
-          ? { cp: null, mate: st.turn === "w" ? -1 : 1, terminal: true }
-          : { cp: 0, mate: null, terminal: true };
-        done++;
-      } else {
-        pending.push(i);
-      }
-    }
+    terminateAll: function () {
+      this.cancelIdle();
+      this.epoch++;
+      this.list.forEach(function (w) { w.terminate(); });
+      this.list = [];
+    },
 
-    onProgress(done, total, "Starting Stockfish…");
+    /* calls are queued, so a prewarm and a real run never create duplicate workers */
+    ensure: function (want, hashMb, threads) {
+      const self = this;
+      const go = function () { return self.ensureNow(want, hashMb, threads); };
+      this.lock = (this.lock || Promise.resolve()).then(go, go);
+      return this.lock;
+    },
 
-    const cores = (typeof navigator !== "undefined" && navigator.hardwareConcurrency) || 2;
-    const wanted = Math.max(1, Math.min(MAX_WORKERS, cores - 1));
+    /* returns the ready workers (may be fewer than wanted, never throws unless none can start) */
+    ensureNow: async function (want, hashMb, threads) {
 
-    const inits = [];
+      this.cancelIdle();
 
-    for (let k = 0; k < wanted; k++) {
-      try {
-        const w = new EngineWorker(STOCKFISH_PATH);
-        run.workers.push(w);
-        inits.push(w.init().then(function () { return w; }).catch(function () { return null; }));
-      } catch (e) {
-        /* creating a Worker can throw (for example on file://) */
-      }
-    }
+      const wantThreaded = threads > 1 && CAN_THREAD && !threadedFailed;
 
-    const ready = (await Promise.all(inits)).filter(Boolean);
+      this.list = this.list.filter(function (w) { return !w.dead; });
 
-    if (run.cancelled) return null;
+      this.list = this.list.filter(function (w) {
+        if (w.threaded !== wantThreaded) { w.terminate(); return false; }
+        return true;
+      });
 
-    if (!ready.length) {
-      throw new Error("ENGINE_START");
-    }
+      while (this.list.length > want) this.list.pop().terminate();
 
-    onProgress(done, total, "Analysing positions…");
+      const fresh = [];
 
-    let forceResolve = null;
-    const forced = new Promise(function (resolve) { forceResolve = resolve; });
-
-    run.hardTimer = setTimeout(function () {
-      run.hardStopped = true;
-      pending.length = 0;
-      ready.forEach(function (w) { w.send("stop"); });
-      setTimeout(function () { forceResolve("forced"); }, 700);
-    }, Math.max(0, HARD_LIMIT_MS - 700 - (performance.now() - run.start)));
-
-    const loops = ready.map(async function (w) {
-
-      while (!run.cancelled && !run.hardStopped && pending.length) {
-
-        const i = pending.shift();
-
-        const elapsed = performance.now() - run.start;
-        const left = Math.max(0, SOFT_LIMIT_MS - elapsed);
-
-        let mt = left * ready.length / (pending.length + 1);
-        mt = Math.max(MIN_MOVETIME_MS, Math.min(MAX_MOVETIME_MS, mt));
-
-        const r = await w.analyse(game.fens[i], game.states[i].turn, Math.round(mt), MAX_DEPTH);
-
-        if (r && r.ev) {
-          evals[i] = r.ev;
-          bests[i] = r.best;
-          if (r.depth) depths.push(r.depth);
+      while (this.list.length + fresh.length < want) {
+        try {
+          fresh.push(new EngineWorker(wantThreaded));
+        } catch (e) {
+          break;                              /* creating a Worker can throw (for example on file://) */
         }
-
-        done++;
-        onProgress(done, total, "Analysing positions…");
       }
-    });
 
-    await Promise.race([Promise.all(loops), forced]);
+      const self = this;
+      const ep = this.epoch;
 
-    clearTimeout(run.hardTimer);
+      await Promise.all(fresh.map(function (w) {
+        return w.init(hashMb, threads).then(function () {
+          if (self.epoch !== ep) { w.terminate(); return; }   /* cancelled while starting */
+          self.list.push(w);
+        }).catch(function () {
+          w.terminate();
+          if (wantThreaded) threadedFailed = true;
+        });
+      }));
 
-    if (run.cancelled) return null;
+      this.list.forEach(function (w) { w.applyOptions(hashMb, threads); });
 
-    return { evals: evals, bests: bests, depths: depths, hardStopped: !!run.hardStopped };
-  }
+      if (!this.list.length && wantThreaded) {
+        /* multi-thread build missing or broken: silently fall back to single-thread */
+        return this.ensureNow(want, hashMb, 1);
+      }
+
+      return this.list.slice();
+    },
+
+    /* start loading Stockfish while the person is still pasting the PGN */
+    prewarm: function (plan) {
+      if (currentRun) return;
+      const p = plan || makePlan(cfg);
+      this.ensure(p.workers, p.hashMb, p.threads).then(function () {
+        if (!currentRun) Pool.scheduleIdle();
+      }).catch(function () {});
+    }
+  };
+
+
+  /* =========================================================
+     ANALYSIS RUNNER
+       1. cache  →  2. cloud (parallel)  →  3. local scan (worker pool)
+       →  4. deepen critical moves  →  5. save to cache
+  ========================================================= */
 
   /* positions the engine did not finish get the previous evaluation */
   function fillEvalGaps(evals) {
@@ -120494,6 +121281,544 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
       } else {
         last = evals[i];
       }
+    }
+  }
+
+  function filledCopy(evals) {
+    const copy = evals.slice();
+    fillEvalGaps(copy);
+    return copy;
+  }
+
+  async function runAnalysis(game, run, onProgress) {
+
+    const plan = run.plan;
+    const c = run.cfg;
+
+    const n = game.plies.length;
+    const total = n + 1;
+
+    const evals = new Array(total).fill(null);
+    const bests = new Array(total).fill(null);
+    const srcs = new Array(total).fill(null);      /* terminal | cache | cloud | tb | local */
+    const evalMs = new Array(total).fill(0);       /* search time behind each local evaluation */
+
+    const info = {
+      cloudStatus: c.source === "local" ? "off" : "ok",
+      cloudHits: 0, cloudMisses: 0,
+      rounds: 0, deepened: 0,
+      phase: "Starting…", p2done: 0, p2total: 0, p2Start: null
+    };
+
+    const el = function () { return performance.now() - run.start; };
+    const stopped = function () { return run.cancelled || run.hardStopped; };
+
+    let ready = [];
+    const localDepths = [];
+    const everDeepened = new Set();
+    let forcedResolve = null;
+    const forced = new Promise(function (resolve) { forcedResolve = resolve; });
+    run.forceResolve = function () { forcedResolve("forced"); };
+
+    function doneCount() {
+      let d = 0;
+      for (let i = 0; i < total; i++) if (evals[i]) d++;
+      return d;
+    }
+
+    function report(label) {
+
+      if (label) info.phase = label;
+
+      const done = doneCount();
+      let frac = done / total * (c.deepen ? 0.7 : 1);
+
+      if (info.p2Start !== null && c.deepen) {
+        const span = Math.max(1, plan.softMs - info.p2Start);
+        frac = 0.7 + 0.3 * clampNum((el() - info.p2Start) / span, 0, 1);
+      }
+
+      onProgress({
+        fraction: Math.min(1, frac),
+        done: done,
+        total: total,
+        phase: info.phase,
+        counts: sourceCounts(),
+        cloudStatus: info.cloudStatus
+      });
+    }
+
+    function sourceCounts() {
+      const k = { cache: 0, cloud: 0, tb: 0, local: 0, terminal: 0 };
+      for (let i = 0; i < total; i++) if (srcs[i] && evals[i]) k[srcs[i]]++;
+      return k;
+    }
+
+    /* keeps the deeper of two evaluations for the same position */
+    function offer(i, ev, best, source, ms) {
+
+      if (run.dead || !ev) return false;
+
+      const old = evals[i];
+      if (old && !old.terminal && (old.depth || 0) > (ev.depth || 0)) return false;
+
+      evals[i] = { cp: ev.cp, mate: ev.mate, depth: ev.depth || 0 };
+      if (best) bests[i] = best;
+      srcs[i] = source;
+      evalMs[i] = ms || 0;
+      return true;
+    }
+
+    /* ---------- finished positions need no engine ---------- */
+    const pending = [];
+
+    for (let i = 0; i < total; i++) {
+      const st = game.states[i];
+
+      if (!legalMoves(st).length) {
+        evals[i] = inCheck(st)
+          ? { cp: null, mate: st.turn === "w" ? -1 : 1, terminal: true, depth: 99 }
+          : { cp: 0, mate: null, terminal: true, depth: 99 };
+        srcs[i] = "terminal";
+      } else {
+        pending.push(i);
+      }
+    }
+
+    /* ---------- 1. cache ---------- */
+    report("Checking saved evaluations…");
+
+    if (c.cache && pending.length) {
+
+      await EvalCache.load(pending.map(function (i) { return fenKey(game.fens[i]); }));
+      if (stopped()) return null;
+
+      const accept = Math.max(10, plan.targetDepth - 2);
+
+      pending.forEach(function (i) {
+
+        const e = EvalCache.get(fenKey(game.fens[i]));
+        if (!e || !e.best) return;
+        if ((e.depth || 0) < accept && e.src !== "tb") return;
+
+        const best = normalizeUci(game.states[i], e.best);
+        if (!best) return;
+
+        evals[i] = { cp: e.cp, mate: e.mate, depth: e.depth || 0 };
+        bests[i] = best;
+        srcs[i] = "cache";
+      });
+    }
+
+    const todo = pending.filter(function (i) { return !evals[i]; });
+
+    /* everything was already known: finished without starting an engine */
+    if (!todo.length) {
+      report("Finishing…");
+      return finish(false);
+    }
+
+    /* ---------- lanes: contiguous blocks per worker (shares the hash table) ---------- */
+    const laneCount = Math.max(1, Math.min(plan.workers, todo.length));
+    const lanes = [];
+
+    for (let k = 0; k < laneCount; k++) {
+      const a = Math.floor(todo.length * k / laneCount);
+      const b = Math.floor(todo.length * (k + 1) / laneCount);
+      lanes.push(todo.slice(a, b));
+    }
+
+    /* ---------- 2. cloud, in parallel with engine start-up ---------- */
+    const cloud = { settled: {}, flag: {}, done: Promise.resolve() };
+
+    const wantCloud = c.source !== "local" && Date.now() >= cloudCooldownUntil &&
+      !(typeof navigator !== "undefined" && navigator.onLine === false);
+
+    if (c.source !== "local" && !wantCloud) {
+      info.cloudStatus = Date.now() < cloudCooldownUntil ? "cooldown" : "offline";
+    }
+
+    if (wantCloud) {
+
+      /* round-robin over the lanes, so every worker's first positions are answered first */
+      const order = [];
+      const longest = lanes.reduce(function (m, l) { return Math.max(m, l.length); }, 0);
+
+      for (let r = 0; r < longest; r++) {
+        for (let k = 0; k < lanes.length; k++) {
+          if (r < lanes[k].length) order.push(lanes[k][r]);
+        }
+      }
+
+      const resolvers = {};
+
+      order.forEach(function (i) {
+        cloud.settled[i] = new Promise(function (resolve) {
+          resolvers[i] = function () { cloud.flag[i] = true; resolve(); };
+        });
+      });
+
+      let ptr = 0;
+      let netFailures = 0;
+
+      const cloudLoop = async function () {
+
+        while (!stopped() && !run.dead && info.cloudStatus === "ok" && ptr < order.length) {
+
+          const i = order[ptr++];
+
+          if (evals[i]) { resolvers[i](); continue; }
+
+          let res;
+
+          try {
+            res = await cloudLookup(game.fens[i], game.states[i], plan, c, run);
+          } catch (e) {
+            res = { status: "neterr" };
+          }
+
+          if (res.status === "hit") {
+            const r = res.result;
+            if (offer(i, r.ev, r.best, r.source, 0)) info.cloudHits++;
+          } else if (res.status === "miss") {
+            info.cloudMisses++;
+          } else if (res.status === "limited") {
+            info.cloudStatus = "limited";
+            cloudCooldownUntil = Date.now() + CLOUD_COOLDOWN_MS;
+          } else if (res.status === "neterr") {
+            if (++netFailures >= 4) info.cloudStatus = "offline";
+          }
+
+          resolvers[i]();
+          report();
+        }
+      };
+
+      const loops = [];
+      for (let k = 0; k < CLOUD_CONCURRENCY; k++) loops.push(cloudLoop());
+
+      cloud.done = Promise.all(loops).then(function () {
+        Object.keys(resolvers).forEach(function (k) { resolvers[k](); });
+      });
+    }
+
+    /* ---------- engine start-up ---------- */
+    report("Starting Stockfish…");
+
+    const poolPromise = Pool.ensure(plan.workers, plan.hashMb, plan.threads);
+
+    /* cloud-only answers may already cover everything: wait for both before deciding */
+    ready = await Promise.race([poolPromise, forced.then(function () { return []; })]);
+
+    if (stopped()) return null;
+
+    if (!ready.length) {
+      await cloud.done;
+      if (!todo.some(function (i) { return !evals[i]; })) {
+        return finish(false);
+      }
+      throw new Error("ENGINE_START");
+    }
+
+    await Promise.all(ready.map(function (w) { return w.newGame().catch(function () {}); }));
+    if (stopped()) return null;
+
+    const W = ready.length;
+
+    /* ---------- hard stop timer ---------- */
+    run.hardTimer = setTimeout(function () {
+      run.hardStopped = true;
+      ready.forEach(function (w) { w.stop(); });
+      run.aborts.forEach(function (a) { try { a.abort(); } catch (e) {} });
+      setTimeout(function () { forcedResolve("forced"); }, 350);
+    }, Math.max(0, plan.hardMs - 350 - el()));
+
+    /* ---------- 3. local scan of everything the cloud could not answer ---------- */
+    const p1End = plan.softMs * plan.p1Share;
+
+    let inflight = 0;
+
+    function queued() {
+      let q = 0;
+      lanes.forEach(function (l) { q += l.length; });
+      return q;
+    }
+
+    function takeFor(k) {
+
+      const own = lanes[k];
+
+      while (own && own.length) {
+        const i = own.shift();
+        if (!evals[i]) return i;
+      }
+
+      for (;;) {                                     /* steal from the fullest lane */
+        let bj = -1, bl = 0;
+
+        for (let j = 0; j < lanes.length; j++) {
+          if (lanes[j].length > bl) { bl = lanes[j].length; bj = j; }
+        }
+
+        if (bj < 0) return null;
+
+        const i = lanes[bj].pop();
+        if (!evals[i]) return i;
+      }
+    }
+
+    async function scanWorker(w, k) {
+
+      while (!stopped() && !w.dead) {
+
+        const i = takeFor(k);
+        if (i === null) break;
+
+        /* give the cloud a moment to answer this position before spending CPU on it */
+        if (cloud.settled[i] && !cloud.flag[i]) {
+          await Promise.race([cloud.settled[i], sleep(900)]);
+          if (evals[i]) continue;
+        }
+
+        const maxMs = plan.hardMs - el() - 250;
+        if (maxMs < MIN_MOVETIME_MS) break;
+
+        inflight++;
+
+        const share = queued() + inflight;
+
+        let left = p1End - el();
+
+        /* running late (slow device): fall back to half of what is left of the soft limit */
+        if (left * W / Math.max(1, share) < MIN_MOVETIME_MS * 2) {
+          left = Math.max(left, (plan.softMs - el()) * 0.5);
+        }
+
+        let mt = left * W / Math.max(1, share);
+        mt = clampNum(mt, MIN_MOVETIME_MS, plan.cap1);
+        mt = Math.min(mt, Math.max(MIN_MOVETIME_MS, maxMs));
+
+        if (legalMoves(game.states[i]).length === 1) mt = Math.min(mt, 150);
+
+        const r = await w.analyse(game.fens[i], game.states[i].turn, {
+          movetime: Math.round(mt),
+          depth: plan.maxDepth,
+          early: c.smart
+        });
+
+        inflight--;
+
+        if (r && r.ev) {
+          if (offer(i, r.ev, r.best, "local", r.ms)) {
+            localDepths.push(r.ev.depth || 0);
+          }
+        }
+
+        report("Scanning positions…");
+      }
+    }
+
+    report("Scanning positions…");
+
+    await Promise.race([
+      Promise.all(ready.map(function (w, k) { return scanWorker(w, k); })),
+      forced
+    ]);
+
+    if (run.cancelled) return null;
+
+    /* ---------- 4. deepen critical moves ---------- */
+    if (c.deepen && !stopped()) {
+      await Promise.race([deepenCritical(), forced]);
+    }
+
+    if (run.cancelled) return null;
+
+    return finish(!!run.hardStopped);
+
+
+    /* ----- helpers that need the closure above ----- */
+
+    function interimReview() {
+      return buildReview(game, filledCopy(evals), bests);
+    }
+
+    async function deepenCritical() {
+
+      let prevSig = null;
+
+      for (let round = 1; round <= MAX_ROUNDS && !stopped(); round++) {
+
+        const timeLeft = plan.softMs - el();
+        if (timeLeft < 700) break;
+
+        const rv = interimReview();
+        const sig = rv.moves.map(function (m) { return m.judgement || (m.quality === "brilliant" ? "B" : "-"); }).join("");
+
+        if (round > 1 && c.smart && sig === prevSig) break;     /* stable: nothing changed */
+        prevSig = sig;
+
+        /* interest score per position */
+        const score = new Map();
+
+        function bump(idx, s) {
+          if (idx < 0 || idx >= total) return;
+          if (!score.has(idx) || score.get(idx) < s) score.set(idx, s);
+        }
+
+        rv.moves.forEach(function (m, i) {
+          let s = m.loss;
+          if (m.judgement) s += 0.1;
+          if (m.quality === "brilliant") s = Math.max(s, 0.12);
+          if (s >= 0.04) { bump(i, s); bump(i + 1, s); }
+        });
+
+        /* positions the scan never reached come first */
+        for (let i = 0; i < total; i++) {
+          if (!evals[i]) score.set(i, 5);
+        }
+
+        let items = [];
+
+        score.forEach(function (s, idx) {
+
+          if (round >= 2 && s < 0.1 && evals[idx]) return;      /* second round: real mistakes only */
+          if (srcs[idx] === "terminal" || srcs[idx] === "tb") return;
+          if (srcs[idx] === "cloud" && (evals[idx].depth || 0) >= 24) return;
+          if (srcs[idx] === "cache" && (evals[idx].depth || 0) >= plan.targetDepth + 4 * round) return;
+
+          items.push({ idx: idx, s: s });
+        });
+
+        items.sort(function (a, b) { return b.s - a.s; });
+
+        const budget = (round === MAX_ROUNDS ? timeLeft : timeLeft / 3);   /* round 2 searches the same positions about twice as long */
+        const capNow = plan.cap2 * (1 + 0.5 * (round - 1));
+
+        /* trim until each search can be worthwhile */
+        while (items.length > 1 && budget * W / items.length < 250) items.pop();
+
+        let mt = clampNum(budget * W / Math.max(1, items.length), MIN_MOVETIME_MS * 4, capNow);
+
+        /* skip positions that were already searched about this long */
+        items = items.filter(function (it) { return evalMs[it.idx] * 1.3 <= mt || !evals[it.idx]; });
+
+        if (!items.length) break;
+
+        mt = clampNum(budget * W / items.length, MIN_MOVETIME_MS * 4, capNow);
+
+        /* consecutive positions are searched by the same worker (shared hash) */
+        const byIdx = items.slice().sort(function (a, b) { return a.idx - b.idx; });
+        const runs = [];
+        let cur = null;
+
+        byIdx.forEach(function (it) {
+          if (cur && it.idx === cur.last + 1 && cur.idx.length < 6) {
+            cur.idx.push(it.idx);
+            cur.last = it.idx;
+            cur.s = Math.max(cur.s, it.s);
+          } else {
+            cur = { idx: [it.idx], last: it.idx, s: it.s };
+            runs.push(cur);
+          }
+        });
+
+        runs.sort(function (a, b) { return b.s - a.s; });
+
+        info.rounds = round;
+        if (info.p2Start === null) info.p2Start = el();
+        info.p2done = 0;
+        info.p2total = items.length;
+
+        const touched = new Set();
+
+        report("Deepening critical moves (round " + round + ")…");
+
+        await Promise.all(ready.map(async function (w) {
+
+          while (!stopped() && !w.dead) {
+
+            const rn = runs.shift();
+            if (!rn) break;
+
+            for (let q = 0; q < rn.idx.length && !stopped(); q++) {
+
+              const i = rn.idx[q];
+              const maxMs = plan.hardMs - el() - 250;
+              if (maxMs < MIN_MOVETIME_MS * 4) return;
+
+              const mtI = Math.min(mt, maxMs);
+
+              const r = await w.analyse(game.fens[i], game.states[i].turn, {
+                movetime: Math.round(mtI),
+                depth: plan.maxDepth,
+                early: c.smart
+              });
+
+              if (r && r.ev) {
+                if (offer(i, r.ev, r.best, "local", r.ms)) touched.add(i);
+              }
+
+              info.p2done++;
+              report("Deepening critical moves (round " + round + ")…");
+            }
+          }
+        }));
+
+        touched.forEach(function (i) { everDeepened.add(i); });
+        info.deepened = everDeepened.size;
+      }
+    }
+
+    async function finish(hardStopped) {
+
+      clearTimeout(run.hardTimer);
+
+      /* save everything worth remembering */
+      if (c.cache && !run.dead) {
+
+        const now = Date.now();
+        const entries = [];
+
+        for (let i = 0; i < total; i++) {
+          const s = srcs[i];
+          if (!evals[i] || !bests[i]) continue;
+          if (s !== "local" && s !== "cloud" && s !== "tb") continue;
+          if (s === "local" && (evals[i].depth || 0) < 10) continue;
+
+          entries.push({
+            k: fenKey(game.fens[i]),
+            cp: evals[i].cp,
+            mate: evals[i].mate,
+            depth: evals[i].depth || 0,
+            best: bests[i],
+            src: s,
+            t: now
+          });
+        }
+
+        try { await EvalCache.put(entries); } catch (e) {}
+      }
+
+      const counts = sourceCounts();
+
+      /* nothing may change the result after this point (late cloud answers, slow workers) */
+      run.dead = true;
+      run.aborts.forEach(function (a) { try { a.abort(); } catch (e) {} });
+
+      return {
+        evals: evals,
+        bests: bests,
+        srcs: srcs,
+        depths: localDepths,
+        hardStopped: hardStopped,
+        counts: counts,
+        cloudStatus: info.cloudStatus,
+        rounds: info.rounds,
+        deepened: info.deepened,
+        workers: ready.length,
+        threads: (CAN_THREAD && !threadedFailed) ? plan.threads : 1
+      };
     }
   }
 
@@ -120551,7 +121876,7 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
   const fileBtn = $("ogrFileBtn");
   const fileInput = $("ogrFileInput");
   const clearBtn = $("ogrClearBtn");
-    const timeSelect = $("ogrTimeSelect");
+  const progressSources = $("ogrProgressSources");
   const messageEl = $("ogrMessage");
 
   const progressCard = $("ogrProgressCard");
@@ -121204,12 +122529,39 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
     html += row("Avg. centipawn loss", num(w.acpl), num(b.acpl), null);
 
     if (analysisInfo) {
-      html += '<div class="ogr-muted" style="margin-top:10px;">' +
-        "Analysed " + analysisInfo.positions + " positions in " + analysisInfo.seconds.toFixed(1) + "s" +
-        (analysisInfo.avgDepth ? " · average depth " + analysisInfo.avgDepth.toFixed(0) : "") +
-        (analysisInfo.hardStopped ? " · time limit reached, last positions are quick estimates" : "") +
-        (analysisInfo.workers > 1 ? " · " + analysisInfo.workers + " engine threads" : "") +
-        "</div>";
+
+      const a = analysisInfo;
+      const k = a.counts || {};
+
+      let lines = [];
+
+      lines.push("Reviewed " + a.positions + " positions in " + a.seconds.toFixed(1) + "s (limit " + a.budget + "s)");
+
+      const srcParts = [];
+      if (k.cloud) srcParts.push("☁️ " + k.cloud + " from Lichess cloud");
+      if (k.tb) srcParts.push("🏁 " + k.tb + " from tablebase");
+      if (k.cache) srcParts.push("💾 " + k.cache + " from saved cache");
+      srcParts.push("🧠 " + (k.local || 0) + " by local Stockfish");
+      lines.push(srcParts.join(" · "));
+
+      const eng = [];
+      if (a.avgDepth) eng.push("local depth ≈ " + a.avgDepth.toFixed(0));
+      if (a.deepened) eng.push(a.deepened + " critical positions deepened (" + a.rounds + (a.rounds === 1 ? " round" : " rounds") + ")");
+      if (a.workers) eng.push(a.workers + (a.workers === 1 ? " worker" : " workers") + (a.threads > 1 ? " × " + a.threads + " threads" : ""));
+      if (eng.length) lines.push(eng.join(" · "));
+
+      html += '<div class="ogr-muted" style="margin-top:10px;">' + lines.map(esc).join("<br>") + "</div>";
+
+      if (a.cloudStatus === "limited" || a.cloudStatus === "cooldown") {
+        html += '<div class="ogr-warn">Lichess cloud was rate-limiting, so part of the game used local Stockfish only. It retries automatically after a minute.</div>';
+      } else if (a.cloudStatus === "offline") {
+        html += '<div class="ogr-warn">Cloud was not reachable, so this review used local Stockfish only.</div>';
+      }
+
+      if (a.hardStopped || a.estimated) {
+        html += '<div class="ogr-warn">Time limit reached' +
+          (a.estimated ? ": " + a.estimated + " late positions are quick estimates. Pick a longer time for those." : ".") + "</div>";
+      }
     }
 
     summaryBody.innerHTML = html;
@@ -121376,6 +122728,7 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
 
     game = parsed;
     resetAnalysisState();
+    Pool.prewarm();
 
     ply = 0;
 
@@ -121395,6 +122748,10 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
      RUNNING THE ANALYSIS
   ========================================================= */
 
+  const settingsControls = function () {
+    return section.querySelectorAll("#ogrPresetRow button, #ogrSecSlider, #ogrAdv select, #ogrAdv input, #ogrClearCacheBtn");
+  };
+
   function setAnalysing(on) {
 
     analysing = on;
@@ -121407,19 +122764,46 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
     fileBtn.disabled = on;
     clearBtn.disabled = on;
     pgnInput.disabled = on;
-    if (timeSelect) timeSelect.disabled = on;
+
+    settingsControls().forEach(function (node) { node.disabled = on; });
   }
 
-  function updateProgress(done, total, status) {
+  function sourceLine(counts, cloudStatus) {
 
-    const pct = Math.min(100, Math.round(done / total * 100));
+    if (!counts) return "";
+
+    const parts = [];
+
+    if (counts.cloud) parts.push("☁️ cloud <b>" + counts.cloud + "</b>");
+    if (counts.cache) parts.push("💾 saved <b>" + counts.cache + "</b>");
+    if (counts.tb) parts.push("🏁 tablebase <b>" + counts.tb + "</b>");
+    parts.push("🧠 local <b>" + counts.local + "</b>");
+
+    let html = parts.join(" · ");
+
+    if (cloudStatus === "limited" || cloudStatus === "cooldown") {
+      html += "<br>⚠️ Lichess cloud is rate-limiting right now — continuing locally.";
+    } else if (cloudStatus === "offline") {
+      html += "<br>⚠️ Cloud not reachable — continuing locally.";
+    }
+
+    return html;
+  }
+
+  function updateProgress(p) {
+
+    const pct = Math.max(0, Math.min(100, Math.round(p.fraction * 100)));
 
     progressFill.style.width = pct + "%";
     progressLabel.textContent = pct + "%";
 
-    if (status) progressStatus.textContent = status === "Analysing positions…"
-      ? "Position " + Math.min(done, total) + " of " + total
-      : status;
+    if (p.phase === "Scanning positions…") {
+      progressStatus.textContent = "Position " + Math.min(p.done, p.total) + " of " + p.total;
+    } else {
+      progressStatus.textContent = p.phase;
+    }
+
+    if (progressSources) progressSources.innerHTML = sourceLine(p.counts, p.cloudStatus);
   }
 
   function tickTimer() {
@@ -121427,7 +122811,7 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
     if (!currentRun) return;
 
     const elapsed = (performance.now() - currentRun.start) / 1000;
-    const limit = TOTAL_LIMIT_MS / 1000;
+    const limit = currentRun.plan.sec;
 
     timeFill.style.width = Math.min(100, elapsed / limit * 100) + "%";
     progressTime.textContent = elapsed.toFixed(1) + "s / " + limit + "s";
@@ -121443,7 +122827,7 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
 
       if (!res.ok) {
         return "“" + STOCKFISH_PATH + "” returned " + res.status +
-          ". The file is not at that path. Fix STOCKFISH_PATH.";
+          ". The file is not at that path. Fix STOCKFISH_SINGLE.";
       }
 
       const text = await res.text();
@@ -121484,14 +122868,19 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
 
     renderAll();
 
-    applyReviewMinutes(timeSelect ? timeSelect.value : 1);
+    const snapshot = Object.assign({}, cfg);
+    const plan = makePlan(snapshot);
 
     const run = {
       start: performance.now(),
       cancelled: false,
       hardStopped: false,
-      workers: [],
-      hardTimer: null
+      dead: false,
+      cfg: snapshot,
+      plan: plan,
+      hardTimer: null,
+      aborts: new Set(),
+      forceResolve: null
     };
 
     currentRun = run;
@@ -121503,8 +122892,9 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
     progressFill.style.width = "0%";
     progressLabel.textContent = "0%";
     timeFill.style.width = "0%";
-    progressStatus.textContent = "Starting Stockfish…";
-    progressTime.textContent = "0.0s / " + TOTAL_LIMIT_MS / 1000 + "s";
+    progressStatus.textContent = "Starting…";
+    progressTime.textContent = "0.0s / " + plan.sec + "s";
+    if (progressSources) progressSources.innerHTML = "";
 
     ticker = setInterval(tickTimer, 100);
 
@@ -121521,12 +122911,21 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
     ticker = null;
     clearTimeout(run.hardTimer);
 
-    run.workers.forEach(function (w) { w.terminate(); });
+    run.dead = true;
+    run.aborts.forEach(function (a) { try { a.abort(); } catch (e) {} });
+
+    /* engines that were stopped by force or cancelled are replaced; clean ones stay warm */
+    if (failure || run.cancelled || !outcome || outcome.hardStopped) {
+      Pool.terminateAll();
+    } else {
+      Pool.scheduleIdle();
+    }
 
     const seconds = (performance.now() - run.start) / 1000;
 
     currentRun = null;
     setAnalysing(false);
+    refreshCacheInfo();
 
     if (failure) {
       progressCard.classList.add("ogr-hidden");
@@ -121548,6 +122947,9 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
       return;
     }
 
+    let estimated = 0;
+    outcome.evals.forEach(function (e) { if (!e) estimated++; });
+
     fillEvalGaps(outcome.evals);
 
     evals = outcome.evals;
@@ -121559,16 +122961,23 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
     analysisInfo = {
       positions: game.plies.length + 1,
       seconds: seconds,
+      budget: plan.sec,
       avgDepth: outcome.depths.length ? depthSum / outcome.depths.length : 0,
       hardStopped: outcome.hardStopped,
-      workers: run.workers.length
+      workers: outcome.workers,
+      threads: outcome.threads,
+      counts: outcome.counts,
+      cloudStatus: outcome.cloudStatus,
+      rounds: outcome.rounds,
+      deepened: outcome.deepened,
+      estimated: estimated
     };
 
-    updateProgress(1, 1, "Done");
+    updateProgress({ fraction: 1, done: 1, total: 1, phase: "Done", counts: outcome.counts, cloudStatus: outcome.cloudStatus });
     progressTitle.textContent = "✅ Analysis complete";
     progressStatus.textContent = "Finished";
-    progressTime.textContent = seconds.toFixed(1) + "s / " + TOTAL_LIMIT_MS / 1000 + "s";
-    timeFill.style.width = Math.min(100, seconds / (TOTAL_LIMIT_MS / 1000) * 100) + "%";
+    progressTime.textContent = seconds.toFixed(1) + "s / " + plan.sec + "s";
+    timeFill.style.width = Math.min(100, seconds / plan.sec * 100) + "%";
 
     renderAll();
   }
@@ -121578,8 +122987,145 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
     if (!currentRun) return;
 
     currentRun.cancelled = true;
-    currentRun.workers.forEach(function (w) { w.terminate(); });
+    currentRun.dead = true;
+
+    currentRun.aborts.forEach(function (a) { try { a.abort(); } catch (e) {} });
+
+    Pool.terminateAll();
+
+    if (currentRun.forceResolve) currentRun.forceResolve();
   }
+
+
+  /* =========================================================
+     SPEED & STRENGTH CONTROLS
+  ========================================================= */
+
+  const secLabel = $("ogrSecLabel");
+  const secSlider = $("ogrSecSlider");
+  const presetRow = $("ogrPresetRow");
+  const sourceSel = $("ogrSourceSel");
+  const workersSel = $("ogrWorkersSel");
+  const hashSel = $("ogrHashSel");
+  const depthSel = $("ogrDepthSel");
+  const deepenChk = $("ogrDeepenChk");
+  const smartChk = $("ogrSmartChk");
+  const tbChk = $("ogrTbChk");
+  const cacheChk = $("ogrCacheChk");
+  const cacheInfoEl = $("ogrCacheInfo");
+  const clearCacheBtn = $("ogrClearCacheBtn");
+  const planTextEl = $("ogrPlanText");
+
+  function fmtSec(s) {
+    if (s < 60) return s + "s";
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return r ? m + "m " + r + "s" : m + " min";
+  }
+
+  function fillSelect(sel, options) {
+    sel.innerHTML = options.map(function (o) {
+      return '<option value="' + o[0] + '">' + esc(o[1]) + "</option>";
+    }).join("");
+  }
+
+  function refreshCacheInfo() {
+    if (!cacheInfoEl) return;
+    EvalCache.count().then(function (cnt) {
+      cacheInfoEl.textContent = "Cache: " + cnt.toLocaleString() + " positions";
+    });
+  }
+
+  function paintSettings() {
+
+    secLabel.textContent = fmtSec(cfg.seconds);
+    secSlider.value = String(cfg.seconds);
+
+    presetRow.querySelectorAll(".ogr-preset").forEach(function (b) {
+      b.classList.toggle("ogr-on", b.dataset.preset === cfg.preset);
+    });
+
+    sourceSel.value = cfg.source;
+    workersSel.value = String(cfg.workers);
+    hashSel.value = String(cfg.hashMb);
+    depthSel.value = String(cfg.depthCap);
+
+    deepenChk.checked = cfg.deepen;
+    smartChk.checked = cfg.smart;
+    tbChk.checked = cfg.tablebase;
+    cacheChk.checked = cfg.cache;
+
+    tbChk.disabled = cfg.source === "local" || analysing;
+
+    const p = makePlan(cfg);
+
+    planTextEl.textContent =
+      "≈ depth " + p.targetDepth + "+ per position · " +
+      p.workers + (p.workers === 1 ? " worker" : " workers") +
+      (p.threads > 1 ? " × " + p.threads + " threads" : "") +
+      " · " + p.hashMb + " MB each · " +
+      (cfg.source === "hybrid" ? "cloud on" : "cloud off") +
+      (cfg.deepen ? " · critical-move deepening" : "");
+  }
+
+  fillSelect(workersSel, [[0, "Auto (" + AUTO_WORKERS + ")"]].concat(
+    Array.from({ length: MAX_WORKERS }, function (_, k) {
+      return [k + 1, String(k + 1) + (k + 1 === 1 ? " worker" : " workers")];
+    })
+  ));
+
+  fillSelect(hashSel, [[0, "Auto"]].concat(HASH_CHOICES.map(function (h) { return [h, h + " MB"]; })));
+  fillSelect(depthSel, [[0, "Auto (time decides)"]].concat(DEPTH_CHOICES.map(function (d) { return [d, "Depth " + d]; })));
+
+  workersSel.title = CAN_THREAD
+    ? "Fewer workers = more threads per worker (multi-thread engine active)."
+    : "Multi-thread needs cross-origin isolation (COOP/COEP headers). Parallel workers are used instead.";
+
+  function setPreset(name) {
+    cfg.preset = name;
+    cfg.seconds = PRESETS[name].sec;
+    saveSettings();
+    paintSettings();
+  }
+
+  presetRow.addEventListener("click", function (event) {
+    const btn = event.target.closest(".ogr-preset");
+    if (!btn || analysing) return;
+    setPreset(btn.dataset.preset);
+  });
+
+  secSlider.addEventListener("input", function () {
+
+    cfg.seconds = Math.round(Number(secSlider.value) / 5) * 5;
+
+    cfg.preset = "custom";
+    Object.keys(PRESETS).forEach(function (k) {
+      if (PRESETS[k].sec === cfg.seconds) cfg.preset = k;
+    });
+
+    saveSettings();
+    paintSettings();
+  });
+
+  sourceSel.addEventListener("change", function () { cfg.source = sourceSel.value; saveSettings(); paintSettings(); });
+  workersSel.addEventListener("change", function () { cfg.workers = Number(workersSel.value) || 0; saveSettings(); paintSettings(); });
+  hashSel.addEventListener("change", function () { cfg.hashMb = Number(hashSel.value) || 0; saveSettings(); paintSettings(); });
+  depthSel.addEventListener("change", function () { cfg.depthCap = Number(depthSel.value) || 0; saveSettings(); paintSettings(); });
+
+  deepenChk.addEventListener("change", function () { cfg.deepen = deepenChk.checked; saveSettings(); paintSettings(); });
+  smartChk.addEventListener("change", function () { cfg.smart = smartChk.checked; saveSettings(); paintSettings(); });
+  tbChk.addEventListener("change", function () { cfg.tablebase = tbChk.checked; saveSettings(); paintSettings(); });
+  cacheChk.addEventListener("change", function () { cfg.cache = cacheChk.checked; saveSettings(); paintSettings(); });
+
+  clearCacheBtn.addEventListener("click", function () {
+    EvalCache.clear().then(function () {
+      cloudMissMemo.clear();
+      refreshCacheInfo();
+    });
+  });
+
+  paintSettings();
+  refreshCacheInfo();
 
 
   /* =========================================================
@@ -121686,6 +123232,12 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
   ========================================================= */
 
   analyseBtn.addEventListener("click", startAnalysis);
+
+  /* start loading Stockfish early, so Analyse feels instant */
+  pgnInput.addEventListener("focus", function () { Pool.prewarm(); });
+
+  const navBtn = document.getElementById("gameReviewNavBtn");
+  if (navBtn) navBtn.addEventListener("click", function () { Pool.prewarm(); });
   cancelBtn.addEventListener("click", cancelAnalysis);
 
   sampleBtn.addEventListener("click", function () {
@@ -121803,6 +123355,31 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
 
     analyse: function () {
       return startAnalysis();
+    },
+
+    /* setSpeed(20)  → 20 seconds     setSpeed("turbo") → preset name */
+    setSpeed: function (value) {
+      if (analysing) return false;
+      if (typeof value === "string" && PRESETS[value]) {
+        setPreset(value);
+        return true;
+      }
+      const s = Math.round(Number(value) / 5) * 5;
+      if (!(s >= 5 && s <= 300)) return false;
+      cfg.seconds = s;
+      cfg.preset = "custom";
+      Object.keys(PRESETS).forEach(function (k) { if (PRESETS[k].sec === s) cfg.preset = k; });
+      saveSettings();
+      paintSettings();
+      return true;
+    },
+
+    getSettings: function () {
+      return Object.assign({}, cfg);
+    },
+
+    clearCache: function () {
+      return EvalCache.clear().then(function () { cloudMissMemo.clear(); refreshCacheInfo(); });
     },
 
     goTo: function (p) {
@@ -158363,13 +159940,15 @@ const studyMaxThreads = studyCanThread
 let studyThreadedOK = studyCanThread;     // flips to false if the threaded worker fails to start
 let studyEngineThreaded = false;
 let studyAppliedOpts = {};
-const studyCfg = { lines: 5, timeSec: 30, threads: studyMaxThreads, hashMb: 128 };
+const studyCfg = { lines: 5, timeSec: 30, threads: studyMaxThreads, hashMb: 128, tablebase: true, cache: true };
 try {
   const saved = JSON.parse(localStorage.getItem("studySfSettings") || "{}");
-  if (saved.lines >= 1 && saved.lines <= 5) studyCfg.lines = saved.lines | 0;
-  if (saved.timeSec >= 5 && saved.timeSec <= 60) studyCfg.timeSec = saved.timeSec | 0;
+  if (saved.lines >= 1 && saved.lines <= 10) studyCfg.lines = saved.lines | 0;
+  if (saved.timeSec >= 5 && saved.timeSec <= 65) studyCfg.timeSec = saved.timeSec | 0;   // above 60 = infinite
   if (saved.threads >= 1) studyCfg.threads = Math.min(studyMaxThreads, saved.threads | 0);
   if (STUDY_HASH_STEPS.includes(saved.hashMb)) studyCfg.hashMb = saved.hashMb;
+  if (typeof saved.tablebase === "boolean") studyCfg.tablebase = saved.tablebase;
+  if (typeof saved.cache === "boolean") studyCfg.cache = saved.cache;
 } catch (e) {}
 function studySaveCfg() { try { localStorage.setItem("studySfSettings", JSON.stringify(studyCfg)); } catch (e) {} }
 
@@ -158439,6 +160018,7 @@ function initStudyEngine() {
 
     if (line.startsWith("bestmove")) {
 
+  if (!studyEngineWaitingForStop) studySaveLocalToCache();   // search ran to its end: remember it
   studyEngineSearching = false;
 
   // The previous search is now completely finished.
@@ -158567,6 +160147,9 @@ function analyzeStudyPosition() {
   // 🔢 NEW GENERATION
   // =====================================================
 
+  // remember what the engine found for the position we are leaving
+  studySaveLocalToCache();
+
   studyEngineGeneration++;
 
   const generation =
@@ -158584,7 +160167,16 @@ function analyzeStudyPosition() {
   studyPV = {};
   let studyIsOver = false;
   try { studyIsOver = studyChess.game_over(); } catch (e) {}
-  if (studyIsOver) { studyCloudToken++; studyCloud = null; } else { startStudyCloudEval(fen); }
+  // FIX: a known (session/cache) position answers instantly. Starting the lookup here ran its
+  // callback BEFORE the reset below (eval "…", depth "0"), which wiped the cloud eval/depth.
+  // So: invalidate the old lookup now, and start the new one once this function has finished.
+  studyCloudToken++; studyCloud = null;
+  if (!studyIsOver) {
+    Promise.resolve().then(() => {
+      if (generation !== studyEngineGeneration || !studyEngineEnabled) return;
+      startStudyCloudEval(fen);
+    });
+  }
 
   // =====================================================
   // ♻️ CHECK WHETHER THE PREVIOUS ENGINE POSITION
@@ -158792,7 +160384,7 @@ function beginStudyEngineSearch() {
 
   studyApplyEngineOptions();
   studyEngine.postMessage("position fen " + pending.fen);
-  studyEngine.postMessage("go movetime " + (studyCfg.timeSec * 1000));
+  studyEngine.postMessage(sfxGoCommand(studyCfg.timeSec));   // > 60s = go infinite
 }
 
 
@@ -158842,6 +160434,336 @@ function studyFirstSan(fen, uciLine) {
 }
 
 // =====================================================
+// 🗄️ SHARED ENGINE EXTRAS — used by BOTH the Study engine
+// and the Live Classroom engine.
+//   • Saved evaluations (IndexedDB): cloud answers and finished
+//     local searches survive page reloads.
+//   • Cloud endgame tablebase (tablebase.lichess.ovh):
+//     exact results for positions with 7 pieces or fewer.
+//   • Search time above 60s means "infinite" (go infinite).
+// Pure helpers — they never touch Study / Classroom state.
+// =====================================================
+const SFX_DB_NAME = "olympus_engine_cache";
+const SFX_STORE = "pos";
+const SFX_MAX_ENTRIES = 40000;
+const SFX_MIN_LOCAL_DEPTH = 16;      // shallower local searches are not worth saving
+const SFX_TB_URL = "https://tablebase.lichess.ovh/standard";
+const SFX_CLOUD_URL = "https://lichess.org/api/cloud-eval";
+const SFX_CLOUD_MAX_LINES = 5;       // cloud-eval serves up to 5 lines
+const SFX_COOLDOWN_MS = 60000;       // after HTTP 429 Lichess asks for a full minute
+
+const sfxMem = new Map();            // key -> record (read-through memory layer)
+const sfxSession = new Map();        // "key|lines" -> record (network hits, always on)
+const sfxMissMemo = new Set();       // "key|lines" confirmed "not in cloud"
+let sfxDb = null, sfxOpening = null, sfxBroken = false, sfxPuts = 0;
+let sfxCooldownUntil = 0;
+
+function sfxGoCommand(timeSec) {
+  return timeSec > 60 ? "go infinite" : "go movetime " + (timeSec * 1000);
+}
+function sfxTimeLabel(timeSec) {
+  return timeSec > 60 ? "∞" : timeSec + "s";
+}
+function sfxKey(fen) {
+  return String(fen).split(" ").slice(0, 4).join(" ");
+}
+
+function sfxOpen() {
+  if (sfxDb || sfxBroken) return Promise.resolve(sfxDb);
+  if (sfxOpening) return sfxOpening;
+  sfxOpening = new Promise((resolve) => {
+    try {
+      if (typeof indexedDB === "undefined" || !indexedDB) { sfxBroken = true; resolve(null); return; }
+      const rq = indexedDB.open(SFX_DB_NAME, 1);
+      rq.onupgradeneeded = () => {
+        const st = rq.result.createObjectStore(SFX_STORE, { keyPath: "k" });
+        st.createIndex("t", "t");
+      };
+      rq.onsuccess = () => {
+        sfxDb = rq.result;
+        sfxDb.onclose = () => { sfxDb = null; sfxOpening = null; };
+        resolve(sfxDb);
+      };
+      rq.onerror = rq.onblocked = () => { sfxBroken = true; resolve(null); };
+    } catch (e) { sfxBroken = true; resolve(null); }
+  });
+  return sfxOpening;
+}
+
+async function sfxCacheGet(fen) {
+  const k = sfxKey(fen);
+  if (sfxMem.has(k)) return sfxMem.get(k);
+  const db = await sfxOpen();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const rq = db.transaction(SFX_STORE, "readonly").objectStore(SFX_STORE).get(k);
+      rq.onsuccess = () => {
+        if (rq.result) { sfxMem.set(k, rq.result); if (sfxMem.size > 5000) sfxMem.delete(sfxMem.keys().next().value); }
+        resolve(rq.result || null);
+      };
+      rq.onerror = () => resolve(null);
+    } catch (e) { resolve(null); }
+  });
+}
+
+// keeps the deeper evaluation (or the one with more lines at similar depth)
+async function sfxCachePut(fen, e) {
+  try {
+    const ex = await sfxCacheGet(fen);
+    if (ex && !(e.depth >= ex.depth || (e.count > ex.count && e.depth >= ex.depth - 4))) return;
+    const rec = { k: sfxKey(fen), depth: e.depth, count: e.count, reqLines: e.reqLines || 0, src: e.src, rows: e.rows, t: Date.now() };
+    sfxMem.set(rec.k, rec);
+    const db = await sfxOpen();
+    if (!db) return;
+    db.transaction(SFX_STORE, "readwrite").objectStore(SFX_STORE).put(rec);
+    if (++sfxPuts % 200 === 0) sfxPrune(db);
+  } catch (err) {}
+}
+
+function sfxPrune(db) {
+  try {
+    const st = db.transaction(SFX_STORE, "readwrite").objectStore(SFX_STORE);
+    const cr = st.count();
+    cr.onsuccess = () => {
+      let extra = cr.result - SFX_MAX_ENTRIES;
+      if (extra <= 0) return;
+      extra += Math.floor(SFX_MAX_ENTRIES * 0.1);
+      const cur = st.index("t").openCursor();
+      cur.onsuccess = () => {
+        const c = cur.result;
+        if (c && extra > 0) { sfxMem.delete(c.value.k); c.delete(); extra--; c.continue(); }
+      };
+    };
+  } catch (e) {}
+}
+
+async function sfxCacheCount() {
+  const db = await sfxOpen();
+  if (!db) return sfxMem.size;
+  return new Promise((resolve) => {
+    try {
+      const rq = db.transaction(SFX_STORE, "readonly").objectStore(SFX_STORE).count();
+      rq.onsuccess = () => resolve(rq.result);
+      rq.onerror = () => resolve(sfxMem.size);
+    } catch (e) { resolve(sfxMem.size); }
+  });
+}
+
+async function sfxCacheClear() {
+  sfxMem.clear(); sfxSession.clear(); sfxMissMemo.clear();
+  const db = await sfxOpen();
+  if (!db) return;
+  await new Promise((resolve) => {
+    try {
+      const tx = db.transaction(SFX_STORE, "readwrite");
+      tx.objectStore(SFX_STORE).clear();
+      tx.oncomplete = tx.onerror = tx.onabort = () => resolve();
+    } catch (e) { resolve(); }
+  });
+}
+
+// rows ({uci, cp, mate, ev?, suffix?}) -> display rows for THIS fen
+// (move numbers are rebuilt from the fen, so transpositions never show wrong numbers)
+function sfxBuildPv(fen, rows) {
+  const pv = {};
+  (rows || []).forEach((r, i) => {
+    if (!r || !r.uci) return;
+    let line = "", first = null;
+    try { line = studyFormatPV(fen, r.uci); first = studyFirstSan(fen, r.uci); } catch (e) {}
+    if (!line) return;
+    pv[String(i + 1)] = {
+      line: line + (r.suffix ? "  " + r.suffix : ""),
+      first: first,
+      cp: typeof r.cp === "number" ? r.cp : null,
+      mate: typeof r.mate === "number" ? r.mate : null,
+      eval: r.ev || studyRowEval(r.cp, typeof r.mate === "number" ? r.mate : null)
+    };
+  });
+  return pv["1"] ? pv : null;
+}
+
+// record -> the object the engines treat as "the cloud slot"
+function sfxResult(fen, rec, srcLabel) {
+  const pv = sfxBuildPv(fen, rec.rows);
+  if (!pv) return null;
+  return { fen: fen, depth: rec.depth || 0, pv: pv, count: Object.keys(pv).length, src: srcLabel };
+}
+
+// ---------- network ----------
+async function sfxFetchJson(url, signal) {
+  try {
+    const res = await fetch(url, { signal: signal });
+    if (res.status === 404) return { status: "miss" };
+    if (res.status === 429) { sfxCooldownUntil = Date.now() + SFX_COOLDOWN_MS; return { status: "limited" }; }
+    if (!res.ok) return { status: "error" };
+    return { status: "ok", data: await res.json() };
+  } catch (e) { return { status: "error" }; }
+}
+
+async function sfxFetchCloudRows(fen, reqLines, signal) {
+  const r = await sfxFetchJson(SFX_CLOUD_URL + "?fen=" + encodeURIComponent(fen) + "&multiPv=" + reqLines, signal);
+  if (r.status !== "ok") return { status: r.status };
+  const data = r.data;
+  if (!data || !Array.isArray(data.pvs) || !data.pvs.length) return { status: "miss" };
+  const rows = [];
+  data.pvs.slice(0, reqLines).forEach((p) => {
+    if (!p || !p.moves) return;
+    const isMate = typeof p.mate === "number";
+    rows.push({ uci: String(p.moves).trim(), cp: isMate ? null : p.cp, mate: isMate ? p.mate : null });
+  });
+  if (!rows.length) return { status: "miss" };
+  return { status: "hit", depth: data.depth || 0, rows: rows };
+}
+
+// tablebase only knows <= 7 pieces, no castling rights
+function sfxCanTablebase(fen) {
+  const p = String(fen).split(" ");
+  if (!p[0]) return false;
+  const pieces = (p[0].match(/[pnbrqkPNBRQK]/g) || []).length;
+  return pieces <= 7 && (p[2] || "-") === "-";
+}
+
+function sfxTbVerdict(cat) {       // category of the position AFTER the move (opponent to move) -> mover's result
+  if (cat === "loss") return "win";
+  if (cat === "win") return "loss";
+  if (cat === "draw") return "draw";
+  if (cat === "blessed-loss") return "cursed";    // mover has a win that the 50-move rule turns into a draw
+  if (cat === "cursed-win") return "blessed";     // mover is lost but the 50-move rule saves a draw
+  return null;
+}
+
+async function sfxFetchTbRows(fen, maxRows, signal) {
+  const r = await sfxFetchJson(SFX_TB_URL + "?fen=" + encodeURIComponent(fen), signal);
+  if (r.status !== "ok") return { status: r.status };
+  const d = r.data;
+  if (!d || d.checkmate || d.stalemate || !Array.isArray(d.moves) || !d.moves.length) return { status: "miss" };
+
+  const sign = (String(fen).split(" ")[1] === "b") ? -1 : 1;     // to white-POV
+  const rows = [];
+
+  d.moves.slice(0, maxRows).forEach((m, i) => {
+    const v = sfxTbVerdict(m.category);
+    if (!v || !m.uci) return;
+    const moverVal = v === "win" ? 1 : v === "loss" ? -1 : 0;
+    const w = sign * moverVal;
+    let mate = null, ev = w > 0 ? "+TB" : w < 0 ? "-TB" : "0.0";
+    // position-level distance to mate belongs to the best move only
+    if (i === 0 && typeof d.dtm === "number" && d.dtm !== 0 && (v === "win" || v === "loss")) {
+      const n = Math.ceil(Math.abs(d.dtm) / 2);
+      mate = (v === "win" ? 1 : -1) * sign * n;
+      ev = "#" + mate;
+    }
+    const label = v === "win" ? "Win" : v === "loss" ? "Loss" : v === "draw" ? "Draw"
+                : v === "cursed" ? "Cursed win" : "Blessed loss";
+    const dz = typeof m.dtz === "number" ? " · DTZ " + Math.abs(m.dtz) : "";
+    rows.push({ uci: m.uci, cp: w * 1000, mate: mate, ev: ev, suffix: "— " + label + dz });
+  });
+
+  if (!rows.length) return { status: "miss" };
+  return { status: "hit", depth: 999, rows: rows };
+}
+
+/*
+  Looks one position up: saved cache -> tablebase -> Lichess cloud-eval.
+  onResult(result) may be called twice (cache first, then something deeper).
+  o = { lines, cache, tb, signal }, isStale() tells us the position changed.
+*/
+async function sfxResolve(fen, o, isStale, onResult) {
+
+  const reqLines = Math.max(1, Math.min(o.lines, SFX_CLOUD_MAX_LINES));
+  const sKey = sfxKey(fen) + "|" + reqLines;
+
+  let best = null;
+  let satisfied = false;
+
+  // 1. this session's network answers, then the saved cache
+  let rec = sfxSession.get(sKey) || null;
+  const fromSession = !!rec;
+  if (!rec && o.cache) {
+    rec = await sfxCacheGet(fen);
+    if (isStale()) return;
+  }
+  if (rec) {
+    const r = sfxResult(fen, rec, rec.src === "tb" ? "tb" : (fromSession ? "cloud" : "cache"));
+    if (r) {
+      best = r;
+      onResult(r);
+      satisfied = rec.src === "tb" || (rec.src === "cloud" && (rec.reqLines || 0) >= reqLines);
+    }
+  }
+  if (satisfied) return;
+
+  // 2. endgame tablebase
+  if (o.tb && sfxCanTablebase(fen) && Date.now() >= sfxCooldownUntil) {
+    const t = await sfxFetchTbRows(fen, o.lines, o.signal);
+    if (isStale()) return;
+    if (t.status === "hit") {
+      const rec2 = { depth: 999, count: t.rows.length, reqLines: o.lines, src: "tb", rows: t.rows };
+      const r = sfxResult(fen, rec2, "tb");
+      if (r) {
+        sfxSession.set(sKey, rec2);
+        if (o.cache) sfxCachePut(fen, rec2);
+        onResult(r);
+        return;
+      }
+    }
+  }
+
+  // 3. Lichess cloud-eval
+  if (Date.now() < sfxCooldownUntil || sfxMissMemo.has(sKey)) return;
+
+  const c = await sfxFetchCloudRows(fen, reqLines, o.signal);
+  if (isStale()) return;
+
+  if (c.status === "miss") {
+    if (sfxMissMemo.size > 2000) sfxMissMemo.clear();
+    sfxMissMemo.add(sKey);
+    return;
+  }
+  if (c.status !== "hit") return;
+
+  const rec3 = { depth: c.depth, count: c.rows.length, reqLines: reqLines, src: "cloud", rows: c.rows };
+  const r3 = sfxResult(fen, rec3, "cloud");
+  if (!r3) return;
+
+  if (sfxSession.size > 500) sfxSession.delete(sfxSession.keys().next().value);
+  sfxSession.set(sKey, rec3);
+  if (o.cache) sfxCachePut(fen, rec3);
+
+  if (!best || r3.depth >= best.depth) onResult(r3);
+}
+
+// local engine rows ({uci, cp, mate}) -> saved cache (only deep enough, finished-looking searches)
+function sfxSaveLocal(fen, pvStore, depth, lines) {
+  try {
+    if (!fen || depth < SFX_MIN_LOCAL_DEPTH || !pvStore) return;
+    const rows = [];
+    for (let i = 1; i <= lines; i++) {
+      const e = pvStore[String(i)];
+      if (!e || !e.uci || (e.cp == null && e.mate == null)) break;
+      rows.push({ uci: e.uci, cp: e.cp, mate: e.mate });
+    }
+    if (!rows.length) return;
+    sfxCachePut(fen, { depth: depth, count: rows.length, reqLines: 0, src: "local", rows: rows });
+  } catch (e) {}
+}
+
+function sfxSourceBadge(el, kind) {
+  if (!el) return;
+  el.textContent = kind === "cloud" ? "CLOUD" : kind === "cache" ? "SAVED" : kind === "tb" ? "TABLEBASE" : kind === "local" ? "LOCAL" : "";
+  const green = kind === "cloud" || kind === "cache" || kind === "tb";
+  el.style.background = green ? "#629924" : "";
+  el.style.color = green ? "#0e1a04" : "";
+  el.classList.toggle("cloud", green);
+}
+
+function studySaveLocalToCache() {
+  if (!studyCfg.cache) return;
+  sfxSaveLocal(studyEngineSearchFen, studyPV, studyLastDepth, studyCfg.lines);
+}
+
+// =====================================================
 // ☁️ STUDY ENGINE — LICHESS CLOUD EVAL (HYBRID)
 // =====================================================
 // Same idea as Lichess analysis board:
@@ -158857,11 +160779,7 @@ let studyCloudToken = 0;
 let studyCloudAbort = null;
 
 function setStudySrcBadge(kind) {
-  const el = document.getElementById("studyEngineSrc");
-  if (!el) return;
-  el.textContent = kind === "cloud" ? "CLOUD" : kind === "local" ? "LOCAL" : "";
-  el.style.background = kind === "cloud" ? "#629924" : "";
-  el.style.color = kind === "cloud" ? "#0e1a04" : "";
+  sfxSourceBadge(document.getElementById("studyEngineSrc"), kind);
 }
 
 function studyCloudWins() {
@@ -158968,52 +160886,49 @@ function parseStudyCloud(fen, data, mpv) {
   return { fen, depth: data.depth || 0, pv, count: Object.keys(pv).length };
 }
 
-async function startStudyCloudEval(fen) {
-  const token = ++studyCloudToken;
-  const mpv = studyCfg.lines;
-  const key = fen + "|" + mpv;
-  studyCloud = null;
-  if (studyCloudAbort) { try { studyCloudAbort.abort(); } catch (e) {} studyCloudAbort = null; }
+function studyReassertCloud() {
+  if (!studyCloud || !studyCloudWins()) return;
+  const top = studyCloud.pv["1"];
+  if (!top) return;
+  const evalBox = document.getElementById("studyEval");
+  const wantEval = (typeof top.mate === "number") ? ("M" + top.mate)
+                 : (top.cp > 0 ? "+" : "") + (top.cp / 100).toFixed(2);
+  if (evalBox && evalBox.textContent !== wantEval) setStudyEvalBox(top.cp, top.mate);
+  const depthBox = document.getElementById("studyDepth");
+  const wantDepth = String(studyCloud.src === "tb" ? "TB" : studyCloud.depth);
+  if (depthBox && depthBox.textContent !== wantDepth) depthBox.textContent = wantDepth;
+  const srcBox = document.getElementById("studyEngineSrc");
+  if (srcBox && !srcBox.textContent) setStudySrcBadge(studyCloud.src || "cloud");
+}
 
-  let cloud = studyCloudCache.get(key);   // undefined = unknown, null = known miss
-  if (cloud === undefined) {
-    const ctrl = new AbortController();
-    studyCloudAbort = ctrl;
-    try {
-      const res = await fetch(
-        "https://lichess.org/api/cloud-eval?fen=" + encodeURIComponent(fen) + "&multiPv=" + mpv,
-        { signal: ctrl.signal }
-      );
-      if (res.status === 404) {
-        cloud = null;                                   // not in cloud: remember it
-      } else if (!res.ok) {
-        return;                                         // 429 / 5xx: just use local, don't cache
-      } else {
-        cloud = parseStudyCloud(fen, await res.json(), mpv);
-      }
-    } catch (e) {
-      return;                                           // offline / aborted
-    }
-    if (studyCloudCache.size >= STUDY_CLOUD_CACHE_MAX) {
-      studyCloudCache.delete(studyCloudCache.keys().next().value);
-    }
-    studyCloudCache.set(key, cloud);
-  } else {
-    await Promise.resolve();                            // always apply asynchronously
-  }
-
-  if (token !== studyCloudToken || !studyEngineEnabled || !cloud) return;
+function studyApplyCloud(cloud, fen) {
   studyCloud = cloud;
-
   if (studyCloudWins()) {
     const top = cloud.pv["1"];
     setStudyEvalBox(top.cp, top.mate);
     const depthBox = document.getElementById("studyDepth");
-    if (depthBox) depthBox.textContent = cloud.depth;
-    setStudySrcBadge("cloud");
+    if (depthBox) depthBox.textContent = cloud.src === "tb" ? "TB" : cloud.depth;
+    setStudySrcBadge(cloud.src || "cloud");
     if (top.first) { window.studyBestMove = top.first; window.studyBestMoveFen = fen; }
   }
   renderStudyPVLines();
+}
+
+// saved cache -> tablebase -> Lichess cloud-eval (see the shared engine extras above)
+async function startStudyCloudEval(fen) {
+  const token = ++studyCloudToken;
+  studyCloud = null;
+  if (studyCloudAbort) { try { studyCloudAbort.abort(); } catch (e) {} studyCloudAbort = null; }
+
+  const ctrl = new AbortController();
+  studyCloudAbort = ctrl;
+
+  await sfxResolve(
+    fen,
+    { lines: studyCfg.lines, cache: studyCfg.cache, tb: studyCfg.tablebase, signal: ctrl.signal },
+    () => token !== studyCloudToken || !studyEngineEnabled,
+    (cloud) => studyApplyCloud(cloud, fen)
+  );
 }
 
 // =====================================================
@@ -159028,8 +160943,8 @@ async function startStudyCloudEval(fen) {
   const linesV = $("sfLinesVal"), timeV = $("sfTimeVal"), thrV = $("sfThreadsVal"), hashV = $("sfHashVal");
 
   function paint() {
-    lines.value = studyCfg.lines;  linesV.textContent = studyCfg.lines + " / 5";
-    time.value = studyCfg.timeSec; timeV.textContent = studyCfg.timeSec + "s";
+    lines.value = studyCfg.lines;  linesV.textContent = studyCfg.lines + " / 10";
+    time.value = studyCfg.timeSec; timeV.textContent = sfxTimeLabel(studyCfg.timeSec);
     thr.max = studyMaxThreads;     thr.value = studyCfg.threads;
     thr.disabled = !studyCanThread;
     thr.title = studyCanThread ? "" : "Multi-thread needs cross-origin isolation (COOP/COEP headers)";
@@ -159054,6 +160969,20 @@ async function startStudyCloudEval(fen) {
   time.oninput  = () => { studyCfg.timeSec = +time.value; paint(); restart(); };
   thr.oninput   = () => { studyCfg.threads = +thr.value; paint(); restart(); };
   hash.oninput  = () => { studyCfg.hashMb = STUDY_HASH_STEPS[+hash.value] || 128; paint(); restart(); };
+
+  const tbChk = $("sfTablebase"), cacheChk = $("sfCache"), clearBtn = $("sfCacheClear");
+  function paintExtras() {
+    if (tbChk) tbChk.checked = studyCfg.tablebase;
+    if (cacheChk) cacheChk.checked = studyCfg.cache;
+  }
+  if (tbChk) tbChk.onchange = () => { studyCfg.tablebase = tbChk.checked; restart(); };
+  if (cacheChk) cacheChk.onchange = () => { studyCfg.cache = cacheChk.checked; restart(); };
+  if (clearBtn) {
+    const refreshTitle = () => sfxCacheCount().then((n) => { clearBtn.title = "Clear saved evaluations (" + n.toLocaleString() + " positions saved)"; });
+    clearBtn.onclick = async () => { await sfxCacheClear(); refreshTitle(); restart(); };
+    gear.addEventListener("click", refreshTitle);
+  }
+  paintExtras();
   paint();
 
   // Big Lichess-style eval (+0.2 / #3) mirrors the machine-readable #studyEval,
@@ -159106,6 +161035,8 @@ function updateStudyEngineUI(line) {
     if (!studyCloudWins()) {
       document.getElementById("studyDepth").textContent = studyLastDepth;
       setStudySrcBadge("local");
+    } else {
+      studyReassertCloud();
     }
   }
 
@@ -159218,9 +161149,16 @@ let evalText = "";
     evalText = studyRowEval(0, mate);
   }
 
+  let rowCp = null, rowMate = null;
+  if (mateMatch) { rowMate = parseInt(mateMatch[1], 10); if (analysisTurn === "b") rowMate = -rowMate; }
+  else if (cpMatch) { rowCp = parseInt(cpMatch[1], 10); if (analysisTurn === "b") rowCp = -rowCp; }
+
   studyPV[index] = {
     eval: evalText,
-    line: sanPv
+    line: sanPv,
+    cp: rowCp,
+    mate: rowMate,
+    uci: uciPv
   };
 
   renderStudyPVLines();
@@ -179225,7 +181163,6 @@ document.getElementById("mpOpenInAnalysis").onclick = () => {
   const blackName = game.black_name || "Black";
 
   let result = "*";
-
   if (game.winner === "w") result = "1-0";
   if (game.winner === "b") result = "0-1";
   if (game.winner === "draw") result = "1/2-1/2";
@@ -179234,8 +181171,6 @@ document.getElementById("mpOpenInAnalysis").onclick = () => {
     .toISOString()
     .split("T")[0];
 
-  const chapterName = `${whiteName} vs ${blackName}`;
-
   const header =
 `[Event "Live Match"]
 [Site "Olympus Chess Academy"]
@@ -179243,73 +181178,47 @@ document.getElementById("mpOpenInAnalysis").onclick = () => {
 [White "${whiteName}"]
 [Black "${blackName}"]
 [Result "${result}"]
-[ChapterName "${chapterName}"]
 
 `;
 
   const savedPGN = (game.pgn || "").trim();
 
+  // Add headers only if the saved PGN does not already contain them.
   let fullPGN = savedPGN;
-
-  // ⭐ Add headers only if the saved PGN does not already contain them.
   if (!/\[(Event|White|Black|Result)\s+"/i.test(savedPGN)) {
     fullPGN = header + savedPGN;
   }
 
-  // ⭐ Use the existing Study chapter-name system.
-  window.pendingBotReviewChapterName =
-    `${whiteName} vs ${blackName}`;
+  // Server Analysis = paste the whole PGN into the Game Review engine.
+  // It does NOT start the analysis: press "Analyse" there when you are ready.
+  const sendToGameReview = () => {
+    const ogr = window.OlympusGameReview;
+    if (ogr && typeof ogr.loadPgn === "function") {
+      ogr.loadPgn(fullPGN);
+      return true;
+    }
+    // fallback: fill the box directly
+    const box = document.getElementById("ogrPgnInput");
+    if (box) {
+      box.value = fullPGN;
+      box.dispatchEvent(new Event("input", { bubbles: true }));
+      return true;
+    }
+    return false;
+  };
 
-  // ⭐ IMPORTANT:
-  // This is Analysis only.
-  // Do NOT automatically start AI Coach Review.
-  window.autoStartBotCoachReview = false;
-
-  // ⭐ Switch to STUDY tab, not Board/Analysis tab.
-  document.querySelector('.nav-btn[data-tab="study"]')?.click();
+  // Close the replay modal, then switch to the Game Review tab.
+  mpReplayModal.classList.add("hidden");
+  document.querySelector('.nav-btn[data-tab="gameReview"]')?.click();
 
   setTimeout(() => {
-
-    const pgnBox =
-      document.getElementById("studyPgnInput");
-
-    const confirmBtn =
-      document.getElementById("importStudyConfirm");
-
-    if (!pgnBox || !confirmBtn) {
-      console.error("❌ Study import controls not found");
-      return;
-    }
-
-    // ⭐ Load the Multiplayer PGN into Study importer.
-    pgnBox.value = fullPGN;
-
-    // ⭐ Use the existing Study import pipeline.
-    confirmBtn.click();
-
-    // ⭐ Automatically select the first imported chapter.
-    // This does NOT start Coach Review.
-    setTimeout(() => {
-
-      const firstChapter =
-        document.querySelector(".study-chapter");
-
-      if (!firstChapter) {
-        console.error(
-          "❌ Study: first chapter not found."
-        );
-        return;
+    if (!sendToGameReview()) {
+      console.error("❌ Game Review engine not found");
+      if (typeof mpShowModal === "function") {
+        mpShowModal("Server Analysis", "Game Review engine is not available.");
       }
-
-      // Same action as manually clicking the first chapter.
-      firstChapter.click();
-
-    }, 300);
-
-  }, 200);
-
-  // ⭐ Close Multiplayer replay modal.
-  mpReplayModal.classList.add("hidden");
+    }
+  }, 150);
 };
 
 
@@ -180107,6 +182016,37 @@ function formatLiveArchiveDate(dateString) {
 
 
 async function mpArchiveSaveGame(finalWinner) {
+    // 🎓 POST-GAME REVIEW POPUP (isolated, never blocks saving)
+    try {
+      if (mySide === 'w' || mySide === 'b') {
+        const pgNow = (typeof mpChess !== "undefined" && mpChess && typeof mpChess.pgn === "function") ? mpChess.pgn() : "";
+        const pgFinal = (pgNow.length >= (lastPgn || "").length) ? pgNow : (lastPgn || "");
+        const fenFinal = (typeof mpChess !== "undefined" && mpChess && typeof mpChess.fen === "function") ? mpChess.fen() : lastFen;
+        const gameCopy = {
+          pgn: pgFinal,
+          white_name: mpWhiteName,
+          black_name: mpBlackName,
+          winner: finalWinner,
+          ended_at: new Date().toISOString()
+        };
+        window.OlympusPostGame?.offer({
+          mode: "live",
+          outcome: finalWinner === "draw" ? "draw" : (finalWinner === mySide ? "win" : "loss"),
+          white: mpWhiteName,
+          black: mpBlackName,
+          resultTag: finalWinner === "w" ? "1-0" : finalWinner === "b" ? "0-1" : "1/2-1/2",
+          pgn: pgFinal,
+          fen: fenFinal,
+          orientation: mySide === 'b' ? "black" : "white",
+          pieceTheme: getPieceThemePath(currentPieceTheme),
+          localReview: function () {
+            mpCurrentReplayGame = gameCopy;
+            document.getElementById("mpOpenInStudy")?.click();
+          }
+        });
+      }
+    } catch (e) { console.warn("Post-game popup (live):", e); }
+
     // 🔥 HARD LOCK (PREVENT DOUBLE SAVE)
 // Only White saves the archive (works for ALL match types)
 if (mySide !== 'w') return;
@@ -208102,6 +210042,71 @@ setTimeout(() => {
   document.getElementById("vsReplayModal")?.classList.add("hidden");
 };
 
+// 🖥 SERVER REVIEW — paste the whole bot-game PGN into the Game Review engine (does not start analysis)
+document.getElementById("vsServerReview").onclick = () => {
+
+  if (!vsCurrentReplayGame) return;
+
+  const game = vsCurrentReplayGame;
+
+  const whiteName = game.player_color === "white"
+    ? (game.student_name || "You")
+    : (game.bot_name || "Olympus Bot");
+
+  const blackName = game.player_color === "white"
+    ? (game.bot_name || "Olympus Bot")
+    : (game.student_name || "You");
+
+  let result = "*";
+  if (game.result === "win")  result = game.player_color === "white" ? "1-0" : "0-1";
+  if (game.result === "loss") result = game.player_color === "white" ? "0-1" : "1-0";
+  if (game.result === "draw") result = "1/2-1/2";
+
+  const date = new Date(game.created_at || Date.now())
+    .toISOString()
+    .split("T")[0];
+
+  const header =
+`[Event "Bot Game"]
+[Site "Olympus Chess Academy"]
+[Date "${date}"]
+[White "${whiteName}"]
+[Black "${blackName}"]
+[Result "${result}"]
+
+`;
+
+  const savedPGN = (game.pgn || "").trim();
+  let fullPGN = savedPGN;
+  if (!/\[(Event|White|Black|Result)\s+"/i.test(savedPGN)) {
+    fullPGN = header + savedPGN;
+  }
+
+  const sendToGameReview = () => {
+    const ogr = window.OlympusGameReview;
+    if (ogr && typeof ogr.loadPgn === "function") {
+      ogr.loadPgn(fullPGN);
+      return true;
+    }
+    const box = document.getElementById("ogrPgnInput");
+    if (box) {
+      box.value = fullPGN;
+      box.dispatchEvent(new Event("input", { bubbles: true }));
+      return true;
+    }
+    return false;
+  };
+
+  document.getElementById("vsReplayModal")?.classList.add("hidden");
+  document.querySelector('.nav-btn[data-tab="gameReview"]')?.click();
+
+  setTimeout(() => {
+    if (!sendToGameReview()) {
+      console.error("❌ Game Review engine not found");
+    }
+  }, 150);
+};
+
 document.getElementById("vsStartReview").onclick = () => {
 
   if (!vsCurrentReplayGame) return;
@@ -208195,6 +210200,40 @@ setTimeout(() => {
 };
 
 async function saveVsBotGame({ result, pgn }) {
+  // 🎓 POST-GAME REVIEW POPUP (isolated, never blocks saving)
+  try {
+    const _pc = vsPlayerColor === "white" ? "white" : "black";
+    const _me = currentProfile?.username || "You";
+    const _bot = document.getElementById("engineSelect")?.value || "Ares Blaster";
+    const _gameCopy = {
+      pgn: pgn,
+      result: result,
+      student_name: _me,
+      bot_name: _bot,
+      player_color: _pc,
+      created_at: new Date().toISOString()
+    };
+    let _tag = "*";
+    if (result === "win")  _tag = _pc === "white" ? "1-0" : "0-1";
+    if (result === "loss") _tag = _pc === "white" ? "0-1" : "1-0";
+    if (result === "draw") _tag = "1/2-1/2";
+    window.OlympusPostGame?.offer({
+      mode: "bot",
+      outcome: result === "win" ? "win" : result === "loss" ? "loss" : result === "draw" ? "draw" : null,
+      white: _pc === "white" ? _me : _bot,
+      black: _pc === "white" ? _bot : _me,
+      resultTag: _tag,
+      pgn: pgn,
+      fen: (typeof vsChess !== "undefined" && vsChess && vsChess.fen) ? vsChess.fen() : null,
+      orientation: _pc,
+      pieceTheme: getPieceThemePath(currentPieceTheme),
+      localReview: function () {
+        vsCurrentReplayGame = _gameCopy;
+        document.getElementById("vsStartReview")?.click();
+      }
+    });
+  } catch (e) { console.warn("Post-game popup (bot):", e); }
+
   if (!currentProfile) return;
 
   const payload = {
@@ -246818,13 +248857,15 @@ let lpSfThreaded = false;
 let lpSfAppliedOpts = {};
 let lpSfUiWired = false;
 
-const lpSfCfg = { lines: 5, timeSec: 30, threads: studyMaxThreads, hashMb: 128 };
+const lpSfCfg = { lines: 5, timeSec: 30, threads: studyMaxThreads, hashMb: 128, tablebase: true, cache: true };
 try {
   const saved = JSON.parse(localStorage.getItem("lpSfSettings") || "{}");
-  if (saved.lines >= 1 && saved.lines <= 5) lpSfCfg.lines = saved.lines | 0;
-  if (saved.timeSec >= 5 && saved.timeSec <= 60) lpSfCfg.timeSec = saved.timeSec | 0;
+  if (saved.lines >= 1 && saved.lines <= 10) lpSfCfg.lines = saved.lines | 0;
+  if (saved.timeSec >= 5 && saved.timeSec <= 65) lpSfCfg.timeSec = saved.timeSec | 0;   // above 60 = infinite
   if (saved.threads >= 1) lpSfCfg.threads = Math.min(studyMaxThreads, saved.threads | 0);
   if (STUDY_HASH_STEPS.includes(saved.hashMb)) lpSfCfg.hashMb = saved.hashMb;
+  if (typeof saved.tablebase === "boolean") lpSfCfg.tablebase = saved.tablebase;
+  if (typeof saved.cache === "boolean") lpSfCfg.cache = saved.cache;
 } catch (e) {}
 function lpSfSaveCfg() { try { localStorage.setItem("lpSfSettings", JSON.stringify(lpSfCfg)); } catch (e) {} }
 
@@ -246851,10 +248892,11 @@ function lpSfApplyOptions() {
 function lpSfEl(id) { return document.getElementById(id); }
 
 function lpSfSetBadge(kind) {
-  const el = lpSfEl("lpSfSrc");
-  if (!el) return;
-  el.textContent = kind === "cloud" ? "CLOUD" : kind === "local" ? "LOCAL" : "";
-  el.classList.toggle("cloud", kind === "cloud");
+  sfxSourceBadge(lpSfEl("lpSfSrc"), kind);
+}
+function lpSfSaveLocalToCache() {
+  if (!lpSfCfg.cache) return;
+  sfxSaveLocal(lpSfSearchFen, lpSfPV, lpSfLastDepth, lpSfCfg.lines);
 }
 
 function lpSfSetHeader(cp, mate) {
@@ -246939,41 +248981,46 @@ function lpSfParseCloud(fen, data, mpv) {
   return { fen, depth: data.depth || 0, pv, count: Object.keys(pv).length };
 }
 
-async function lpSfStartCloud(fen) {
-  const token = ++lpSfCloudToken;
-  const mpv = lpSfCfg.lines;
-  const key = fen + "|" + mpv;
-  lpSfCloud = null;
-  if (lpSfCloudAbort) { try { lpSfCloudAbort.abort(); } catch (e) {} lpSfCloudAbort = null; }
+function lpSfReassertCloud() {
+  if (!lpSfCloud || !lpSfCloudWins()) return;
+  const top = lpSfCloud.pv["1"];
+  if (!top) return;
+  const big = lpSfEl("lpSfEvalBig");
+  const wantEval = studyRowEval(top.cp, top.mate);
+  if (big && big.textContent !== wantEval) lpSfSetHeader(top.cp, top.mate);
+  const d = lpSfEl("lpSfDepth");
+  const wantDepth = String(lpSfCloud.src === "tb" ? "TB" : lpSfCloud.depth);
+  if (d && d.textContent !== wantDepth) d.textContent = wantDepth;
+  const srcBox = lpSfEl("lpSfSrc");
+  if (srcBox && !srcBox.textContent) lpSfSetBadge(lpSfCloud.src || "cloud");
+}
 
-  let cloud = lpSfCloudCache.get(key);
-  if (cloud === undefined) {
-    const ctrl = new AbortController();
-    lpSfCloudAbort = ctrl;
-    try {
-      const res = await fetch(
-        "https://lichess.org/api/cloud-eval?fen=" + encodeURIComponent(fen) + "&multiPv=" + mpv,
-        { signal: ctrl.signal }
-      );
-      if (res.status === 404) cloud = null;           // not in cloud: remember
-      else if (!res.ok) return;                       // 429 / 5xx: local only, don't cache
-      else cloud = lpSfParseCloud(fen, await res.json(), mpv);
-    } catch (e) { return; }
-    if (lpSfCloudCache.size >= LP_SF_CLOUD_CACHE_MAX) lpSfCloudCache.delete(lpSfCloudCache.keys().next().value);
-    lpSfCloudCache.set(key, cloud);
-  } else {
-    await Promise.resolve();
-  }
-
-  if (token !== lpSfCloudToken || !lpSfEnabled || !cloud) return;
+function lpSfApplyCloud(cloud) {
   lpSfCloud = cloud;
   if (lpSfCloudWins()) {
     const top = cloud.pv["1"];
     lpSfSetHeader(top.cp, top.mate);
-    const d = lpSfEl("lpSfDepth"); if (d) d.textContent = cloud.depth;
-    lpSfSetBadge("cloud");
+    const d = lpSfEl("lpSfDepth"); if (d) d.textContent = cloud.src === "tb" ? "TB" : cloud.depth;
+    lpSfSetBadge(cloud.src || "cloud");
   }
   lpSfRenderRows();
+}
+
+// saved cache -> tablebase -> Lichess cloud-eval (shared with the Study engine)
+async function lpSfStartCloud(fen) {
+  const token = ++lpSfCloudToken;
+  lpSfCloud = null;
+  if (lpSfCloudAbort) { try { lpSfCloudAbort.abort(); } catch (e) {} lpSfCloudAbort = null; }
+
+  const ctrl = new AbortController();
+  lpSfCloudAbort = ctrl;
+
+  await sfxResolve(
+    fen,
+    { lines: lpSfCfg.lines, cache: lpSfCfg.cache, tb: lpSfCfg.tablebase, signal: ctrl.signal },
+    () => token !== lpSfCloudToken || !lpSfEnabled,
+    (cloud) => lpSfApplyCloud(cloud)
+  );
 }
 
 // ---------------- Worker ----------------
@@ -247021,6 +249068,7 @@ function handleLivePuzzleSfMessage(e) {
   }
 
   if (line.startsWith("bestmove")) {
+    if (!lpSfWaitingForStop) lpSfSaveLocalToCache();   // search ran to its end: remember it
     lpSfSearching = false;
     if (lpSfWaitingForStop) lpSfBeginSearch();   // old search fully finished -> start newest
     return;
@@ -247056,7 +249104,7 @@ function lpSfBeginSearch() {
 
   lpSfApplyOptions();
   lpSfWorker.postMessage("position fen " + p.fen);
-  lpSfWorker.postMessage("go movetime " + (lpSfCfg.timeSec * 1000));
+  lpSfWorker.postMessage(sfxGoCommand(lpSfCfg.timeSec));   // > 60s = go infinite
 }
 
 function lpSfHandleInfo(line) {
@@ -247072,6 +249120,8 @@ function lpSfHandleInfo(line) {
     if (!lpSfCloudWins()) {
       const d = lpSfEl("lpSfDepth"); if (d) d.textContent = lpSfLastDepth;
       lpSfSetBadge("local");
+    } else {
+      lpSfReassertCloud();
     }
   }
 
@@ -247092,7 +249142,7 @@ function lpSfHandleInfo(line) {
   try { text = studyFormatPV(fen, pvMatch[2]); } catch (err) {}
   if (!text) return;
 
-  lpSfPV[String(index)] = { eval: studyRowEval(cp, mate), line: text, cp, mate };
+  lpSfPV[String(index)] = { eval: studyRowEval(cp, mate), line: text, cp, mate, uci: pvMatch[2] };
 
   if (index === 1 && !lpSfCloudWins() && (mate !== null || lpSfLastDepth >= STUDY_MIN_EVAL_DEPTH)) {
     lpSfSetHeader(cp, mate);
@@ -247111,6 +249161,8 @@ function lpAnalyseCurrentPosition() {
     if (!fen) fen = game.fen();
   }
   if (!fen) return;
+
+  lpSfSaveLocalToCache();                  // remember what the engine found for the position we are leaving
 
   const gen = ++lpSfGen;
   lpSfFen = fen;
@@ -247138,7 +249190,8 @@ function lpAnalyseCurrentPosition() {
   lpSfSetBadge("");
   lpSfRenderRows();
 
-  lpSfStartCloud(fen);                     // cloud runs in parallel with the local search
+  lpSfCloudToken++;                        // invalidate any older lookup right now
+  Promise.resolve().then(() => { if (gen === lpSfGen && lpSfEnabled) lpSfStartCloud(fen); });   // cloud runs in parallel with the local search
 
   if (!lpSfReady || lpSfInitializing) { lpSfPendingStart = { gen, fen }; return; }
   lpSfStartSearch(gen, fen);
@@ -247183,8 +249236,8 @@ function initLivePuzzleStockfish() {
   if (!gear || !drawer || !lines || !time || !thr || !hash) return;
 
   function paint() {
-    lines.value = lpSfCfg.lines;  linesV.textContent = lpSfCfg.lines + " / 5";
-    time.value = lpSfCfg.timeSec; timeV.textContent = lpSfCfg.timeSec + "s";
+    lines.value = lpSfCfg.lines;  linesV.textContent = lpSfCfg.lines + " / 10";
+    time.value = lpSfCfg.timeSec; timeV.textContent = sfxTimeLabel(lpSfCfg.timeSec);
     thr.max = studyMaxThreads;    thr.value = lpSfCfg.threads;
     thr.disabled = !studyCanThread;
     thr.title = studyCanThread ? "" : "Multi-thread needs cross-origin isolation (COOP/COEP headers)";
@@ -247207,6 +249260,15 @@ function initLivePuzzleStockfish() {
   time.oninput  = () => { lpSfCfg.timeSec = +time.value; paint(); restart(); };
   thr.oninput   = () => { lpSfCfg.threads = +thr.value; paint(); restart(); };
   hash.oninput  = () => { lpSfCfg.hashMb = STUDY_HASH_STEPS[+hash.value] || 128; paint(); restart(); };
+
+  const tbChk = lpSfEl("lpSfTablebase"), cacheChk = lpSfEl("lpSfCache"), clearBtn = lpSfEl("lpSfCacheClear");
+  if (tbChk) { tbChk.checked = lpSfCfg.tablebase; tbChk.onchange = () => { lpSfCfg.tablebase = tbChk.checked; restart(); }; }
+  if (cacheChk) { cacheChk.checked = lpSfCfg.cache; cacheChk.onchange = () => { lpSfCfg.cache = cacheChk.checked; restart(); }; }
+  if (clearBtn) {
+    const refreshTitle = () => sfxCacheCount().then((n) => { clearBtn.title = "Clear saved evaluations (" + n.toLocaleString() + " positions saved)"; });
+    clearBtn.onclick = async () => { await sfxCacheClear(); refreshTitle(); restart(); };
+    gear.addEventListener("click", refreshTitle);
+  }
   paint();
 }
 
@@ -280343,7 +282405,10 @@ window.loadOlympusOpeningCatalogueForStudy =
   Analysis
 </button>
 <button id="vsStartReview" class="btn-primary">
-    ⭐ Review
+    ⭐ Local Review
+  </button>
+<button id="vsServerReview" class="btn-success">
+    🌐 Server Review
   </button>
 
     </div>
@@ -289246,6 +291311,340 @@ height: 34px;
 
 })();
 </script>
+<!-- =====================================================================
+     OLYMPUS POST-GAME REVIEW POPUP  (fully isolated)
+     - Appears after a Live Match or a Bot Game finishes.
+     - Every CSS rule is prefixed #opcpg- / .opcpg-  → cannot touch anything else.
+     - Only global created: window.OlympusPostGame
+     - Reads nothing from the app except what the two hook calls pass in.
+     ===================================================================== -->
+<style id="opcpg-style">
+#opcpg-root{
+  position:fixed; inset:0; z-index:2147483000;
+  display:flex; align-items:center; justify-content:center;
+  padding:16px;
+  font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  color:#eef0fb;
+  pointer-events:auto;
+}
+#opcpg-root, #opcpg-root *{ box-sizing:border-box; }
+#opcpg-root #opcpg-board, #opcpg-root #opcpg-board *{ box-sizing:content-box !important; }
+#opcpg-root .opcpg-backdrop{
+  position:absolute; inset:0;
+  background:radial-gradient(circle at 50% 40%, rgba(24,30,60,.78), rgba(4,6,14,.92));
+  backdrop-filter:blur(3px); -webkit-backdrop-filter:blur(3px);
+  opacity:0; animation:opcpg-fade .6s ease forwards;
+}
+#opcpg-root .opcpg-card{
+  position:relative;
+  width:min(94vw,430px);
+  max-height:calc(100vh - 24px); overflow:auto;
+  padding:20px 18px 18px;
+  border-radius:20px;
+  background:linear-gradient(180deg,#1a2040 0%,#12162e 100%);
+  border:1px solid rgba(255,255,255,.1);
+  box-shadow:0 30px 80px rgba(0,0,0,.55), 0 0 0 1px rgba(255,255,255,.03) inset;
+  opacity:0; transform:translateY(28px) scale(.95);
+  animation:opcpg-rise .75s cubic-bezier(.2,.8,.2,1) .12s forwards;
+}
+#opcpg-root .opcpg-x{
+  all:unset; box-sizing:border-box;
+  position:absolute; top:12px; right:12px;
+  width:32px; height:32px; border-radius:10px !important;
+  display:flex; align-items:center; justify-content:center;
+  background:rgba(255,255,255,.08) !important; color:#c9cde6 !important;
+  font:700 15px/1 system-ui,sans-serif !important; cursor:pointer;
+  transition:background .15s ease, transform .12s ease;
+}
+#opcpg-root .opcpg-x:hover{ background:rgba(255,255,255,.16) !important; }
+#opcpg-root .opcpg-x:active{ transform:scale(.92); }
+
+#opcpg-root .opcpg-chip{
+  display:inline-block; padding:4px 10px; border-radius:999px;
+  font:800 11px/1 system-ui,sans-serif; letter-spacing:.08em; text-transform:uppercase;
+  background:rgba(255,255,255,.1); color:#d9dcf0;
+}
+#opcpg-root .opcpg-chip.win{ background:rgba(47,191,113,.2); color:#6ee7a3; }
+#opcpg-root .opcpg-chip.loss{ background:rgba(255,92,92,.18); color:#ff9a9a; }
+#opcpg-root .opcpg-chip.draw{ background:rgba(255,212,71,.18); color:#ffe083; }
+
+#opcpg-root .opcpg-title{ margin:10px 36px 2px 0; font:800 21px/1.2 system-ui,sans-serif; color:#fff; }
+#opcpg-root .opcpg-sub{ margin:0 0 12px; font:500 13px/1.35 system-ui,sans-serif; color:#a8aed0; }
+
+#opcpg-root .opcpg-boardwrap{ display:flex; justify-content:center; margin:6px 0 12px; }
+#opcpg-root #opcpg-board{
+  width:232px; border-radius:8px; overflow:hidden;
+  box-shadow:0 8px 24px rgba(0,0,0,.45);
+}
+#opcpg-root .opcpg-ask{ font:700 14px/1.35 system-ui,sans-serif; color:#eef0fb; text-align:center; margin:0 0 12px; }
+
+#opcpg-root .opcpg-btn{
+  all:unset; box-sizing:border-box;
+  display:block; width:100%; position:relative;
+  border-radius:14px !important; cursor:pointer; text-align:center;
+  -webkit-tap-highlight-color:transparent; user-select:none;
+  transition:transform .12s ease, box-shadow .2s ease, background .2s ease, border-color .2s ease;
+}
+#opcpg-root .opcpg-btn:focus-visible{ outline:2px solid #8fd0ff; outline-offset:3px; }
+#opcpg-root .opcpg-btn:active{ transform:scale(.98); }
+
+#opcpg-root .opcpg-server{
+  padding:14px 14px 13px !important;
+  background:linear-gradient(135deg,#34cf7d,#1c9a58) !important;
+  border:1px solid rgba(255,255,255,.28) !important;
+  color:#04210f !important;
+  box-shadow:0 8px 24px rgba(47,191,113,.35);
+  animation:opcpg-glow 2.6s ease-in-out 1.2s infinite;
+}
+#opcpg-root .opcpg-server:hover{ background:linear-gradient(135deg,#40dd8a,#22a863) !important; transform:translateY(-1px); }
+#opcpg-root .opcpg-server .opcpg-b1{ display:block; font:900 16px/1.2 system-ui,sans-serif !important; }
+#opcpg-root .opcpg-server .opcpg-b2{ display:block; margin-top:3px; font:600 12px/1.3 system-ui,sans-serif !important; opacity:.82; }
+#opcpg-root .opcpg-tag{
+  position:absolute; top:-10px; left:50%; transform:translateX(-50%);
+  padding:3px 10px; border-radius:999px;
+  background:#ffd447; color:#2b1d00;
+  font:900 10px/1 system-ui,sans-serif; letter-spacing:.09em; text-transform:uppercase;
+  box-shadow:0 3px 10px rgba(0,0,0,.35); white-space:nowrap;
+}
+#opcpg-root .opcpg-row{ display:flex; gap:8px; margin-top:12px; }
+#opcpg-root .opcpg-local, #opcpg-root .opcpg-later{
+  flex:1; padding:11px 8px !important;
+  background:rgba(255,255,255,.07) !important; border:1px solid rgba(255,255,255,.13) !important;
+  color:#e8ebf7 !important; font:700 13px/1.2 system-ui,sans-serif !important;
+}
+#opcpg-root .opcpg-local:hover, #opcpg-root .opcpg-later:hover{ background:rgba(255,255,255,.13) !important; border-color:rgba(255,255,255,.24) !important; }
+#opcpg-root .opcpg-later{ color:#b4b9d8 !important; }
+
+/* gentle staggered entrance of the content */
+#opcpg-root .opcpg-in{ opacity:0; transform:translateY(10px); animation:opcpg-item .6s ease forwards; }
+#opcpg-root .opcpg-d1{ animation-delay:.45s; } #opcpg-root .opcpg-d2{ animation-delay:.6s; }
+#opcpg-root .opcpg-d3{ animation-delay:.75s; } #opcpg-root .opcpg-d4{ animation-delay:.9s; }
+#opcpg-root .opcpg-d5{ animation-delay:1.05s; }
+
+#opcpg-root.opcpg-out .opcpg-backdrop{ animation:opcpg-fadeout .35s ease forwards; }
+#opcpg-root.opcpg-out .opcpg-card{ animation:opcpg-sink .35s ease forwards; }
+
+@keyframes opcpg-fade{ to{ opacity:1; } }
+@keyframes opcpg-fadeout{ from{ opacity:1; } to{ opacity:0; } }
+@keyframes opcpg-rise{ to{ opacity:1; transform:none; } }
+@keyframes opcpg-sink{ from{ opacity:1; transform:none; } to{ opacity:0; transform:translateY(16px) scale(.97); } }
+@keyframes opcpg-item{ to{ opacity:1; transform:none; } }
+@keyframes opcpg-glow{
+  0%,100%{ box-shadow:0 8px 24px rgba(47,191,113,.30); }
+  50%{ box-shadow:0 8px 34px rgba(47,191,113,.62); }
+}
+@media (prefers-reduced-motion:reduce){
+  #opcpg-root *{ animation-duration:.01s !important; animation-delay:0s !important; }
+}
+</style>
+
+<script id="opcpg-script">
+(function () {
+  "use strict";
+  if (window.OlympusPostGame) return;
+
+  /* ---------- settings you can change ---------- */
+  var SERVER_PRESET = "balanced";   /* Game Review speed preset: lightning | turbo | fast | balanced | deep | max */
+  var SERVER_SOURCE = "hybrid";     /* hybrid = Cloud + Local (strongest) */
+  var AUTO_START    = false;        /* true = press "Analyse" automatically after pasting */
+  var MIN_PLIES     = 4;            /* no popup for games shorter than this */
+  var SHOW_DELAY_MS = 900;          /* small pause so the result modal shows first */
+  var MAX_WAIT_MS   = 25000;        /* never wait longer than this for result modals to be closed */
+
+  var root = null, board = null, escFn = null, lastKey = "", lastAt = 0, seq = 0;
+
+  function $(id) { return document.getElementById(id); }
+
+  function esc(t) {
+    return String(t == null ? "" : t).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+    });
+  }
+
+  function countPlies(pgn) {
+    try {
+      if (typeof Chess === "function") {
+        var c = new Chess();
+        if (c.load_pgn(pgn) !== false) return c.history().length;
+      }
+    } catch (e) {}
+    return -1;   /* unknown */
+  }
+
+  function fullPgn(d) {
+    var saved = String(d.pgn || "").trim();
+    if (/\[(Event|White|Black|Result)\s+"/i.test(saved)) return saved;
+    var date = new Date().toISOString().split("T")[0];
+    return '[Event "' + (d.mode === "bot" ? "Bot Game" : "Live Match") + '"]\n' +
+           '[Site "Olympus Chess Academy"]\n' +
+           '[Date "' + date + '"]\n' +
+           '[White "' + (d.white || "White") + '"]\n' +
+           '[Black "' + (d.black || "Black") + '"]\n' +
+           '[Result "' + (d.resultTag || "*") + '"]\n\n' + saved;
+  }
+
+  /* ---------- go to the Game Review engine and paste the PGN ---------- */
+  function serverReview(d) {
+    var pgn = fullPgn(d);
+    var nav = document.querySelector('.nav-btn[data-tab="gameReview"]');
+    if (nav) nav.click();
+    setTimeout(function () {
+      var api = window.OlympusGameReview;
+      try {
+        if (api && typeof api.loadPgn === "function") {
+          var st = api.getState ? api.getState() : null;
+          if (!(st && st.analysing)) {
+            var sel = $("ogrSourceSel");
+            if (sel && sel.value !== SERVER_SOURCE) {
+              sel.value = SERVER_SOURCE;
+              sel.dispatchEvent(new Event("change", { bubbles: true }));
+            }
+            if (typeof api.setSpeed === "function") api.setSpeed(SERVER_PRESET);
+          }
+          api.loadPgn(pgn);
+          if (AUTO_START && !(st && st.analysing) && typeof api.analyse === "function") api.analyse();
+          return;
+        }
+        var box = $("ogrPgnInput");
+        if (box) { box.value = pgn; box.dispatchEvent(new Event("input", { bubbles: true })); }
+      } catch (e) { console.warn("Server review:", e); }
+    }, 220);
+  }
+
+  /* ---------- close ---------- */
+  function closePopup(instant) {
+    seq++;
+    if (escFn) { document.removeEventListener("keydown", escFn, true); escFn = null; }
+    var r = root; root = null;
+    if (!r) return;
+    var done = function () {
+      try { if (board && board.destroy) board.destroy(); } catch (e) {}
+      board = null;
+      if (r.parentNode) r.parentNode.removeChild(r);
+    };
+    if (instant) { done(); return; }
+    r.classList.add("opcpg-out");
+    setTimeout(done, 380);
+  }
+
+  /* ---------- build + show ---------- */
+  function build(d) {
+    closePopup(true);
+
+    var chipClass = d.outcome === "win" ? "win" : d.outcome === "loss" ? "loss" : d.outcome === "draw" ? "draw" : "";
+    var chipText  = d.outcome === "win" ? "Victory" : d.outcome === "loss" ? "Defeat" : d.outcome === "draw" ? "Draw" : "Game over";
+    var title = d.outcome === "win" ? "Great game! 🏆" : d.outcome === "draw" ? "Hard-fought draw 🤝" : "Game finished";
+
+    root = document.createElement("div");
+    root.id = "opcpg-root";
+    root.setAttribute("role", "dialog");
+    root.setAttribute("aria-modal", "true");
+    root.setAttribute("aria-label", "Review your game");
+    root.innerHTML =
+      '<div class="opcpg-backdrop" data-opcpg="later"></div>' +
+      '<div class="opcpg-card">' +
+        '<button type="button" class="opcpg-x" data-opcpg="later" aria-label="Close">✕</button>' +
+        '<span class="opcpg-chip opcpg-in opcpg-d1 ' + chipClass + '">' + chipText + '</span>' +
+        '<div class="opcpg-title opcpg-in opcpg-d1">' + esc(title) + '</div>' +
+        '<div class="opcpg-sub opcpg-in opcpg-d2">' + esc(d.white || "White") + ' vs ' + esc(d.black || "Black") + '</div>' +
+        (d.pieceTheme && d.fen && typeof window.Chessboard === "function"
+          ? '<div class="opcpg-boardwrap opcpg-in opcpg-d2"><div id="opcpg-board"></div></div>' : '') +
+        '<div class="opcpg-ask opcpg-in opcpg-d3">Review your game to find your mistakes and improve faster.</div>' +
+        '<button type="button" class="opcpg-btn opcpg-server opcpg-in opcpg-d4" data-opcpg="server">' +
+          '<span class="opcpg-tag">★ Strongly recommended</span>' +
+          '<span class="opcpg-b1">🌐 Server Review</span>' +
+          '<span class="opcpg-b2">Cloud + engine analysis · deeper and stronger</span>' +
+        '</button>' +
+        '<div class="opcpg-row opcpg-in opcpg-d5">' +
+          '<button type="button" class="opcpg-btn opcpg-local" data-opcpg="local">⭐ Local Review</button>' +
+          '<button type="button" class="opcpg-btn opcpg-later" data-opcpg="later">Maybe later</button>' +
+        '</div>' +
+      '</div>';
+
+    root.addEventListener("click", function (ev) {
+      var t = ev.target && ev.target.closest ? ev.target.closest("[data-opcpg]") : null;
+      if (!t) return;
+      var what = t.getAttribute("data-opcpg");
+      if (what === "server") { closePopup(); serverReview(d); }
+      else if (what === "local") {
+        closePopup();
+        try { if (typeof d.localReview === "function") d.localReview(); } catch (e) { console.warn("Local review:", e); }
+      }
+      else closePopup();
+    });
+
+    document.body.appendChild(root);
+
+    escFn = function (ev) { if (ev.key === "Escape") { ev.stopPropagation(); closePopup(); } };
+    document.addEventListener("keydown", escFn, true);
+
+    /* final-position board (optional, never fatal) */
+    try {
+      var bEl = $("opcpg-board");
+      if (bEl) {
+        var px = Math.max(160, Math.min(232, Math.floor((window.innerWidth * 0.62) / 8) * 8));
+        px = Math.floor(px / 8) * 8;
+        bEl.style.width = px + "px";
+        bEl.style.height = px + "px";
+        board = window.Chessboard("opcpg-board", {
+          position: d.fen, draggable: false, showNotation: false,
+          orientation: d.orientation === "black" ? "black" : "white",
+          pieceTheme: d.pieceTheme
+        });
+      }
+    } catch (e) { board = null; }
+
+    var s = root.querySelector(".opcpg-server");
+    if (s) setTimeout(function () { try { s.focus({ preventScroll: true }); } catch (e) {} }, 1100);
+  }
+
+  /* wait until the app's own result modal has been dismissed, then show */
+  function openOpen(el) {
+    if (!el) return false;
+    if (el.classList && el.classList.contains("hidden")) return false;
+    var cs = window.getComputedStyle(el);
+    return cs.display !== "none" && cs.visibility !== "hidden";
+  }
+
+  function whenReady(d, mySeq) {
+    var started = Date.now();
+    (function tick() {
+      if (mySeq !== seq) return;                     /* superseded or closed */
+      var blocked = openOpen($("vsResultModal")) || openOpen($("floatingModal"));
+      if (!blocked || Date.now() - started > MAX_WAIT_MS) { build(d); return; }
+      setTimeout(tick, 350);
+    })();
+  }
+
+  /* ---------- public API ---------- */
+  window.OlympusPostGame = {
+    /*
+      offer({
+        mode: "live" | "bot",
+        outcome: "win" | "loss" | "draw" | null,
+        white, black, resultTag, pgn, fen, orientation, pieceTheme,
+        localReview: function () { ... }      // opens the existing Study (coach) review
+      })
+    */
+    offer: function (d) {
+      try {
+        if (!d || !d.pgn) return;
+        var plies = countPlies(d.pgn);
+        if (plies >= 0 && plies < MIN_PLIES) return;
+        var key = d.mode + "|" + String(d.pgn).length + "|" + (d.resultTag || "");
+        var now = Date.now();
+        if (key === lastKey && now - lastAt < 20000) return;     /* same game reported twice */
+        lastKey = key; lastAt = now;
+        var mySeq = ++seq;
+        setTimeout(function () { whenReady(d, mySeq); }, SHOW_DELAY_MS);
+      } catch (e) { console.warn("PostGame offer:", e); }
+    },
+    close: function () { closePopup(true); }
+  };
+})();
+</script>
+<!-- ===================== /OLYMPUS POST-GAME REVIEW POPUP ===================== -->
+
 </body>
 <img id="academyLogo" src="favicons.png" style="display:none;" />
 
