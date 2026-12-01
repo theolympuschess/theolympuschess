@@ -18079,6 +18079,47 @@ body.guardians-theme .chessboard-63f37 img {
   margin-top: 6px;
 }
 
+/* =====================================================
+   📲 ADMIN-ONLY STUDY CHAPTER → MEDIA VIEWER BUTTON
+   Scoped only to chapter rows that contain this button.
+===================================================== */
+.action-row.has-study-media {
+  gap: 6px;
+  align-items: center;
+  flex-wrap: nowrap;
+}
+
+.action-row.has-study-media .copy-pgn-btn {
+  padding: 5px 7px;
+  font-size: 0.70rem;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.action-row .study-media-viewer-btn {
+  flex: 0 0 28px;
+  width: 28px;
+  min-width: 28px;
+  height: 27px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid rgba(255, 215, 0, 0.48);
+  border-radius: 6px;
+  background: rgba(255, 215, 0, 0.09);
+  color: #ffd700;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.action-row .study-media-viewer-btn:hover {
+  background: rgba(255, 215, 0, 0.20);
+  box-shadow: 0 0 8px rgba(255, 215, 0, 0.28);
+}
+
 
 
 .study-chapter-wrapper {
@@ -128763,6 +128804,9 @@ Submit solution</button>
 
     let currentUser = null;
     let currentProfile = null;
+
+    // Admin permission for the Study chapter Video/GIF shortcut.
+    window.studyChapterMediaAdmin = false;
     let quizChess = new Chess();
 let currentQuizSolution = null;
 let currentOptions = [];
@@ -153786,6 +153830,7 @@ window.loadSavedStudyChapters = async function() {
     .single();
 
   isAdmin = profile?.role === "admin";
+  window.studyChapterMediaAdmin = !!isAdmin;
 
   // ====================================
   // 🔎 BUILD QUERY SAFELY
@@ -153953,8 +153998,6 @@ if (token.startsWith("$")) {
 // ===============================
 // 📘 STUDY COMMENT MODAL ENGINE
 // ===============================
-
-
 
   function renderStudyChapters() {
 
@@ -154950,12 +154993,43 @@ actionRow.addEventListener("drop", async (e) => {
   }
 });
 
-// Append buttons
+// Append the existing chapter actions without changing their behavior.
 actionRow.appendChild(copyBtn);
 actionRow.appendChild(deleteBtn);
 actionRow.appendChild(fenBtn);
-// 🔥 ADD PASTE BUTTON HERE
 actionRow.appendChild(pasteBtn);
+
+// 📲 Admin-only shortcut: open this chapter in the existing PGN Viewer.
+// The viewer already owns the Video / GIF export controls, so no export
+// code or modal is duplicated here.
+const canShowStudyMediaShortcut =
+  window.studyChapterMediaAdmin === true ||
+  (!!currentProfile && currentProfile.role === "admin");
+
+if (canShowStudyMediaShortcut) {
+  actionRow.classList.add("has-study-media");
+
+  const mediaViewerBtn = document.createElement("button");
+  mediaViewerBtn.type = "button";
+  mediaViewerBtn.className = "copy-pgn-btn study-media-viewer-btn";
+  mediaViewerBtn.textContent = "📲";
+  mediaViewerBtn.title = "Open this chapter in the Video / GIF viewer";
+  mediaViewerBtn.setAttribute(
+    "aria-label",
+    "Open this chapter in the Video / GIF viewer"
+  );
+
+  mediaViewerBtn.onclick = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+
+    if (typeof window.openStudyChapterMediaViewer === "function") {
+      window.openStudyChapterMediaViewer(idx);
+    }
+  };
+
+  actionRow.appendChild(mediaViewerBtn);
+}
 
 chapterWrapper.appendChild(div);
 chapterWrapper.appendChild(actionRow);
@@ -217188,6 +217262,111 @@ window.openPGNViewer = async function(pgnId) {
   ========================================== */
 
   loadViewerPuzzle(0);
+};
+
+/* =====================================================
+   📲 OPEN A STUDY CHAPTER DIRECTLY IN THE EXISTING
+   PGN VIEWER (Video / GIF export modal)
+
+   - Reads the live Study chapter array in memory.
+   - Keeps every chapter in the viewer's Puzzle navigation.
+   - Opens at the exact chapter whose shortcut was clicked.
+   - Uses an existing chapter tree when available, so unsaved
+     Study edits and variations are included.
+   - Does not change the selected Study chapter or Study board.
+===================================================== */
+function buildStudyChapterMediaPgn(chapter, index) {
+  const chapterTitle = String(
+    chapter?.title || `Chapter ${index + 1}`
+  ).trim();
+
+  const tree = studyState?.chapterTrees?.[index] || null;
+  let chapterBody = "";
+
+  if (tree && typeof buildPGNFromTree === "function") {
+    const moves = buildPGNFromTree(tree);
+    const rootFen = String(tree.fen || "").trim();
+    const standardFen = new Chess().fen();
+    const fenHeader = rootFen && rootFen !== standardFen
+      ? `[SetUp "1"]\n[FEN "${rootFen}"]\n`
+      : "";
+
+    chapterBody = `${fenHeader}\n${moves || "*"}`;
+  } else {
+    // Unopened chapters may not have an in-memory move tree yet.
+    // Their saved/imported PGN is already retained in chapter.pgn.
+    chapterBody = String(chapter?.pgn || "").trim();
+    chapterBody = chapterBody.replace(
+      /^\s*\[ChapterName\s+"[^"]*"\]\s*/i,
+      ""
+    );
+  }
+
+  const safeStudyTitle = String(currentStudyTitle || "Study")
+    .replace(/[\r\n]+/g, " ")
+    .replace(/"/g, "'")
+    .trim();
+  const safeChapterTitle = chapterTitle
+    .replace(/[\r\n]+/g, " ")
+    .replace(/"/g, "'")
+    .trim();
+
+  return [
+    `[Event "Study: ${safeStudyTitle || "Study"}"]`,
+    `[ChapterName "${safeChapterTitle || `Chapter ${index + 1}`}"]`,
+    chapterBody || "*"
+  ].join("\n");
+}
+
+window.openStudyChapterMediaViewer = function(chapterIndex) {
+  const isAdmin =
+    window.studyChapterMediaAdmin === true ||
+    (!!currentProfile && currentProfile.role === "admin");
+
+  if (!isAdmin) {
+    console.warn("Study chapter media viewer is restricted to administrators.");
+    return;
+  }
+
+  const chapters = Array.isArray(studyState?.chapters)
+    ? studyState.chapters
+    : [];
+  const index = Number(chapterIndex);
+
+  if (!Number.isInteger(index) || index < 0 || index >= chapters.length) {
+    console.error("Study chapter media viewer: invalid chapter index.", chapterIndex);
+    return;
+  }
+
+  const puzzles = chapters.map((chapter, i) =>
+    buildStudyChapterMediaPgn(chapter, i)
+  );
+
+  if (!puzzles[index]) {
+    alert("This Study chapter could not be opened in the media viewer.");
+    return;
+  }
+
+  const overlay = document.getElementById("pgnViewerOverlay");
+  const title = document.getElementById("pgnViewerTitle");
+
+  if (!overlay) {
+    console.error("PGN Viewer modal is not available.");
+    alert("The Video / GIF viewer is not available on this page.");
+    return;
+  }
+
+  // Populate the same viewer state used by openPGNViewer().
+  PGN_VIEWER.studyTitle = currentStudyTitle || "Untitled Study";
+  if (title) title.textContent = PGN_VIEWER.studyTitle;
+  PGN_VIEWER.puzzles = puzzles;
+  PGN_VIEWER.currentPuzzle = index;
+  PGN_VIEWER.currentMove = 0;
+  PGN_VIEWER.totalMoves = 0;
+  PGN_VIEWER.currentChapterName = "";
+
+  overlay.style.display = "flex";
+  loadViewerPuzzle(index);
 };
 
 
