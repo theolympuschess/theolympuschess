@@ -18143,6 +18143,11 @@ body.guardians-theme .chessboard-63f37 img {
   justify-content: center;
 }
 
+/* The database shortcut is available to administrators only. */
+body:not(.admin-view) #openStudyPgnCardBtn {
+  display: none !important;
+}
+
 /* Base style */
 .study-left .btn-small {
   padding: 6px 14px;
@@ -18154,6 +18159,21 @@ body.guardians-theme .chessboard-63f37 img {
   color: #e5e7eb;
   cursor: pointer;
   transition: all 0.2s ease;
+}
+
+/* Four compact, single-row shortcuts for administrators only. */
+body.admin-view .study-top-actions {
+  gap: 6px;
+  width: 100%;
+  flex-wrap: nowrap;
+}
+
+body.admin-view .study-top-actions > .btn-small {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 6px 5px;
+  font-size: 0.74rem;
+  white-space: nowrap;
 }
 
 /* 🟣 NEW */
@@ -18206,6 +18226,13 @@ border-color: rgba(255,107,107,0.5);
   border-radius: 10px;
   margin-bottom: 12px;
   border: 1px solid rgba(255,255,255,0.06);
+}
+
+/* Temporary focus ring used only by the Study → PGN Database shortcut. */
+#pgnLibraryList .pgn-item.olympus-study-db-target {
+  border-color: #ffd700 !important;
+  box-shadow: 0 0 0 2px rgba(255,215,0,0.32), 0 0 22px rgba(255,215,0,0.22) !important;
+  background: rgba(255,215,0,0.075) !important;
 }
 
 /* Controls row */
@@ -52614,6 +52641,16 @@ async function getFullArticle(url, teaserText) {
     <!-- 🧹 CLEAR STUDY -->
   <button id="clearStudyBtn" class="btn-secondary btn-small">
     🧹 Clear
+  </button>
+
+  <button
+    id="openStudyPgnCardBtn"
+    class="btn-secondary btn-small"
+    type="button"
+    title="Open this saved Study in Assignments → PGN Database"
+    aria-label="Open this saved Study in the PGN Database"
+  >
+    📦 DB
   </button>
 </div>
 
@@ -148939,7 +148976,7 @@ function renderPGNLibrary(pgNs) {
 
   pgNs.forEach(pgn => {
     container.innerHTML += `
-      <div class="pgn-item">
+      <div class="pgn-item" data-pgn-id="${String(pgn.id)}">
         <strong>${pgn.title}</strong>
 
         <div class="pgn-controls">
@@ -148986,10 +149023,302 @@ function renderPGNLibrary(pgNs) {
   });
 }
 
+// ============================================================
+// 📦 STUDY → ASSIGNMENTS PGN DATABASE QUICK JUMP (ADMIN ONLY)
+// Uses the saved Study row ID, never a title-based guess.
+// Scrolls ONLY the PGN list so its original search/import UI stays visible.
+// The floating progress HUD is isolated and does not affect library layout.
+// ============================================================
+(function installOlympusStudyDbJumpProgress() {
+  if (window.__olympusStudyDbJumpProgressInstalled) return;
+  window.__olympusStudyDbJumpProgressInstalled = true;
 
+  // Progress is deliberately time-smoothed. Database refresh does not expose
+  // byte/row progress, so the bar advances continuously within safe stage
+  // ceilings and reaches 100% only after the target card is actually handled.
+  const state = {
+    startedAt: 0,
+    progressTimer: null,
+    currentPercent: 0,
+    phaseCap: 14,
+    lastTickAt: 0,
+    finishing: false,
+    finishMode: 'done',
+    reachedFullAt: 0,
+    finishHoldMs: 700
+  };
+  window.__olympusStudyDbJumpProgressState = state;
 
+  function ensureHud() {
+    let hud = document.getElementById('olympusStudyDbJumpProgress');
+    if (hud) return hud;
 
+    hud = document.createElement('div');
+    hud.id = 'olympusStudyDbJumpProgress';
+    hud.setAttribute('role', 'status');
+    hud.setAttribute('aria-live', 'polite');
+    hud.style.cssText = [
+      'position:fixed',
+      'top:18px',
+      'left:50%',
+      'transform:translateX(-50%)',
+      'width:min(430px,calc(100vw - 28px))',
+      'z-index:2147483646',
+      'display:none',
+      'padding:12px 14px',
+      'border:1px solid rgba(255,215,0,.38)',
+      'border-radius:12px',
+      'background:linear-gradient(145deg,rgba(18,23,48,.98),rgba(9,13,30,.98))',
+      'box-shadow:0 14px 38px rgba(0,0,0,.52),0 0 18px rgba(255,215,0,.10)',
+      'color:#f5f5f7',
+      'font:600 13px/1.35 ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,Arial',
+      'pointer-events:none',
+      'box-sizing:border-box'
+    ].join(';');
 
+    hud.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:8px;">
+        <span id="olympusStudyDbJumpMessage" style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Opening PGN Database…</span>
+        <span id="olympusStudyDbJumpPercent" style="flex:0 0 auto;color:#ffd700;font-variant-numeric:tabular-nums;">0%</span>
+      </div>
+      <div style="height:7px;border-radius:99px;background:rgba(255,255,255,.12);overflow:hidden;">
+        <div id="olympusStudyDbJumpFill" style="height:100%;width:0%;border-radius:99px;background:linear-gradient(90deg,#facc15,#ffd700);transition:width .12s linear,background .2s ease;"></div>
+      </div>
+      <div id="olympusStudyDbJumpElapsed" style="margin-top:6px;text-align:right;color:#9da7c7;font-size:11px;font-weight:500;">Elapsed 0.0s</div>
+    `;
+    document.body.appendChild(hud);
+    return hud;
+  }
+
+  function stageCeiling(message, requested) {
+    const msg = String(message || '').toLowerCase();
+    if (msg.includes('opening assignments')) return Math.max(requested, 14);
+    if (msg.includes('opening the pgn database')) return Math.max(requested, 28);
+    if (msg.includes('refreshing saved pgn records')) return 70;
+    if (msg.includes('finding the exact saved study')) return 88;
+    if (msg.includes('opening and highlighting')) return 97;
+    return Math.min(98, Math.max(requested, requested + 7));
+  }
+
+  function paint() {
+    const hud = ensureHud();
+    const pct = document.getElementById('olympusStudyDbJumpPercent');
+    const fill = document.getElementById('olympusStudyDbJumpFill');
+    const elapsed = document.getElementById('olympusStudyDbJumpElapsed');
+    const label = document.getElementById('olympusStudyDbJumpMessage');
+    const rounded = Math.max(0, Math.min(100, Math.floor(state.currentPercent)));
+
+    if (pct) pct.textContent = rounded + '%';
+    if (fill) {
+      fill.style.width = state.currentPercent.toFixed(2) + '%';
+      fill.style.background = state.finishing && state.finishMode === 'error'
+        ? 'linear-gradient(90deg,#ef4444,#fb7185)'
+        : state.finishing
+          ? 'linear-gradient(90deg,#22c55e,#4ade80)'
+          : 'linear-gradient(90deg,#facc15,#ffd700)';
+    }
+    if (label) label.style.color = state.finishing && state.finishMode === 'error' ? '#fca5a5' : '#f5f5f7';
+    if (elapsed && state.startedAt) {
+      elapsed.textContent = 'Elapsed ' + ((Date.now() - state.startedAt) / 1000).toFixed(1) + 's';
+    }
+    if (hud.style.display !== 'block') hud.style.display = 'block';
+  }
+
+  function tick() {
+    if (!state.startedAt) return;
+    const now = Date.now();
+    const dt = Math.max(0.02, Math.min(0.25, (now - (state.lastTickAt || now)) / 1000));
+    state.lastTickAt = now;
+
+    if (state.finishing) {
+      // Finish smoothly, faster than the indeterminate waiting phase but never
+      // by jumping the number straight to 100.
+      state.currentPercent = Math.min(100, state.currentPercent + (42 * dt));
+      if (state.currentPercent >= 99.95) {
+        state.currentPercent = 100;
+        if (!state.reachedFullAt) state.reachedFullAt = now;
+        if (now - state.reachedFullAt >= state.finishHoldMs) {
+          const hud = document.getElementById('olympusStudyDbJumpProgress');
+          if (hud) hud.style.display = 'none';
+          clearInterval(state.progressTimer);
+          state.progressTimer = null;
+          state.startedAt = 0;
+          state.currentPercent = 0;
+          state.finishing = false;
+          state.reachedFullAt = 0;
+          return;
+        }
+      }
+    } else if (state.currentPercent < state.phaseCap) {
+      // Continuous estimated progress while async refresh/search is waiting.
+      // Cap each phase so the bar never pretends an unfinished task is done.
+      state.currentPercent = Math.min(state.phaseCap, state.currentPercent + (30 * dt));
+    }
+    paint();
+  }
+
+  window.olympusStudyDbJumpProgressUpdate = function (message, percent, mode) {
+    const hud = ensureHud();
+    const safePercent = Math.max(0, Math.min(100, Number(percent) || 0));
+    const label = document.getElementById('olympusStudyDbJumpMessage');
+    hud.style.display = 'block';
+    if (label) label.textContent = String(message || 'Opening PGN Database…');
+
+    if (!state.finishing) {
+      state.phaseCap = Math.max(state.currentPercent, stageCeiling(message, safePercent));
+    }
+    if (mode === 'error' && label) label.style.color = '#fca5a5';
+    else if (label) label.style.color = '#f5f5f7';
+    paint();
+  };
+
+  window.olympusStudyDbJumpProgressStart = function () {
+    clearInterval(state.progressTimer);
+    state.startedAt = Date.now();
+    state.currentPercent = 0;
+    state.phaseCap = 14;
+    state.lastTickAt = state.startedAt;
+    state.finishing = false;
+    state.finishMode = 'done';
+    state.reachedFullAt = 0;
+    state.finishHoldMs = 700;
+    window.olympusStudyDbJumpProgressUpdate('Opening Assignments tab…', 8, 'loading');
+    state.progressTimer = setInterval(tick, 100);
+  };
+
+  window.olympusStudyDbJumpProgressFinish = function (message, success) {
+    if (!state.startedAt) {
+      state.startedAt = Date.now();
+      state.lastTickAt = state.startedAt;
+      state.currentPercent = 0;
+      state.progressTimer = setInterval(tick, 100);
+    }
+    const label = document.getElementById('olympusStudyDbJumpMessage');
+    if (label) {
+      label.textContent = String(message || (success ? 'Study card opened.' : 'Could not open Study card.'));
+      label.style.color = success ? '#f5f5f7' : '#fca5a5';
+    }
+    state.finishing = true;
+    state.finishMode = success ? 'done' : 'error';
+    state.phaseCap = 100;
+    state.reachedFullAt = 0;
+    state.finishHoldMs = success ? 700 : 1800;
+    ensureHud().style.display = 'block';
+    paint();
+  };
+})();
+
+window.openCurrentStudyInPgnDatabase = async function () {
+  let progressStarted = false;
+  try {
+    if (!currentProfile || currentProfile.role !== "admin") {
+      showModal("⛔ Access denied", "<p>Only administrators can manage saved Studies in the PGN Database.</p>");
+      return;
+    }
+
+    const studyId = studyState && studyState.studyId;
+    if (studyId == null || String(studyId).trim() === "") {
+      showModal(
+        "💾 Save Study First",
+        "<p>This Study has not been saved to the PGN Database yet.</p><p>Click <strong>Save</strong> first, then use this shortcut to open its database card.</p>"
+      );
+      return;
+    }
+
+    if (typeof window.olympusStudyDbJumpProgressStart === 'function') {
+      window.olympusStudyDbJumpProgressStart();
+      progressStarted = true;
+    }
+
+    const assignmentsTab = document.querySelector('.nav-btn[data-tab="assignments"]');
+    if (assignmentsTab) {
+      assignmentsTab.click();
+    } else if (typeof switchTab === "function") {
+      switchTab("assignments");
+    }
+
+    if (typeof window.olympusStudyDbJumpProgressUpdate === 'function') {
+      window.olympusStudyDbJumpProgressUpdate('Opening the PGN Database panel…', 18, 'loading');
+    }
+
+    // Let the Assignments section finish becoming visible before measuring its list.
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+
+    const libraryCard = document.getElementById("pgnLibraryCard");
+    const list = document.getElementById("pgnLibraryList");
+    if (!libraryCard || !list) {
+      console.error("Study PGN quick jump: PGN Database panel was not found.");
+      if (progressStarted) window.olympusStudyDbJumpProgressFinish('PGN Database panel not found.', false);
+      showModal("⚠️ PGN Database Unavailable", "<p>The PGN Database panel could not be found on the Assignments tab.</p>");
+      return;
+    }
+
+    // Bring the whole card into view without scrolling its internal content.
+    libraryCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
+
+    // Clear only the active text filter so the requested item cannot remain hidden.
+    // The search input itself is never removed, moved, replaced, or restyled.
+    const searchBox = document.getElementById("pgnLibrarySearch");
+    if (searchBox && searchBox.value) {
+      searchBox.value = "";
+      searchBox.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+
+    if (typeof window.olympusStudyDbJumpProgressUpdate === 'function') {
+      window.olympusStudyDbJumpProgressUpdate('Refreshing saved PGN records…', 35, 'loading');
+    }
+
+    // Refresh so the target is present even if the library was stale.
+    await loadPGNLibrary();
+
+    if (typeof window.olympusStudyDbJumpProgressUpdate === 'function') {
+      window.olympusStudyDbJumpProgressUpdate('Finding the exact saved Study…', 76, 'loading');
+    }
+
+    const target = Array.from(list.querySelectorAll(".pgn-item[data-pgn-id]"))
+      .find(item => String(item.dataset.pgnId) === String(studyId));
+
+    if (!target) {
+      console.warn("Study PGN quick jump: saved Study card not found.", { studyId });
+      if (progressStarted) window.olympusStudyDbJumpProgressFinish('Saved Study card was not found.', false);
+      showModal(
+        "⚠️ Study Card Not Found",
+        "<p>The saved Study could not be found in the active PGN Database.</p><p>It may have been deleted or deactivated. Refresh the library and try again.</p>"
+      );
+      return;
+    }
+
+    if (typeof window.olympusStudyDbJumpProgressUpdate === 'function') {
+      window.olympusStudyDbJumpProgressUpdate('Opening and highlighting your Study card…', 91, 'loading');
+    }
+
+    // IMPORTANT: scroll ONLY the PGN list. Element.scrollIntoView() scrolls
+    // every scrollable ancestor, which moved the library header/search field
+    // out of view. This list-only calculation preserves all surrounding UI.
+    const listRect = list.getBoundingClientRect();
+    const targetRect = target.getBoundingClientRect();
+    const targetTopInList = list.scrollTop + (targetRect.top - listRect.top);
+    const centeredTop = targetTopInList - Math.max(0, (list.clientHeight - target.offsetHeight) / 2);
+    list.scrollTo({ top: Math.max(0, centeredTop), behavior: "smooth" });
+
+    // Briefly highlight only the destination card.
+    target.classList.remove("olympus-study-db-target");
+    void target.offsetWidth;
+    target.classList.add("olympus-study-db-target");
+    clearTimeout(window.olympusStudyDbTargetTimer);
+    window.olympusStudyDbTargetTimer = setTimeout(() => {
+      target.classList.remove("olympus-study-db-target");
+    }, 4500);
+
+    if (progressStarted) window.olympusStudyDbJumpProgressFinish('Study card opened successfully.', true);
+  } catch (error) {
+    console.error("Study → PGN Database quick jump failed:", error);
+    if (progressStarted && typeof window.olympusStudyDbJumpProgressFinish === 'function') {
+      window.olympusStudyDbJumpProgressFinish('Navigation failed. Please try again.', false);
+    }
+    showModal("❌ Navigation Error", "<p>Could not open this Study's PGN Database card. Please try again.</p>");
+  }
+};
 
 
 // 🔥 MUST be global
@@ -225789,6 +226118,13 @@ document.addEventListener("DOMContentLoaded", () => {
 
   const newBtn = document.getElementById("staticNewChapterBtn");
   const saveBtn = document.getElementById("staticSaveStudyBtn");
+  const managePgnBtn = document.getElementById("openStudyPgnCardBtn");
+
+  if (managePgnBtn) {
+    managePgnBtn.addEventListener("click", () => {
+      window.openCurrentStudyInPgnDatabase();
+    });
+  }
 
 if (newBtn) {
   newBtn.addEventListener("click", () => {
