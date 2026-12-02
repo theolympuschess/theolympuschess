@@ -42117,6 +42117,49 @@ body.admin-view #lpDrawHelpWrapper {
 }
 </style>
 
+
+<style id="olympus-threat-view-css">
+/* Isolated Lichess-style Show Threats presentation. */
+#studyBoardWrapper .olympus-study-threat-overlay,
+#lpBoardWrapper .olympus-live-threat-overlay {
+  position:absolute !important;
+  pointer-events:none !important;
+  overflow:visible !important;
+  z-index:2147483000 !important;
+}
+#studyThreatToggle.active,
+#lpSfThreatToggle.active {
+  color:#ff7777 !important;
+  background:rgba(255,65,65,.16) !important;
+  box-shadow:inset 0 0 0 1px rgba(255,75,75,.28) !important;
+}
+#studyThreatToggle:hover,
+#lpSfThreatToggle:hover {
+  color:#ff9999 !important;
+}
+#studyEvalBig.olympus-threat-eval,
+#lpSfEvalBig.olympus-threat-eval {
+  color:#ff5b5b !important;
+  text-shadow:0 0 9px rgba(255,50,50,.16);
+}
+#studyPVLines .sf-row.olympus-threat-row .sf-eval,
+#lpStockfishPanel #lpSfPvLines .lpx-row.olympus-threat-row .lpx-eval {
+  color:#ff7777 !important;
+}
+#studyPVLines .sf-row.olympus-threat-row .sf-eval.mate,
+#lpStockfishPanel #lpSfPvLines .lpx-row.olympus-threat-row .lpx-eval.mate {
+  color:#ff5555 !important;
+}
+#studyBoardWrapper.olympus-threat-readonly,
+#lpBoardWrapper.olympus-threat-readonly {
+  cursor:default;
+}
+/* Move Study Show Threats icon slightly to the right */
+#studyThreatToggle {
+  position: relative !important;
+  left: 10px !important;
+}
+</style>
 </head>
 <body>
 
@@ -53062,6 +53105,7 @@ title="Voice volume"
       </div>
     </div>
 
+    <button id="studyThreatToggle" class="sf-iconbtn olympus-threat-toggle" type="button" title="Show threats" aria-label="Show threats" aria-pressed="false">⌖</button>
     <button id="studySfGear" class="sf-iconbtn" title="Engine settings" aria-label="Engine settings">&#9881;</button>
     <button id="studyEngineCollapse" class="engine-collapse-btn" title="Hide Engine">
         &minus;
@@ -54492,6 +54536,7 @@ data-role="admin-only">
         <span id="lpSfSrc" class="lpx-badge"></span>
       </div>
     </div>
+    <button id="lpSfThreatToggle" type="button" class="lpx-iconbtn olympus-threat-toggle" title="Show threats" aria-label="Show threats" aria-pressed="false">⌖</button>
     <button id="lpSfGear" type="button" class="lpx-iconbtn" title="Engine settings" aria-label="Engine settings">&#9881;</button>
   </div>
 
@@ -55835,7 +55880,7 @@ class="lp-admin-btn"
     <input
       type="text"
       id="vsHistorySearch"
-      placeholder="🔍 Search player..."
+      placeholder="🔍 Search player ..."
       class="vs-history-search"
     >
   </div>
@@ -130052,6 +130097,7 @@ document.getElementById("studyEngineToggle").onclick = () => {
     initStudyEngine();
     analyzeStudyPosition();
   } else {
+    if (studyThreatMode) studySetThreatMode(false, { restart: false });
     clearTimeout(studyTbRetryTimer);
     if (studyCloudAbort) { try { studyCloudAbort.abort(); } catch (e) {} studyCloudAbort = null; }
     studyEngine.postMessage("stop");
@@ -158853,6 +158899,7 @@ function initStudyCoordinates(wrapper, board, getFlipped) {
   // 🔄 Responsive updates
   window.addEventListener("resize", render);
   document.addEventListener("studyBoardFlipped", render);
+  document.addEventListener("studyBoardFlipped", () => requestAnimationFrame(studyRenderThreatArrows));
 
   render();
 }
@@ -158871,6 +158918,7 @@ initStudyBoardDrawing(studyWrapper, studyBoardEl, studyDrawLayer);
 
 
 function onStudyDrop(source, target) {
+  if (studyThreatMode) return "snapback";
   if (!studyChess) return "snapback";
 
   const p = studyChess.get(source);
@@ -160776,6 +160824,7 @@ let studyEngineInitializing = false;
 let studyEngineGeneration = 0;
 let studyEngineSearchFen = null;
 let studyEngineSearching = false;
+let studyEngineSearchIsThreat = false;
 let studyEnginePendingSearch = null;
 let studyEngineWaitingForStop = false;
 
@@ -160783,6 +160832,137 @@ let studyEngineWaitingForStop = false;
 let studyEnginePendingAnalysis = null; // { generation, fen }
 
 // ---------- Study engine user settings (Lichess-style drawer) ----------
+// =====================================================
+// 🎯 OLYMPUS SHOW THREATS — SHARED VISUAL HELPERS
+// Threat search uses a null-move FEN: same piece placement,
+// opposite side to move, no en-passant square. The real game
+// objects and board positions are never changed.
+// =====================================================
+function olympusThreatNullMoveFen(fen) {
+  if (!fen || typeof fen !== "string") return null;
+  const parts = fen.trim().split(/\s+/);
+  if (parts.length < 4 || !/^[wb]$/.test(parts[1])) return null;
+  const side = parts[1] === "w" ? "b" : "w";
+  const halfmove = Math.max(0, parseInt(parts[4] || "0", 10) || 0) + 1;
+  const fullmove = Math.max(1, parseInt(parts[5] || "1", 10) || 1) + (parts[1] === "b" ? 1 : 0);
+  return [parts[0], side, parts[2] || "-", "-", halfmove, fullmove].join(" ");
+}
+
+const olympusThreatOverlayRefs = Object.create(null);
+const olympusThreatReadonlyRefs = Object.create(null);
+function olympusClearThreatOverlay(key) {
+  const ref = olympusThreatOverlayRefs[key];
+  if (ref && ref.svg) ref.svg.replaceChildren();
+}
+function olympusRenderThreatOverlay(key, wrapperId, boardId, boardInstance, fallbackFlipped, rows, lineCount, visible) {
+  const wrapper = document.getElementById(wrapperId);
+  const host = document.getElementById(boardId);
+  if (!visible || !wrapper || !host || !rows) { olympusClearThreatOverlay(key); return; }
+  const grid = host.querySelector(".board-b72b1") || host;
+  const rect = grid.getBoundingClientRect();
+  const wrapRect = wrapper.getBoundingClientRect();
+  if (!(rect.width > 0 && rect.height > 0 && wrapRect.width > 0)) return;
+
+  let ref = olympusThreatOverlayRefs[key];
+  if (!ref || !ref.svg || !ref.svg.isConnected) {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("class", key === "study" ? "olympus-study-threat-overlay" : "olympus-live-threat-overlay");
+    svg.setAttribute("aria-hidden", "true");
+    svg.style.position = "absolute";
+    svg.style.pointerEvents = "none";
+    wrapper.appendChild(svg);
+    ref = olympusThreatOverlayRefs[key] = { svg, wrapperId, boardId };
+  }
+  const svg = ref.svg;
+  const width = rect.width, height = rect.height;
+  svg.style.left = (rect.left - wrapRect.left) + "px";
+  svg.style.top = (rect.top - wrapRect.top) + "px";
+  svg.style.width = width + "px";
+  svg.style.height = height + "px";
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  svg.replaceChildren();
+
+  let flipped = !!fallbackFlipped;
+  try {
+    if (boardInstance && typeof boardInstance.orientation === "function") {
+      flipped = boardInstance.orientation() === "black";
+    }
+  } catch (e) {}
+
+  const ns = "http://www.w3.org/2000/svg";
+  const defs = document.createElementNS(ns, "defs");
+  svg.appendChild(defs);
+  const squareCenter = (square) => {
+    if (!/^[a-h][1-8]$/.test(square || "")) return null;
+    let file = square.charCodeAt(0) - 97;
+    let rank = 8 - parseInt(square[1], 10);
+    if (flipped) { file = 7 - file; rank = 7 - rank; }
+    const sizeX = width / 8, sizeY = height / 8;
+    return { x: (file + .5) * sizeX, y: (rank + .5) * sizeY };
+  };
+
+  for (let i = 1; i <= lineCount; i++) {
+    const row = rows[String(i)];
+    if (!row || !row.uci) continue;
+    const first = row.uci.trim().split(/\s+/)[0];
+    if (!/^[a-h][1-8][a-h][1-8][qrbn]?$/i.test(first || "")) continue;
+    const from = squareCenter(first.slice(0, 2));
+    const to = squareCenter(first.slice(2, 4));
+    if (!from || !to) continue;
+
+    const isTop = i === 1;
+    const opacity = isTop ? .84 : (i === 2 ? .58 : .42);
+    const strokeWidth = Math.max(4, Math.min(14, (width / 8) * (isTop ? .13 : (i === 2 ? .085 : .068))));
+    const head = isTop ? 22 : (i === 2 ? 17 : 14);
+    const markerId = `oly-${key}-threat-arrow-${i}`;
+    const marker = document.createElementNS(ns, "marker");
+    marker.setAttribute("id", markerId);
+    marker.setAttribute("markerWidth", String(head));
+    marker.setAttribute("markerHeight", String(head));
+    marker.setAttribute("viewBox", "0 0 16 16");
+    marker.setAttribute("refX", "14");
+    marker.setAttribute("refY", "8");
+    marker.setAttribute("orient", "auto");
+    marker.setAttribute("markerUnits", "userSpaceOnUse");
+    const tip = document.createElementNS(ns, "path");
+    tip.setAttribute("d", "M0 0 L16 8 L0 16 L4 8 Z");
+    tip.setAttribute("fill", "#ff3b3b");
+    marker.appendChild(tip);
+    defs.appendChild(marker);
+
+    const line = document.createElementNS(ns, "line");
+    line.setAttribute("x1", from.x);
+    line.setAttribute("y1", from.y);
+    line.setAttribute("x2", to.x);
+    line.setAttribute("y2", to.y);
+    line.setAttribute("stroke", "#ff3b3b");
+    line.setAttribute("stroke-width", String(strokeWidth));
+    line.setAttribute("stroke-linecap", "round");
+    line.setAttribute("stroke-opacity", String(opacity));
+    line.setAttribute("marker-end", `url(#${markerId})`);
+    line.setAttribute("data-threat-line", String(i));
+    svg.appendChild(line);
+  }
+}
+
+function olympusInstallThreatReadonly(wrapperId, boardId, isActive) {
+  const wrapper = document.getElementById(wrapperId);
+  if (!wrapper || olympusThreatReadonlyRefs[wrapperId]) return;
+  const guard = (event) => {
+    if (!isActive()) return;
+    const target = event.target;
+    if (!target || !target.closest || !target.closest(`#${boardId}`)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.stopImmediatePropagation) event.stopImmediatePropagation();
+  };
+  wrapper.addEventListener("pointerdown", guard, true);
+  wrapper.addEventListener("mousedown", guard, true);
+  wrapper.addEventListener("touchstart", guard, { capture: true, passive: false });
+  wrapper.addEventListener("contextmenu", guard, true);
+  olympusThreatReadonlyRefs[wrapperId] = guard;
+}
+
 const STUDY_HASH_STEPS = [16, 32, 64, 128, 256, 512];
 const studyCanThread = (typeof SharedArrayBuffer !== "undefined") && !!self.crossOriginIsolated;
 const studyMaxThreads = studyCanThread
@@ -160791,6 +160971,12 @@ let studyThreadedOK = studyCanThread;     // flips to false if the threaded work
 let studyEngineThreaded = false;
 let studyAppliedOpts = {};
 const studyCfg = { lines: 5, timeSec: 30, threads: studyMaxThreads, hashMb: 128, tablebase: true, cache: true, wiki: false, openingEco: false };
+let studyThreatMode = false;
+let studyThreatFen = null;
+let studyThreatBaseFen = null;
+let studyThreatPV = {};
+let studyThreatDepth = 0;
+let studyThreatMessage = "Calculating threats…";
 try {
   const saved = JSON.parse(localStorage.getItem("studySfSettings") || "{}");
   if (saved.lines >= 1 && saved.lines <= 10) studyCfg.lines = saved.lines | 0;
@@ -160870,7 +161056,12 @@ function initStudyEngine() {
 
     if (line.startsWith("bestmove")) {
 
-  if (!studyEngineWaitingForStop) studySaveLocalToCache();   // search ran to its end: remember it
+  if (!studyEngineWaitingForStop && !studyEngineSearchIsThreat && !studyThreatMode) studySaveLocalToCache();   // threat-only null-move searches are never cached
+  if (!studyEngineWaitingForStop && studyThreatMode && studyEngineSearchIsThreat && !Object.keys(studyThreatPV).length) {
+    studyThreatMessage = "No legal threat moves";
+    renderStudyPVLines();
+    studyRenderThreatArrows();
+  }
   studyEngineSearching = false;
 
   // The previous search is now completely finished.
@@ -160991,9 +161182,143 @@ function resetStudyEngineWorkerForRecovery(fen, generation) {
 }
 
 
+function studyRenderThreatArrows() {
+  olympusRenderThreatOverlay(
+    "study",
+    "studyBoardWrapper",
+    "studyBoard",
+    studyBoard,
+    !!studyBoardFlipped,
+    studyThreatPV,
+    studyCfg.lines,
+    studyThreatMode
+  );
+}
+
+function studySetThreatMode(enabled, options = {}) {
+  const next = !!enabled;
+  if (studyThreatMode === next) return;
+  studyThreatMode = next;
+  const btn = document.getElementById("studyThreatToggle");
+  if (btn) {
+    btn.classList.toggle("active", next);
+    btn.setAttribute("aria-pressed", next ? "true" : "false");
+    btn.title = next ? "Hide threats" : "Show threats";
+  }
+  const wrapper = document.getElementById("studyBoardWrapper");
+  if (wrapper) wrapper.classList.toggle("olympus-threat-readonly", next);
+  try { if (studyBoard && typeof studyBoard.draggable === "function") studyBoard.draggable(!next); } catch (e) {}
+  const big = document.getElementById("studyEvalBig");
+  if (big) {
+    big.classList.toggle("olympus-threat-eval", next);
+    big.style.color = next ? "#ff5b5b" : "";
+  }
+  const src = document.getElementById("studyEngineSrc");
+  if (src && next) { src.textContent = "THREAT"; src.classList.add("olympus-threat-eval"); }
+  if (!next) {
+    studyThreatFen = null;
+    studyThreatBaseFen = null;
+    studyThreatPV = {};
+    studyThreatDepth = 0;
+    studyThreatMessage = "";
+    olympusClearThreatOverlay("study");
+    if (src) { src.classList.remove("olympus-threat-eval"); }
+    setStudySrcBadge("");
+    if (options.restart !== false && studyEngineEnabled) analyzeStudyPosition();
+    return;
+  }
+  olympusInstallThreatReadonly("studyBoardWrapper", "studyBoard", () => studyThreatMode);
+  if (!studyEngineEnabled) {
+    const toggle = document.getElementById("studyEngineToggle");
+    if (toggle) toggle.click();
+    else analyzeStudyPosition();
+  } else {
+    analyzeStudyPosition();
+  }
+}
+
+function studyStartThreatSearch(baseFen) {
+  if (!studyEngine || !studyChess || !studyEngineEnabled || !baseFen) return;
+  const threatFen = olympusThreatNullMoveFen(baseFen);
+  if (!threatFen) return;
+  clearTimeout(studyTbRetryTimer);
+  studyCloudToken++;
+  if (studyCloudAbort) { try { studyCloudAbort.abort(); } catch (e) {} studyCloudAbort = null; }
+  studyThreatBaseFen = baseFen;
+  studyThreatFen = threatFen;
+  studyThreatPV = {};
+  studyThreatDepth = 0;
+  studyThreatMessage = "Calculating threats…";
+  studyEngineGeneration++;
+  const generation = studyEngineGeneration;
+  studyLastDepth = 0;
+  const depth = document.getElementById("studyDepth");
+  if (depth) depth.textContent = "…";
+  const evalBox = document.getElementById("studyEval");
+  if (evalBox) { evalBox.textContent = "…"; evalBox.classList.remove("eval-positive", "eval-negative", "eval-equal", "eval-mate"); }
+  const src = document.getElementById("studyEngineSrc");
+  if (src) { src.textContent = "THREAT"; src.classList.add("olympus-threat-eval"); }
+  renderStudyPVLines();
+  studyRenderThreatArrows();
+  if (!studyEngineReady || studyEngineInitializing) {
+    studyEnginePendingAnalysis = { generation, fen: threatFen };
+    return;
+  }
+  startStudyEngineSearch(generation, threatFen);
+}
+
+function studyHandleThreatInfo(line) {
+  if (!studyThreatMode || !line || !line.startsWith("info")) return;
+  const analysisFen = studyEngineSearchFen || studyThreatFen;
+  if (!analysisFen || analysisFen !== studyThreatFen) return;
+  const turn = analysisFen.split(" ")[1] || "w";
+  const depthMatch = line.match(/depth (\d+)/);
+  if (depthMatch) {
+    studyThreatDepth = parseInt(depthMatch[1], 10);
+    const depth = document.getElementById("studyDepth");
+    if (depth) depth.textContent = studyThreatDepth;
+  }
+  const pvMatch = line.match(/multipv (\d+).* pv (.+)/);
+  if (!pvMatch) return;
+  const index = parseInt(pvMatch[1], 10);
+  if (index < 1 || index > studyCfg.lines) return;
+  const cpMatch = line.match(/score cp (-?\d+)/);
+  const mateMatch = line.match(/score mate (-?\d+)/);
+  if (!cpMatch && !mateMatch) return;
+  let cp = null, mate = null;
+  if (mateMatch) { mate = parseInt(mateMatch[1], 10); if (turn === "b") mate = -mate; }
+  else { cp = parseInt(cpMatch[1], 10); if (turn === "b") cp = -cp; }
+  const uci = pvMatch[2].trim();
+  let text = "";
+  try { text = studyFormatPV(analysisFen, uci); } catch (e) {}
+  if (!text) return;
+  studyThreatPV[String(index)] = {
+    eval: studyRowEval(cp, mate),
+    line: text,
+    cp,
+    mate,
+    uci,
+    _depth: studyThreatDepth
+  };
+  studyThreatMessage = "";
+  if (index === 1) {
+    setStudyEvalBox(cp, mate);
+    const big = document.getElementById("studyEvalBig");
+    if (big) { big.style.color = "#ff5b5b"; big.classList.add("olympus-threat-eval"); }
+  }
+  renderStudyPVLines();
+  studyRenderThreatArrows();
+}
+
 function analyzeStudyPosition() {
 
   if (!studyEngine || !studyChess || !studyEngineEnabled) return;
+  if (studyThreatMode) {
+    let baseFen = null;
+    try { baseFen = studyChess.fen(); } catch (e) {}
+    if (baseFen) studyStartThreatSearch(baseFen);
+    return;
+  }
 
   // =====================================================
   // 🔢 NEW GENERATION
@@ -161253,6 +161578,7 @@ function beginStudyEngineSearch() {
   studyEngineWaitingForStop = false;
 
   studyEngineSearchFen = pending.fen;
+  studyEngineSearchIsThreat = !!studyThreatMode;
   studyEngineSearching = true;
   sfxResetLocalCheckpoint(studyLocalCheckpointState, pending.fen);
 
@@ -161992,7 +162318,7 @@ function sfxSourceBadge(el, kind) {
 }
 
 function studySaveLocalToCache() {
-  if (!studyCfg.cache) return; // Remember evaluations on this device checkbox
+  if (studyThreatMode || studyEngineSearchIsThreat || !studyCfg.cache) return; // Never store synthetic null-move threat positions
   if (studyCloud && studyCloud.fen && studyEngineSearchFen &&
       sfxKey(studyCloud.fen) === sfxKey(studyEngineSearchFen) &&
       (studyCloud.src === "cloud" || studyCloud.src === "tb")) return;
@@ -162372,16 +162698,18 @@ function renderStudyPVLines() {
     pvBox.addEventListener("click", (ev) => { if (ev.detail === 0) toggle(ev); });  // keyboard
   }
   const n = studyCfg.lines;
-  const store = studyCloudWins() ? sfxMergeRows(studyCloud, studyPV, studyEngineSearchFen, n) : studyPV;
+  const store = studyThreatMode
+    ? studyThreatPV
+    : (studyCloudWins() ? sfxMergeRows(studyCloud, studyPV, studyEngineSearchFen, n) : studyPV);
   pvBox.style.minHeight = (n * 30) + "px";
   pvBox.innerHTML = "";
   for (let i = 1; i <= n; i++) {
     const e = store[String(i)];
     const row = document.createElement("div");
     const isOpen = !!(e && studySfOpen[String(i)]);
-    row.className = "engine-line sf-row" + (e ? "" : " sf-empty") + (isOpen ? " open" : "");
+    row.className = "engine-line sf-row" + (e ? "" : " sf-empty") + (isOpen ? " open" : "") + (studyThreatMode ? " olympus-threat-row" : "");
     const ev = document.createElement("span");
-    ev.className = "sf-eval";
+    ev.className = "sf-eval" + (studyThreatMode ? " olympus-threat-eval" : "");
     const mv = document.createElement("span");
     mv.className = "sf-moves";
     if (e) {
@@ -162392,7 +162720,7 @@ function renderStudyPVLines() {
       row.title = e.eval + "  " + e.line;
     } else {
       ev.textContent = "";
-      mv.textContent = "…";
+      mv.textContent = (i === 1 && studyThreatMode && studyThreatMessage) ? studyThreatMessage : "…";
     }
     row.appendChild(ev);
     row.appendChild(mv);
@@ -162433,7 +162761,7 @@ function parseStudyCloud(fen, data, mpv) {
 }
 
 function studyReassertCloud() {
-  if (!studyCloud || !studyCloudWins()) return;
+  if (studyThreatMode || !studyCloud || !studyCloudWins()) return;
   const top = studyCloud.pv["1"];
   if (!top) return;
   const evalBox = document.getElementById("studyEval");
@@ -162449,6 +162777,7 @@ function studyReassertCloud() {
 
 function studyApplyCloud(cloud, fen) {
   studyCloud = cloud;
+  if (studyThreatMode) return;
   if (studyCloudWins()) {
     const top = cloud.pv["1"];
     setStudyEvalBox(top.cp, top.mate);
@@ -162484,6 +162813,7 @@ async function startStudyCloudEval(fen) {
   const $ = id => document.getElementById(id);
   const gear = $("studySfGear"), drawer = $("studySfSettings");
   if (!gear || !drawer) return;
+  olympusInstallThreatReadonly("studyBoardWrapper", "studyBoard", () => studyThreatMode);
 
   const lines = $("sfLines"), time = $("sfTime"), thr = $("sfThreads"), hash = $("sfHash");
   const linesV = $("sfLinesVal"), timeV = $("sfTimeVal"), thrV = $("sfThreadsVal"), hashV = $("sfHashVal");
@@ -162511,6 +162841,8 @@ async function startStudyCloudEval(fen) {
     drawer.style.display = open ? "block" : "none";
     gear.classList.toggle("active", open);
   };
+  const threatBtn = $("studyThreatToggle");
+  if (threatBtn) threatBtn.onclick = () => studySetThreatMode(!studyThreatMode);
   lines.oninput = () => { studyCfg.lines = +lines.value; paint(); renderStudyPVLines(); restart(); };
   time.oninput  = () => { studyCfg.timeSec = +time.value; paint(); restart(); };
   thr.oninput   = () => { studyCfg.threads = +thr.value; paint(); restart(); };
@@ -162567,6 +162899,7 @@ async function startStudyCloudEval(fen) {
 function updateStudyEngineUI(line) {
   if (!studyEngineEnabled) return;
   if (typeof line !== "string") return;
+  if (studyThreatMode) { studyHandleThreatInfo(line); return; }
 
   if (line.startsWith("bestmove")) {
     studyEngineSearching = false;
@@ -250517,6 +250850,7 @@ let lpSfDebounce = null;
 let lpSfGen = 0;                    // newest request wins
 let lpSfSearchFen = null;           // FEN actually sent to the engine
 let lpSfSearching = false;
+let lpSfSearchIsThreat = false;
 let lpSfWaitingForStop = false;
 let lpSfPendingSearch = null;       // { gen, fen } queued until old search stops
 let lpSfPendingStart = null;        // { gen, fen } queued until engine is ready
@@ -250538,6 +250872,12 @@ let lpSfAppliedOpts = {};
 let lpSfUiWired = false;
 
 const lpSfCfg = { lines: 5, timeSec: 30, threads: studyMaxThreads, hashMb: 128, tablebase: true, cache: true, wiki: false };
+let lpSfThreatMode = false;
+let lpSfThreatFen = null;
+let lpSfThreatBaseFen = null;
+let lpSfThreatPV = {};
+let lpSfThreatDepth = 0;
+let lpSfThreatMessage = "Calculating threats…";
 try {
   const saved = JSON.parse(localStorage.getItem("lpSfSettings") || "{}");
   if (saved.lines >= 1 && saved.lines <= 10) lpSfCfg.lines = saved.lines | 0;
@@ -250589,7 +250929,7 @@ function lpSfSetBadge(kind) {
   sfxSourceBadge(lpSfEl("lpSfSrc"), kind);
 }
 function lpSfSaveLocalToCache() {
-  if (!lpSfCfg.cache) return; // Remember evaluations on this device checkbox
+  if (lpSfThreatMode || lpSfSearchIsThreat || !lpSfCfg.cache) return; // Never store synthetic null-move threat positions
   if (lpSfCloud && lpSfCloud.fen && lpSfSearchFen &&
       sfxKey(lpSfCloud.fen) === sfxKey(lpSfSearchFen) &&
       (lpSfCloud.src === "cloud" || lpSfCloud.src === "tb")) return;
@@ -250621,15 +250961,15 @@ function lpSfRenderRows(message) {
   const box = lpSfEl("lpSfPvLines");
   if (!box) return;
   const n = lpSfCfg.lines;
-  const store = lpSfCloudWins() ? sfxMergeRows(lpSfCloud, lpSfPV, lpSfSearchFen, n) : lpSfPV;
+  const store = lpSfThreatMode ? lpSfThreatPV : (lpSfCloudWins() ? sfxMergeRows(lpSfCloud, lpSfPV, lpSfSearchFen, n) : lpSfPV);
   box.style.minHeight = (n * 30) + "px";
   box.innerHTML = "";
   for (let i = 1; i <= n; i++) {
     const e = store[String(i)];
     const row = document.createElement("div");
-    row.className = "lpx-row" + (e ? "" : " empty");
+    row.className = "lpx-row" + (e ? "" : " empty") + (lpSfThreatMode ? " olympus-threat-row" : "");
     const ev = document.createElement("span");
-    ev.className = "lpx-eval";
+    ev.className = "lpx-eval" + (lpSfThreatMode ? " olympus-threat-eval" : "");
     const mv = document.createElement("span");
     mv.className = "lpx-moves";
     if (e) {
@@ -250639,7 +250979,7 @@ function lpSfRenderRows(message) {
       mv.textContent = e.line;
       row.title = e.eval + "  " + e.line;
     } else {
-      mv.textContent = (i === 1 && message) ? message : "…";
+      mv.textContent = (i === 1 && lpSfThreatMode && lpSfThreatMessage) ? lpSfThreatMessage : ((i === 1 && message) ? message : "…");
     }
     row.appendChild(ev);
     row.appendChild(mv);
@@ -250686,7 +251026,7 @@ function lpSfParseCloud(fen, data, mpv) {
 }
 
 function lpSfReassertCloud() {
-  if (!lpSfCloud || !lpSfCloudWins()) return;
+  if (lpSfThreatMode || !lpSfCloud || !lpSfCloudWins()) return;
   const top = lpSfCloud.pv["1"];
   if (!top) return;
   const big = lpSfEl("lpSfEvalBig");
@@ -250701,6 +251041,7 @@ function lpSfReassertCloud() {
 
 function lpSfApplyCloud(cloud) {
   lpSfCloud = cloud;
+  if (lpSfThreatMode) return;
   if (lpSfCloudWins()) {
     const top = cloud.pv["1"];
     lpSfSetHeader(top.cp, top.mate);
@@ -250772,7 +251113,12 @@ function handleLivePuzzleSfMessage(e) {
   }
 
   if (line.startsWith("bestmove")) {
-    if (!lpSfWaitingForStop) lpSfSaveLocalToCache();   // search ran to its end: remember it
+    if (!lpSfWaitingForStop && !lpSfSearchIsThreat && !lpSfThreatMode) lpSfSaveLocalToCache();   // null-move threat searches are never cached
+    if (!lpSfWaitingForStop && lpSfThreatMode && lpSfSearchIsThreat && !Object.keys(lpSfThreatPV).length) {
+      lpSfThreatMessage = "No legal threat moves";
+      lpSfRenderRows();
+      lpSfRenderThreatArrows();
+    }
     lpSfSearching = false;
     if (lpSfWaitingForStop) lpSfBeginSearch();   // old search fully finished -> start newest
     return;
@@ -250804,6 +251150,7 @@ function lpSfBeginSearch() {
   lpSfPendingSearch = null;
   lpSfWaitingForStop = false;
   lpSfSearchFen = p.fen;
+  lpSfSearchIsThreat = !!lpSfThreatMode;
   lpSfSearching = true;
   sfxResetLocalCheckpoint(lpSfLocalCheckpointState, p.fen);
 
@@ -250816,6 +251163,7 @@ function lpSfHandleInfo(line) {
   if (lpSfWaitingForStop) return;                 // stale output of the search we are stopping
   const fen = lpSfSearchFen;
   if (!fen || fen !== lpSfFen) return;
+  if (lpSfThreatMode) { lpSfHandleThreatInfo(line, fen); return; }
 
   const turn = fen.split(" ")[1];
 
@@ -250998,11 +251346,138 @@ window.olympusGetLiveWikiPositionData = function () {
     analysisIndex: typeof analysisIndex === "number" ? analysisIndex : null
   };
 };
+function lpSfRenderThreatArrows() {
+  olympusRenderThreatOverlay(
+    "live",
+    "lpBoardWrapper",
+    "lpBoard",
+    board,
+    !!lpBoardFlipped,
+    lpSfThreatPV,
+    lpSfCfg.lines,
+    lpSfThreatMode
+  );
+}
+
+function lpSfSetThreatMode(enabled, options = {}) {
+  const next = !!enabled;
+  if (lpSfThreatMode === next) return;
+  lpSfThreatMode = next;
+  const btn = lpSfEl("lpSfThreatToggle");
+  if (btn) {
+    btn.classList.toggle("active", next);
+    btn.setAttribute("aria-pressed", next ? "true" : "false");
+    btn.title = next ? "Hide threats" : "Show threats";
+  }
+  const wrapper = lpSfEl("lpBoardWrapper");
+  if (wrapper) wrapper.classList.toggle("olympus-threat-readonly", next);
+  try { if (board && typeof board.draggable === "function") board.draggable(!next); } catch (e) {}
+  const big = lpSfEl("lpSfEvalBig");
+  if (big) {
+    big.classList.toggle("olympus-threat-eval", next);
+    big.style.color = next ? "#ff5b5b" : "";
+  }
+  const src = lpSfEl("lpSfSrc");
+  if (src && next) { src.textContent = "THREAT"; src.classList.add("olympus-threat-eval"); }
+  if (!next) {
+    lpSfThreatFen = null;
+    lpSfThreatBaseFen = null;
+    lpSfThreatPV = {};
+    lpSfThreatDepth = 0;
+    lpSfThreatMessage = "";
+    olympusClearThreatOverlay("live");
+    if (src) src.classList.remove("olympus-threat-eval");
+    if (options.restart !== false && lpSfEnabled) lpAnalyseCurrentPosition();
+    else lpSfRenderRows();
+    return;
+  }
+  olympusInstallThreatReadonly("lpBoardWrapper", "lpBoard", () => lpSfThreatMode);
+  if (!lpSfEnabled) {
+    const toggle = lpSfEl("lpStockfishToggleBtn");
+    if (toggle) toggle.click();
+    else lpAnalyseCurrentPosition();
+  } else {
+    lpAnalyseCurrentPosition();
+  }
+}
+
+function lpSfStartThreatSearch(baseFen) {
+  if (!lpSfEnabled || !lpSfWorker || !baseFen) return;
+  const threatFen = olympusThreatNullMoveFen(baseFen);
+  if (!threatFen) return;
+  clearTimeout(lpSfTbRetryTimer);
+  lpSfCloudToken++;
+  if (lpSfCloudAbort) { try { lpSfCloudAbort.abort(); } catch (e) {} lpSfCloudAbort = null; }
+  lpSfThreatBaseFen = baseFen;
+  lpSfThreatFen = threatFen;
+  lpSfThreatPV = {};
+  lpSfThreatDepth = 0;
+  lpSfThreatMessage = "Calculating threats…";
+  const gen = ++lpSfGen;
+  lpSfFen = threatFen;
+  lpSfLastDepth = 0;
+  lpSfPendingSearch = null;
+  lpSfPendingStart = null;
+  lpSfSetHeader(null, null);
+  const big = lpSfEl("lpSfEvalBig");
+  if (big) { big.style.color = "#ff5b5b"; big.classList.add("olympus-threat-eval"); }
+  const depth = lpSfEl("lpSfDepth"); if (depth) depth.textContent = "…";
+  const src = lpSfEl("lpSfSrc"); if (src) { src.textContent = "THREAT"; src.classList.add("olympus-threat-eval"); }
+  lpSfRenderRows();
+  lpSfRenderThreatArrows();
+  if (!lpSfReady || lpSfInitializing) { lpSfPendingStart = { gen, fen: threatFen }; return; }
+  lpSfStartSearch(gen, threatFen);
+}
+
+function lpSfHandleThreatInfo(line, fen) {
+  if (!lpSfThreatMode || !fen || fen !== lpSfThreatFen) return;
+  const turn = fen.split(" ")[1] || "w";
+  const depthMatch = line.match(/depth (\d+)/);
+  if (depthMatch) {
+    lpSfThreatDepth = parseInt(depthMatch[1], 10);
+    const depth = lpSfEl("lpSfDepth"); if (depth) depth.textContent = lpSfThreatDepth;
+  }
+  const pvMatch = line.match(/multipv (\d+).* pv (.+)/);
+  if (!pvMatch) return;
+  const index = parseInt(pvMatch[1], 10);
+  if (index < 1 || index > lpSfCfg.lines) return;
+  const cpMatch = line.match(/score cp (-?\d+)/);
+  const mateMatch = line.match(/score mate (-?\d+)/);
+  if (!cpMatch && !mateMatch) return;
+  let cp = null, mate = null;
+  if (mateMatch) { mate = parseInt(mateMatch[1], 10); if (turn === "b") mate = -mate; }
+  else { cp = parseInt(cpMatch[1], 10); if (turn === "b") cp = -cp; }
+  const uci = pvMatch[2].trim();
+  let text = "";
+  try { text = studyFormatPV(fen, uci); } catch (e) {}
+  if (!text) return;
+  lpSfThreatPV[String(index)] = {
+    eval: studyRowEval(cp, mate),
+    line: text,
+    cp,
+    mate,
+    uci,
+    _depth: lpSfThreatDepth
+  };
+  lpSfThreatMessage = "";
+  if (index === 1) {
+    lpSfSetHeader(cp, mate);
+    const big = lpSfEl("lpSfEvalBig");
+    if (big) { big.style.color = "#ff5b5b"; big.classList.add("olympus-threat-eval"); }
+  }
+  lpSfScheduleRender();
+  lpSfRenderThreatArrows();
+}
+
 function lpAnalyseCurrentPosition() {
   if (!lpSfEnabled || !lpSfWorker) return;
 
   const fen = lpSfGetCurrentPositionFen();
   if (!fen) return;
+  if (lpSfThreatMode) {
+    lpSfStartThreatSearch(fen);
+    return;
+  }
 
   lpSfSaveLocalToCache();                  // remember what the engine found for the position we are leaving
 
@@ -251071,6 +251546,7 @@ function initLivePuzzleStockfish() {
       initLivePuzzleSfWorker();
       setTimeout(() => { lpAnalyseCurrentPosition(); }, 100);
     } else {
+      if (lpSfThreatMode) lpSfSetThreatMode(false, { restart: false });
       clearTimeout(lpSfTbRetryTimer);
       if (lpSfCloudAbort) { try { lpSfCloudAbort.abort(); } catch (e) {} lpSfCloudAbort = null; }
       lpSfGen++;                                  // invalidate everything in flight
@@ -251083,7 +251559,10 @@ function initLivePuzzleStockfish() {
 
   if (lpSfUiWired) return;
   lpSfUiWired = true;
+  olympusInstallThreatReadonly("lpBoardWrapper", "lpBoard", () => lpSfThreatMode);
 
+  document.getElementById("lpFlipBoardBtn")?.addEventListener("click", () => requestAnimationFrame(lpSfRenderThreatArrows));
+  window.addEventListener("resize", () => { if (studyThreatMode) studyRenderThreatArrows(); if (lpSfThreatMode) lpSfRenderThreatArrows(); });
   document.addEventListener("lpPositionChanged", () => {
     if (!lpSfEnabled) return;
     clearTimeout(lpSfDebounce);
@@ -251117,6 +251596,8 @@ function initLivePuzzleStockfish() {
     drawer.style.display = open ? "block" : "none";
     gear.classList.toggle("active", open);
   };
+  const threatBtn = lpSfEl("lpSfThreatToggle");
+  if (threatBtn) threatBtn.onclick = () => lpSfSetThreatMode(!lpSfThreatMode);
   lines.oninput = () => { lpSfCfg.lines = +lines.value; paint(); lpSfRenderRows(); restart(); };
   time.oninput  = () => { lpSfCfg.timeSec = +time.value; paint(); restart(); };
   thr.oninput   = () => { lpSfCfg.threads = +thr.value; paint(); restart(); };
@@ -255729,6 +256210,7 @@ function lpFlipBoard(
     orientation
   );
   lpTriggerEngineUpdate();
+  requestAnimationFrame(lpSfRenderThreatArrows);
 
   // 🔥 COORDINATES
   updateBoardCoordinates();
@@ -259760,6 +260242,7 @@ if (allowStudentAnalysisView) {
 
 function onDragStart(source, piece) {
 
+  if (lpSfThreatMode) return false; // Show Threats is a read-only visual mode
   if (isTimeUp) return false;
   if (!roomCode || isAdmin) return false;
   if (moveIndex >= solutionMoves.length) return false;
@@ -259779,6 +260262,7 @@ function onDragStart(source, piece) {
 
 async function onDrop(source, target) {
 
+  if (lpSfThreatMode) return "snapback"; // Never accept moves while threat analysis is displayed
   if (isTimeUp) return "snapback";
 
   const expectedMove = solutionMoves[moveIndex];
