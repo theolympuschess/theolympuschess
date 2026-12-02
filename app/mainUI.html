@@ -129164,6 +129164,18 @@ Submit solution</button>
     let currentUser = null;
     let currentProfile = null;
 
+    // Declared with the module globals because the admin auth callback
+    // can request the first attempts page before the attempts renderer
+    // definition is reached later in this large module.
+    let adminAttemptsLazyState = {
+      pageSize: 100,
+      offset: 0,
+      hasMore: false,
+      loading: false,
+      requestId: 0,
+      searchTerm: ""
+    };
+
     // Admin permission for the Study chapter Video/GIF shortcut.
     window.studyChapterMediaAdmin = false;
     let quizChess = new Chess();
@@ -143245,6 +143257,42 @@ studentAssignmentStatusRefreshTimer =
 // No database/schema changes.
 // ============================================================
 
+// ============================================================
+// ♾️ OLYMPUS PAGED SUPABASE READER
+// Reads large result sets in bounded batches rather than relying
+// on Supabase's default response cap.
+// ============================================================
+async function olympusFetchAllSupabasePages(queryFactory, pageSize = 500) {
+  const allRows = [];
+  let offset = 0;
+  while (true) {
+    const { data, error } = await queryFactory().range(offset, offset + pageSize - 1);
+    if (error) throw error;
+    const page = data || [];
+    allRows.push(...page);
+    if (page.length < pageSize) break;
+    offset += pageSize;
+  }
+  return allRows;
+}
+
+let adminAssignmentStatusDatasetCache = {
+  assignments: null,
+  attempts: null
+};
+let adminAssignmentStatusVisibleLimit = 50;
+let adminAssignmentStatusSearchTimer = null;
+let adminAssignmentStatusStudentsLoaded = false;
+
+function olympusInvalidateAssignmentStatusCache(kind = "both") {
+  if (kind === "assignments" || kind === "both") {
+    adminAssignmentStatusDatasetCache.assignments = null;
+  }
+  if (kind === "attempts" || kind === "both") {
+    adminAssignmentStatusDatasetCache.attempts = null;
+  }
+}
+
 let assignmentStatusLoadRequest = 0;
 
 
@@ -143288,7 +143336,8 @@ window.adminAssignmentStatusState =
 
 window.loadAssignmentStatus =
   async function loadAssignmentStatus(
-    forceRefresh = false
+    forceRefresh = false,
+    appendMore = false
   ) {
 
     // ========================================================
@@ -143315,6 +143364,31 @@ window.loadAssignmentStatus =
       return;
     }
 
+    const previousStatusScrollTop = appendMore ? listEl.scrollTop : 0;
+    if (appendMore) {
+      adminAssignmentStatusVisibleLimit += 50;
+    } else {
+      adminAssignmentStatusVisibleLimit = 50;
+      window.__olympusStatusHasMore = false;
+    }
+
+    // Load another batch automatically when the admin reaches the end.
+    if (!listEl.dataset.olympusStatusPagingBound) {
+      listEl.dataset.olympusStatusPagingBound = "1";
+      listEl.addEventListener("scroll", () => {
+        const nearBottom = listEl.scrollTop + listEl.clientHeight >= listEl.scrollHeight - 90;
+        if (
+          nearBottom &&
+          window.__olympusStatusHasMore &&
+          !window.__olympusStatusAutoLoading
+        ) {
+          window.__olympusStatusAutoLoading = true;
+          window.loadAssignmentStatus(false, true)
+            .catch(error => console.error("Assignment status load-more failed:", error))
+            .finally(() => { window.__olympusStatusAutoLoading = false; });
+        }
+      }, { passive: true });
+    }
 
     // ========================================================
     // ADMIN ONLY
@@ -143356,16 +143430,16 @@ window.loadAssignmentStatus =
         "assignmentStatusStudentFilter"
       );
 
-      await populateAssignmentStatusStudentFilter();
+      // Refresh the student dropdown on first load and explicit refresh,
+      // but do not re-query profiles for every search/filter or Load More.
+      if (!appendMore && (!adminAssignmentStatusStudentsLoaded || forceRefresh)) {
+        await populateAssignmentStatusStudentFilter();
+        adminAssignmentStatusStudentsLoaded = true;
+      }
 
-if (
-  thisLoadRequest !==
-  assignmentStatusLoadRequest
-) {
-
-  return;
-
-}
+      if (thisLoadRequest !== assignmentStatusLoadRequest) {
+        return;
+      }
 
 
     // ========================================================
@@ -143428,37 +143502,83 @@ if (
     // LOADING STATE
     // ========================================================
 
-    listEl.innerHTML =
-      '<div class="loading">Loading assignment status...</div>';
+    if (!appendMore) {
+      listEl.innerHTML =
+        '<div class="loading">Loading assignment status...</div>';
+    }
 
 
     try {
 
       // ======================================================
-      // LOAD ASSIGNMENTS
+      // ======================================================
+      // LOAD COMPLETE ASSIGNMENT + ATTEMPT DATASET IN PAGES
+      // Cached for Load More; forceRefresh re-queries Supabase
+      // so search/filter actions see records beyond rendered rows.
       // ======================================================
 
-      const {
-        data: assignments,
-        error: assignmentError
-      } = await supabase
+      let assignments;
+      let attempts;
 
-        .from("assignments")
-
-        .select("*")
-
-        .order(
-          "created_at",
-          {
-            ascending: false
-          }
+      if (
+        !forceRefresh &&
+        Array.isArray(adminAssignmentStatusDatasetCache.assignments) &&
+        Array.isArray(adminAssignmentStatusDatasetCache.attempts)
+      ) {
+        assignments = adminAssignmentStatusDatasetCache.assignments;
+        attempts = adminAssignmentStatusDatasetCache.attempts;
+      } else {
+        assignments = await olympusFetchAllSupabasePages(
+          () => supabase
+            .from("assignments")
+            .select("*")
+            .order("created_at", { ascending: false })
+            .order("id", { ascending: false }),
+          500
         );
 
+        if (thisLoadRequest !== assignmentStatusLoadRequest) return;
 
-      if (assignmentError) {
-        throw assignmentError;
+        attempts = await olympusFetchAllSupabasePages(
+          () => supabase
+            .from("attempts")
+            .select("*")
+            .order("id", { ascending: false }),
+          500
+        );
+
+        if (thisLoadRequest !== assignmentStatusLoadRequest) return;
+
+        adminAssignmentStatusDatasetCache = {
+          assignments,
+          attempts
+        };
       }
 
+      // Build a one-time assignment/student index so creating the
+      // complete status dataset does not rescan every attempt for
+      // every student-assignment row (linear indexing, then local sort).
+      const attemptsByAssignmentStudent = new Map();
+      (attempts || []).forEach(attempt => {
+        const assignmentKey = String(attempt.assignment_id);
+        const studentKey = String(attempt.student_id);
+        let byStudent = attemptsByAssignmentStudent.get(assignmentKey);
+        if (!byStudent) {
+          byStudent = new Map();
+          attemptsByAssignmentStudent.set(assignmentKey, byStudent);
+        }
+        const bucket = byStudent.get(studentKey) || [];
+        bucket.push(attempt);
+        byStudent.set(studentKey, bucket);
+      });
+      for (const byStudent of attemptsByAssignmentStudent.values()) {
+        for (const bucket of byStudent.values()) {
+          bucket.sort((a, b) =>
+            new Date(b.submitted_at || 0).getTime() -
+            new Date(a.submitted_at || 0).getTime()
+          );
+        }
+      }
 
       // ======================================================
       // ABORT OLD REQUEST
@@ -143468,46 +143588,10 @@ if (
         thisLoadRequest !==
         assignmentStatusLoadRequest
       ) {
-
         return;
-
       }
 
 
-      // ======================================================
-      // LOAD ALL ATTEMPTS
-      // ======================================================
-
-      const {
-        data: attempts,
-        error: attemptsError
-      } = await supabase
-
-        .from("attempts")
-
-        .select("*");
-
-
-      if (attemptsError) {
-        throw attemptsError;
-      }
-
-
-      // ======================================================
-      // ABORT OLD REQUEST
-      // ======================================================
-
-      if (
-        thisLoadRequest !==
-        assignmentStatusLoadRequest
-      ) {
-
-        return;
-
-      }
-
-
-      // ======================================================
       // RESOLVE STUDENT IDS
       // ======================================================
 
@@ -143635,45 +143719,9 @@ if (
               // ==================================================
 
               const studentAttempts =
-                (attempts || [])
-                  .filter(
-                    attempt =>
-
-                      Number(
-                        attempt.assignment_id
-                      ) ===
-                      Number(
-                        assignment.id
-                      )
-
-                      &&
-
-                      String(
-                        attempt.student_id
-                      ) ===
-                      String(
-                        studentId
-                      )
-                  )
-                  .sort(
-                    (a, b) => {
-
-                      const bTime =
-                        new Date(
-                          b.submitted_at || 0
-                        ).getTime();
-
-
-                      const aTime =
-                        new Date(
-                          a.submitted_at || 0
-                        ).getTime();
-
-
-                      return bTime - aTime;
-
-                    }
-                  );
+                attemptsByAssignmentStudent
+                  .get(String(assignment.id))
+                  ?.get(String(studentId)) || [];
 
 
               // ==================================================
@@ -145127,6 +145175,7 @@ if (
         filteredRows.length === 0
       ) {
 
+        window.__olympusStatusHasMore = false;
         listEl.innerHTML = `
           <div class="card">
             <p>
@@ -145182,8 +145231,22 @@ filteredRows.sort(
 );
 
 
+// A search or an explicit status/grade/student filter must reveal every
+// matching result immediately. The unfiltered overview remains 50-row paged.
+const showAllFilteredStatusRows = !!searchText ||
+  selectedFilter !== "all" ||
+  selectedGrade !== "all" ||
+  selectedStudent !== "all";
+const statusRenderLimit = showAllFilteredStatusRows
+  ? filteredRows.length
+  : adminAssignmentStatusVisibleLimit;
+const statusVisibleRows = filteredRows.slice(0, statusRenderLimit);
+
+window.__olympusStatusHasMore =
+  filteredRows.length > statusVisibleRows.length;
+
 listEl.innerHTML =
-  filteredRows
+  statusVisibleRows
     .map(
             row => {
 
@@ -145201,6 +145264,8 @@ listEl.innerHTML =
                   class="card assignment-status-row"
                   data-assignment-id="${row.assignmentId}"
                   data-student-id="${row.studentId}"
+                  data-status="${row.status}"
+                  data-latest-attempt-id="${row.latestAttemptId || ""}"
                   role="button"
                   tabindex="0"
                   title="Click to open this student's latest submission in Check HW"
@@ -145346,6 +145411,25 @@ listEl.innerHTML =
             }
           )
           .join("");
+
+      if (filteredRows.length > statusVisibleRows.length) {
+        const pager = document.createElement("div");
+        pager.id = "olympusAssignmentStatusPager";
+        pager.style.cssText = "display:flex;justify-content:center;padding:12px 4px 6px;";
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = `⬇ Load 50 More (${statusVisibleRows.length} of ${filteredRows.length})`;
+        button.style.cssText = "padding:10px 18px;border-radius:9px;border:1px solid rgba(255,215,0,.35);background:linear-gradient(135deg,#26305a,#1b2140);color:#ffe873;font-weight:800;cursor:pointer;";
+        button.addEventListener("click", () => window.loadAssignmentStatus(false, true));
+        pager.appendChild(button);
+        listEl.appendChild(pager);
+      }
+
+      if (appendMore) {
+        requestAnimationFrame(() => {
+          listEl.scrollTop = previousStatusScrollTop;
+        });
+      }
 
 
     } catch (error) {
@@ -145632,7 +145716,7 @@ document
       // REFRESH RESULTS
       // ======================================================
 
-      await loadAssignmentStatus();
+      await loadAssignmentStatus(false);
 
 
       // ======================================================
@@ -145738,7 +145822,7 @@ document
       // Fresh render
       // --------------------------------------------------------
 
-      await loadAssignmentStatus(true);
+      await loadAssignmentStatus(false);
 
     }
   );
@@ -145752,7 +145836,7 @@ document
   .getElementById("assignmentStatusSearch")
   ?.addEventListener(
     "input",
-    async event => {
+    event => {
 
       // --------------------------------------------------------
       // Make sure central state exists
@@ -145793,7 +145877,12 @@ document
       // Refresh using the SAME state
       // --------------------------------------------------------
 
-      await loadAssignmentStatus(true);
+      clearTimeout(adminAssignmentStatusSearchTimer);
+      adminAssignmentStatusSearchTimer = setTimeout(() => {
+        loadAssignmentStatus(false).catch(error =>
+          console.error("Assignment status search failed:", error)
+        );
+      }, 350);
 
     }
   );
@@ -145857,7 +145946,7 @@ document
       // Force a fresh Assignment Status render
       // --------------------------------------------------------
 
-      await loadAssignmentStatus(true);
+      await loadAssignmentStatus(false);
 
     }
   );
@@ -145914,11 +146003,11 @@ document
 
 const selectedAdminStatus =
   window.adminAssignmentStatusState?.status;
-
+const clickedRowStatus = card.dataset.status || selectedAdminStatus;
 
 if (
-  selectedAdminStatus === "due" ||
-  selectedAdminStatus === "overdue"
+  clickedRowStatus === "due" ||
+  clickedRowStatus === "overdue"
 ) {
 
   // ----------------------------------------------------------
@@ -146151,7 +146240,11 @@ if (
         // 3. LOAD ATTEMPTS
         // ======================================================
 
-        await loadAttempts();
+        await loadAttempts(
+          attempts && attempts.length > 0
+            ? { attemptId: attempts[0].id }
+            : {}
+        );
 
 
         // ======================================================
@@ -148433,6 +148526,8 @@ async function deleteAssignmentFromDB(assignmentId) {
       .eq("id", assignmentId);
 
     if (error) throw error;
+
+    olympusInvalidateAssignmentStatusCache("both");
 
     showStatus("🗑 Assignment deleted successfully", "success");
        showJoinBanner(
@@ -164122,6 +164217,8 @@ if (editingAssignmentId) {
 
 if (error) throw error;
 
+olympusInvalidateAssignmentStatusCache("assignments");
+
 if (editingAssignmentId) {
   showJoinBanner(
     "📚 Assignment updated successfully",
@@ -167137,6 +167234,8 @@ function startAttemptsBadgeRealtime() {
             payload.new
           );
 
+          olympusInvalidateAssignmentStatusCache("attempts");
+
 
           // ----------------------------------------------------
           // Update Check HW badge
@@ -167186,6 +167285,8 @@ function startAttemptsBadgeRealtime() {
             "🗑 ATTEMPT DELETED — refreshing Check HW:",
             payload.old
           );
+
+          olympusInvalidateAssignmentStatusCache("attempts");
 
 
           // ----------------------------------------------------
@@ -167247,6 +167348,8 @@ function startAttemptsBadgeRealtime() {
             payload.old
           );
 
+          olympusInvalidateAssignmentStatusCache("both");
+
 
           // ----------------------------------------------------
           // Update Check HW badge
@@ -167292,32 +167395,133 @@ function startAttemptsBadgeRealtime() {
 
 
     // ============================================
-    // ATTEMPTS (ADMIN)
+    // ATTEMPTS (ADMIN) — ISOLATED SERVER PAGING
     // ============================================
-    async function loadAttempts() {
-      if (currentProfile.role !== 'admin') return;
+    async function loadAttempts(options = {}) {
+      if (currentProfile?.role !== 'admin') return;
 
       const attemptsList = document.getElementById('attemptsList');
-      
-      attemptsList.innerHTML = '<div class="loading">Loading attempts...</div>';
+      if (!attemptsList) return;
+
+      const opts = options && typeof options === "object" ? options : {};
+      const appendPage = !!opts.append;
+      const targetAttemptId = opts.attemptId ? String(opts.attemptId) : "";
+      const searchBox = document.getElementById("attemptSearchBox");
+      const searchTerm = targetAttemptId
+        ? ""
+        : String(opts.searchTerm !== undefined
+            ? opts.searchTerm
+            : (appendPage ? adminAttemptsLazyState.searchTerm : (searchBox?.value || "")))
+          .trim();
+
+      if (appendPage && (adminAttemptsLazyState.loading || !adminAttemptsLazyState.hasMore)) return;
+
+      const requestId = ++adminAttemptsLazyState.requestId;
+      adminAttemptsLazyState.loading = true;
+
+      if (!appendPage) {
+        adminAttemptsLazyState.offset = 0;
+        adminAttemptsLazyState.searchTerm = searchTerm;
+        adminAttemptsLazyState.hasMore = false;
+        attemptsList.innerHTML = '<div class="loading">Loading attempts...</div>';
+      } else {
+        attemptsList.querySelector("#olympusAttemptsPager")?.remove();
+      }
+
+      // Automatic next-page loading when the admin scrolls near the bottom.
+      if (!attemptsList.dataset.olympusAttemptsPagingBound) {
+        attemptsList.dataset.olympusAttemptsPagingBound = "1";
+        attemptsList.addEventListener("scroll", () => {
+          const nearBottom = attemptsList.scrollTop + attemptsList.clientHeight >= attemptsList.scrollHeight - 100;
+          if (nearBottom && adminAttemptsLazyState.hasMore && !adminAttemptsLazyState.loading) {
+            loadAttempts({ append: true }).catch(error =>
+              console.error("Attempt auto-load failed:", error)
+            );
+          }
+        }, { passive: true });
+      }
 
       try {
-        const { data: attempts, error } = await supabase
-          .from('attempts')
-          .select(`*, assignments (title), profiles (username)`)
-          .order('id', { ascending: false })
-          .limit(100);
-        if (error) throw error;
+        let attempts = [];
+        const attemptSelect = "*, assignments (title), profiles (username)";
 
-        
+        if (targetAttemptId) {
+          const { data, error } = await supabase
+            .from("attempts")
+            .select(attemptSelect)
+            .eq("id", targetAttemptId)
+            .maybeSingle();
+          if (error) throw error;
+          attempts = data ? [data] : [];
+          adminAttemptsLazyState.hasMore = false;
+          adminAttemptsLazyState.offset = attempts.length;
+          adminAttemptsLazyState.searchTerm = "";
+        } else if (searchTerm) {
+          // Search profiles first, then fetch every attempt for all matching students.
+          const matchingProfiles = await olympusFetchAllSupabasePages(
+            () => supabase
+              .from("profiles")
+              .select("id, username")
+              .ilike("username", `%${searchTerm}%`)
+              .order("username", { ascending: true }),
+            500
+          );
+          if (requestId !== adminAttemptsLazyState.requestId) return;
+          const studentIds = matchingProfiles.map(row => row.id).filter(Boolean);
+          const chunks = [];
+          for (let i = 0; i < studentIds.length; i += 100) chunks.push(studentIds.slice(i, i + 100));
+          for (const idChunk of chunks) {
+            const found = await olympusFetchAllSupabasePages(
+              () => supabase
+                .from("attempts")
+                .select(attemptSelect)
+                .in("student_id", idChunk)
+                .order("id", { ascending: false }),
+              100
+            );
+            attempts.push(...found);
+            if (requestId !== adminAttemptsLazyState.requestId) return;
+          }
+          const unique = new Map();
+          attempts.forEach(row => unique.set(String(row.id), row));
+          attempts = Array.from(unique.values()).sort((a, b) => {
+            const aTime = new Date(a.submitted_at || 0).getTime();
+            const bTime = new Date(b.submitted_at || 0).getTime();
+            return (bTime - aTime) || String(b.id).localeCompare(String(a.id), undefined, { numeric: true });
+          });
+          adminAttemptsLazyState.offset = attempts.length;
+          adminAttemptsLazyState.hasMore = false;
+        } else {
+          const from = appendPage ? adminAttemptsLazyState.offset : 0;
+          const { data, error } = await supabase
+            .from("attempts")
+            .select(attemptSelect)
+            .order("id", { ascending: false })
+            .range(from, from + adminAttemptsLazyState.pageSize - 1);
+          if (error) throw error;
+          attempts = data || [];
+          adminAttemptsLazyState.offset = from + attempts.length;
+          adminAttemptsLazyState.hasMore = attempts.length === adminAttemptsLazyState.pageSize;
+        }
+
+        if (requestId !== adminAttemptsLazyState.requestId) return;
 
         if (!attempts || attempts.length === 0) {
-          attemptsList.innerHTML = '<div class="card"><p>No attempts yet.</p></div>';
+          if (!appendPage) {
+            attemptsList.innerHTML = searchTerm
+              ? '<div class="card"><p>No attempts found for this student.</p></div>'
+              : '<div class="card"><p>No attempts yet.</p></div>';
+          } else {
+            const note = document.createElement("div");
+            note.className = "card";
+            note.textContent = "No more attempts to load.";
+            attemptsList.appendChild(note);
+          }
+          adminAttemptsLazyState.hasMore = false;
           return;
         }
-        
 
-       attemptsList.innerHTML = attempts.map(attempt => {
+       const attemptsHtml = attempts.map(attempt => {
 
   // 🎯 CALCULATE CORRECT PUZZLES
   const stats = getCorrectPuzzleStats(attempt.bulk_answers || []);
@@ -167663,9 +167867,34 @@ function startAttemptsBadgeRealtime() {
 `;
 }).join('');
 
+        if (appendPage) {
+          attemptsList.insertAdjacentHTML("beforeend", attemptsHtml);
+        } else {
+          attemptsList.innerHTML = attemptsHtml;
+        }
+
+        attemptsList.querySelector("#olympusAttemptsPager")?.remove();
+        if (adminAttemptsLazyState.hasMore) {
+          const pager = document.createElement("div");
+          pager.id = "olympusAttemptsPager";
+          pager.style.cssText = "display:flex;justify-content:center;padding:12px 4px 18px;";
+          const button = document.createElement("button");
+          button.type = "button";
+          button.textContent = `⬇ Load 100 More Attempts (${adminAttemptsLazyState.offset} loaded)`;
+          button.style.cssText = "padding:10px 20px;border-radius:9px;border:1px solid rgba(255,215,0,.35);background:linear-gradient(135deg,#26305a,#1b2140);color:#ffe873;font-weight:800;cursor:pointer;";
+          button.addEventListener("click", () => loadAttempts({ append: true }));
+          pager.appendChild(button);
+          attemptsList.appendChild(pager);
+        }
+
       } catch (error) {
+        if (requestId !== adminAttemptsLazyState.requestId) return;
         console.error('Error loading attempts:', error);
         attemptsList.innerHTML = '<div class="card"><p style="color: #ff4757;">Error loading attempts</p></div>';
+      } finally {
+        if (requestId === adminAttemptsLazyState.requestId) {
+          adminAttemptsLazyState.loading = false;
+        }
       }
     }
 
@@ -171549,7 +171778,11 @@ autoMarksGlobalButton.onclick =
           "success"
         );
 
+        olympusInvalidateAssignmentStatusCache("attempts");
         loadAttempts(); // refresh list
+        if (document.getElementById("assignmentStatus-section")?.classList.contains("active")) {
+          await loadAssignmentStatus(true);
+        }
 
       } catch (err) {
         console.error(err);
@@ -171648,6 +171881,10 @@ window.setLetterGrade = async function(
       "success"
     );
 
+    olympusInvalidateAssignmentStatusCache("attempts");
+    if (document.getElementById("assignmentStatus-section")?.classList.contains("active")) {
+      await loadAssignmentStatus(true);
+    }
 
     // --------------------------------------------------------
     // Refresh attempts
@@ -184042,117 +184279,242 @@ mpArchiveSaved = true
 
 
 
-async function mpLoadArchive() {
+// ============================================================
+// 🗃️ LIVE MATCH ARCHIVE — PAGED GRID + COMPLETE REMOTE SEARCH
+// Initial view preserves original range(0, 50) (51 rows). Load More: next 50.
+// Search: queries every matching Supabase page, independent
+// of the currently rendered page count.
+// ============================================================
+let mpArchiveLazyState = {
+  firstPageSize: 51, // preserve the original inclusive range(0, 50)
+  pageSize: 50,
+  offset: 0,
+  hasMore: false,
+  loading: false,
+  searchTerm: "",
+  requestId: 0,
+  renderedIds: new Set(),
+  searchMode: false
+};
 
-  // ==========================================
-  // ⏳ SHOW LOADING SCREEN
-  // ==========================================
+function mpArchiveEnsurePager() {
+  const grid = document.getElementById("mpArchiveGrid");
+  if (!grid) return null;
+  let wrap = document.getElementById("mpArchiveLazyPager");
+  if (!wrap) {
+    wrap = document.createElement("div");
+    wrap.id = "mpArchiveLazyPager";
+    wrap.style.cssText = "width:100%;display:flex;flex-direction:column;align-items:center;gap:8px;padding:14px 0 8px;box-sizing:border-box;";
+    grid.insertAdjacentElement("afterend", wrap);
+  }
+  if (!wrap.dataset.olympusAutoLoadBound && "IntersectionObserver" in window) {
+    wrap.dataset.olympusAutoLoadBound = "1";
+    mpArchiveLazyState.autoObserver = new IntersectionObserver(entries => {
+      if (!entries.some(entry => entry.isIntersecting)) return;
+      const panel = document.getElementById("mpArchivePanel");
+      if (!panel || !panel.getClientRects().length) return;
+      if (mpArchiveLazyState.loading || !mpArchiveLazyState.hasMore || mpArchiveLazyState.searchMode) return;
+      mpLoadArchive({ append: true }).catch(error => console.error("Live Match archive auto-load failed:", error));
+    }, { root: null, rootMargin: "280px 0px" });
+    mpArchiveLazyState.autoObserver.observe(wrap);
+  }
+  return wrap;
+}
 
-  showActionLoading(
-    "Loading All Games...",
-    "Fetching archived games and preparing the boards..."
-  );
-
-  // Give the browser one rendering opportunity
-  // so the loading overlay is visible before
-  // the actual archive-loading work begins.
-  await new Promise(resolve => requestAnimationFrame(resolve));
-
-  try {
-
-    console.log("Loading archive...");
-
-    const grid = document.getElementById('mpArchiveGrid');
-
-    grid.innerHTML = 'Loading...';
-
-    const { data, error } = await supabase
-      .from('live_match_archive')
-      .select('*')
-      .order('ended_at', { ascending: false })
-      .range(0, 50); // 🔥 fetch up to 10,000 rows
-
-    if (error || !data) {
-      grid.innerHTML = "Failed to load";
-      console.error(error);
-      return;
-    }
-
-    grid.innerHTML = '';
-
-    data.forEach(g => {
-
-      const card = document.createElement('div');
-      card.className = 'mp-archive-card';
-
-      const boardDiv = document.createElement('div');
-      boardDiv.style.height = '120px';
-
-      const names = document.createElement('div');
-      names.className = 'mp-archive-names';
-      names.textContent =
-        `${g.white_name || 'White'} vs ${g.black_name || 'Black'}`;
-
-      // 🏆 WINNER
-      const winnerDiv = document.createElement('div');
-      winnerDiv.className = 'mp-archive-winner';
-
-      if (g.winner === 'draw') {
-
-        winnerDiv.textContent = 'Draw';
-        winnerDiv.classList.add('draw');
-
-      } else if (g.winner === 'w') {
-
-        winnerDiv.textContent =
-          `Winner: ${g.white_name || 'White'}`;
-
-        winnerDiv.classList.add('white-win');
-
-      } else if (g.winner === 'b') {
-
-        winnerDiv.textContent =
-          `Winner: ${g.black_name || 'Black'}`;
-
-        winnerDiv.classList.add('black-win');
-      }
-
-      // 📅 DATE
-      const dateDiv = document.createElement('div');
-      dateDiv.className = 'mp-archive-date';
-      dateDiv.textContent = formatLiveArchiveDate(g.ended_at);
-
-      // APPEND
-      card.appendChild(boardDiv);
-      card.appendChild(names);
-      card.appendChild(winnerDiv);
-      card.appendChild(dateDiv);
-
-      grid.appendChild(card);
-
-      // MINI BOARD
-      Chessboard(boardDiv, {
-        position: g.final_fen,
-        draggable: false,
-        pieceTheme: getPieceThemePath(currentPieceTheme)
-      });
-
-      // CLICK → REPLAY
-      card.onclick = () => mpOpenReplay(g);
-
-    });
-
-  } finally {
-
-    // ==========================================
-    // ✅ ARCHIVE LOADING COMPLETELY FINISHED
-    // ==========================================
-
-    hideActionLoading();
-
+function mpArchiveSetPager(message = "", showButton = false) {
+  const wrap = mpArchiveEnsurePager();
+  if (!wrap) return;
+  wrap.innerHTML = "";
+  if (message) {
+    const note = document.createElement("div");
+    note.textContent = message;
+    note.style.cssText = "font-size:12px;color:#aeb6d4;text-align:center;padding:3px 8px;";
+    wrap.appendChild(note);
+  }
+  if (showButton) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.id = "mpArchiveLoadMoreBtn";
+    button.textContent = "⬇ Load 50 More Games";
+    button.style.cssText = "padding:10px 22px;border-radius:9px;border:1px solid rgba(255,215,0,.35);background:linear-gradient(135deg,#26305a,#1b2140);color:#ffe873;font-weight:800;cursor:pointer;";
+    button.addEventListener("click", () => mpLoadArchive({ append: true }));
+    wrap.appendChild(button);
   }
 }
 
+function mpArchiveRenderGame(g) {
+  const grid = document.getElementById("mpArchiveGrid");
+  if (!grid || !g) return;
+  const id = String(g.id ?? `${g.ended_at || ""}-${g.white_name || ""}-${g.black_name || ""}`);
+  if (mpArchiveLazyState.renderedIds.has(id)) return;
+  mpArchiveLazyState.renderedIds.add(id);
+
+  const card = document.createElement("div");
+  card.className = "mp-archive-card";
+  card.dataset.mpArchiveId = id;
+
+  const boardDiv = document.createElement("div");
+  boardDiv.style.height = "120px";
+
+  const names = document.createElement("div");
+  names.className = "mp-archive-names";
+  names.textContent = `${g.white_name || "White"} vs ${g.black_name || "Black"}`;
+
+  const winnerDiv = document.createElement("div");
+  winnerDiv.className = "mp-archive-winner";
+  if (g.winner === "draw") {
+    winnerDiv.textContent = "Draw";
+    winnerDiv.classList.add("draw");
+  } else if (g.winner === "w") {
+    winnerDiv.textContent = `Winner: ${g.white_name || "White"}`;
+    winnerDiv.classList.add("white-win");
+  } else if (g.winner === "b") {
+    winnerDiv.textContent = `Winner: ${g.black_name || "Black"}`;
+    winnerDiv.classList.add("black-win");
+  } else {
+    winnerDiv.textContent = "Result unavailable";
+  }
+
+  const dateDiv = document.createElement("div");
+  dateDiv.className = "mp-archive-date";
+  dateDiv.textContent = g.ended_at ? formatLiveArchiveDate(g.ended_at) : "Date unavailable";
+
+  card.append(boardDiv, names, winnerDiv, dateDiv);
+  card.addEventListener("click", () => mpOpenReplay(g));
+  grid.appendChild(card);
+
+  try {
+    Chessboard(boardDiv, {
+      position: g.final_fen || "start",
+      draggable: false,
+      pieceTheme: getPieceThemePath(currentPieceTheme)
+    });
+  } catch (error) {
+    console.warn("Live Match archive mini-board could not render:", error);
+  }
+}
+
+async function mpArchiveFetchAllMatches(column, term, requestId) {
+  const rows = [];
+  let offset = 0;
+  const size = 500;
+  while (true) {
+    if (requestId !== mpArchiveLazyState.requestId) return rows;
+    const { data, error } = await supabase
+      .from("live_match_archive")
+      .select("*")
+      .ilike(column, `%${term}%`)
+      .order("ended_at", { ascending: false })
+      .order("id", { ascending: false })
+      .range(offset, offset + size - 1);
+    if (error) throw error;
+    const page = data || [];
+    rows.push(...page);
+    if (page.length < size) break;
+    offset += size;
+  }
+  return rows;
+}
+
+async function mpLoadArchive(options = {}) {
+  const grid = document.getElementById("mpArchiveGrid");
+  const append = !!options.append;
+  if (!grid || (append && mpArchiveLazyState.loading)) return;
+
+  const searchInput = document.getElementById("mpArchiveSearch");
+  const term = String(
+    options.searchTerm !== undefined
+      ? options.searchTerm
+      : (options.append ? mpArchiveLazyState.searchTerm : (searchInput?.value || ""))
+  ).trim();
+
+  if (append) {
+    if (!mpArchiveLazyState.hasMore || mpArchiveLazyState.searchMode) return;
+  } else {
+    mpArchiveLazyState.requestId += 1;
+    mpArchiveLazyState.offset = 0;
+    mpArchiveLazyState.hasMore = false;
+    mpArchiveLazyState.searchTerm = term;
+    mpArchiveLazyState.searchMode = !!term;
+    mpArchiveLazyState.renderedIds = new Set();
+    grid.innerHTML = "";
+  }
+
+  const requestId = mpArchiveLazyState.requestId;
+  mpArchiveLazyState.loading = true;
+
+  try {
+    if (term && !append) {
+      mpArchiveSetPager(`Searching all archived games for “${term}”…`);
+      const [whiteRows, blackRows] = await Promise.all([
+        mpArchiveFetchAllMatches("white_name", term, requestId),
+        mpArchiveFetchAllMatches("black_name", term, requestId)
+      ]);
+      if (requestId !== mpArchiveLazyState.requestId) return;
+
+      const unique = new Map();
+      [...whiteRows, ...blackRows].forEach(row => {
+        unique.set(String(row.id ?? `${row.ended_at}-${row.white_name}-${row.black_name}`), row);
+      });
+      const matches = Array.from(unique.values()).sort((a, b) =>
+        (String(b.ended_at || "").localeCompare(String(a.ended_at || ""))) ||
+        String(b.id || "").localeCompare(String(a.id || ""), undefined, { numeric: true })
+      );
+
+      if (!matches.length) {
+        grid.innerHTML = '<div class="card" style="grid-column:1/-1;text-align:center;">No archived games match this player.</div>';
+        mpArchiveSetPager("Search completed · 0 matches");
+        return;
+      }
+
+      // Render in small frames so large player histories do not lock the UI.
+      for (let i = 0; i < matches.length; i += 20) {
+        if (requestId !== mpArchiveLazyState.requestId) return;
+        matches.slice(i, i + 20).forEach(mpArchiveRenderGame);
+        mpArchiveSetPager(`Found ${matches.length} matching games · Displaying ${Math.min(i + 20, matches.length)} of ${matches.length}`);
+        await new Promise(resolve => requestAnimationFrame(resolve));
+      }
+      mpArchiveSetPager(`Search completed · ${matches.length} matching games`);
+      mpArchiveLazyState.hasMore = false;
+      return;
+    }
+
+    if (!append) {
+      mpArchiveSetPager("Loading the latest archive page…");
+    } else {
+      mpArchiveSetPager("Loading the next 50 games…");
+    }
+
+    const offset = append ? mpArchiveLazyState.offset : 0;
+    const batchSize = append ? mpArchiveLazyState.pageSize : mpArchiveLazyState.firstPageSize;
+    const { data, error } = await supabase
+      .from("live_match_archive")
+      .select("*")
+      .order("ended_at", { ascending: false })
+      .order("id", { ascending: false })
+      .range(offset, offset + batchSize - 1);
+    if (error) throw error;
+    if (requestId !== mpArchiveLazyState.requestId) return;
+
+    const page = data || [];
+    page.forEach(mpArchiveRenderGame);
+    mpArchiveLazyState.offset = offset + page.length;
+    mpArchiveLazyState.hasMore = page.length === batchSize;
+    mpArchiveSetPager(
+      `Showing ${mpArchiveLazyState.offset} archived games${mpArchiveLazyState.hasMore ? "" : " · All games loaded"}`,
+      mpArchiveLazyState.hasMore
+    );
+    if (!page.length && !append) {
+      grid.innerHTML = '<div class="card" style="grid-column:1/-1;text-align:center;">No archived games yet.</div>';
+    }
+  } catch (error) {
+    console.error("Live Match archive load/search failed:", error);
+    mpArchiveSetPager("Could not load archived games. Check the console and try again.");
+    if (!grid.children.length) grid.innerHTML = '<div class="card" style="grid-column:1/-1;color:#ff7777;">Failed to load archived games.</div>';
+  } finally {
+    if (requestId === mpArchiveLazyState.requestId) mpArchiveLazyState.loading = false;
+  }
+}
 
 
 async function mpHardResetRoom(newSide = null, keepTime = false) {
@@ -211663,105 +212025,229 @@ function formatVsGameDate(dateString) {
   });
 }
 
-async function loadVsBotHistory() {
+// ============================================================
+// 🤖 OLYMPUS AI / VS-BOT GAME HISTORY — 50-GAME PAGES
+// Search always queries all Supabase matches, not only rendered cards.
+// ============================================================
+let vsHistoryLazyState = {
+  firstPageSize: 51, // preserve the original inclusive range(0, 50)
+  pageSize: 50,
+  offset: 0,
+  hasMore: false,
+  loading: false,
+  searchTerm: "",
+  requestId: 0,
+  renderedIds: new Set(),
+  searchMode: false
+};
 
-  // ==========================================
-  // ⏳ SHOW LOADING SCREEN
-  // ==========================================
+function vsHistoryEnsurePager() {
+  const grid = document.getElementById("vsHistoryGrid");
+  if (!grid) return null;
+  let wrap = document.getElementById("vsHistoryLazyPager");
+  if (!wrap) {
+    wrap = document.createElement("div");
+    wrap.id = "vsHistoryLazyPager";
+    wrap.style.cssText = "width:100%;display:flex;flex-direction:column;align-items:center;gap:8px;padding:14px 0 8px;box-sizing:border-box;";
+    grid.insertAdjacentElement("afterend", wrap);
+  }
+  if (!wrap.dataset.olympusAutoLoadBound && "IntersectionObserver" in window) {
+    wrap.dataset.olympusAutoLoadBound = "1";
+    vsHistoryLazyState.autoObserver = new IntersectionObserver(entries => {
+      if (!entries.some(entry => entry.isIntersecting)) return;
+      const panel = document.getElementById("vs-tab-history");
+      if (!panel || !panel.classList.contains("active") || !panel.getClientRects().length) return;
+      if (vsHistoryLazyState.loading || !vsHistoryLazyState.hasMore || vsHistoryLazyState.searchMode) return;
+      loadVsBotHistory({ append: true }).catch(error => console.error("VS Bot history auto-load failed:", error));
+    }, { root: null, rootMargin: "280px 0px" });
+    vsHistoryLazyState.autoObserver.observe(wrap);
+  }
+  return wrap;
+}
 
-  showActionLoading(
-    "Loading Game History...",
-    "Fetching your games and preparing the history..."
-  );
+function vsHistorySetPager(message = "", showButton = false) {
+  const wrap = vsHistoryEnsurePager();
+  if (!wrap) return;
+  wrap.innerHTML = "";
+  if (message) {
+    const note = document.createElement("div");
+    note.textContent = message;
+    note.style.cssText = "font-size:12px;color:#aeb6d4;text-align:center;padding:3px 8px;";
+    wrap.appendChild(note);
+  }
+  if (showButton) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = "⬇ Load 50 More Games";
+    button.style.cssText = "padding:10px 22px;border-radius:9px;border:1px solid rgba(255,215,0,.35);background:linear-gradient(135deg,#26305a,#1b2140);color:#ffe873;font-weight:800;cursor:pointer;";
+    button.addEventListener("click", () => loadVsBotHistory({ append: true }));
+    wrap.appendChild(button);
+  }
+}
 
-  // Give the browser one rendering opportunity
-  // so the loading overlay is visible before
-  // the actual history-loading work begins.
-  await new Promise(resolve => requestAnimationFrame(resolve));
+function vsHistoryRenderGame(game) {
+  const grid = document.getElementById("vsHistoryGrid");
+  if (!grid || !game) return;
+  const id = String(game.id);
+  if (vsHistoryLazyState.renderedIds.has(id)) return;
+  vsHistoryLazyState.renderedIds.add(id);
+
+  const replayChess = new Chess();
+  let finalFen = "start";
+  try {
+    if (game.pgn) {
+      replayChess.load_pgn(game.pgn);
+      finalFen = replayChess.fen();
+    }
+  } catch (error) {
+    console.warn("Could not parse archived bot PGN", game.id, error);
+  }
+
+  const card = document.createElement("div");
+  card.className = "vs-history-card";
+  card.dataset.vsHistoryGameId = id;
+  const mini = document.createElement("div");
+  mini.className = "vs-mini-board";
+  mini.id = `mini-${id}`;
+  card.appendChild(mini);
+
+  const meta = document.createElement("div");
+  meta.className = "vs-history-meta";
+  const player = document.createElement("div");
+  player.className = "vs-history-player";
+  player.textContent = `${game.student_name || "Player"} (${game.player_color === "white" ? "White" : "Black"})`;
+  const bot = document.createElement("div");
+  bot.className = "vs-history-bot";
+  bot.textContent = `vs ${game.bot_name || "Bot"} (${game.difficulty ?? "—"})`;
+  const result = document.createElement("div");
+  result.className = `vs-history-result ${String(game.result || "unknown").toLowerCase()}`;
+  result.textContent = String(game.result || "Unknown").toUpperCase();
+  const date = document.createElement("div");
+  date.className = "vs-history-date";
+  date.textContent = game.created_at ? formatVsGameDate(game.created_at) : "Date unavailable";
+  meta.append(player, bot, result, date);
+  card.appendChild(meta);
+  card.addEventListener("click", () => openVsReplay(game));
+  grid.appendChild(card);
 
   try {
+    Chessboard(mini, {
+      position: finalFen,
+      pieceTheme: getPieceThemePath(currentPieceTheme),
+      draggable: false,
+      showNotation: false
+    });
+  } catch (error) {
+    console.warn("Could not render archived bot mini-board", game.id, error);
+  }
+}
 
-    // ==========================================
-    // 📚 LOAD GAME HISTORY
-    // ==========================================
+async function vsHistoryFetchAllMatches(column, term, requestId) {
+  const rows = [];
+  let offset = 0;
+  const size = 500;
+  while (true) {
+    if (requestId !== vsHistoryLazyState.requestId) return rows;
+    const { data, error } = await supabase
+      .from("vs_bot_games")
+      .select("id, pgn, result, student_name, bot_name, difficulty, created_at, player_color")
+      .ilike(column, `%${term}%`)
+      .order("created_at", { ascending: false })
+      .order("id", { ascending: false })
+      .range(offset, offset + size - 1);
+    if (error) throw error;
+    const page = data || [];
+    rows.push(...page);
+    if (page.length < size) break;
+    offset += size;
+  }
+  return rows;
+}
 
+async function loadVsBotHistory(options = {}) {
+  const grid = document.getElementById("vsHistoryGrid");
+  const append = !!options.append;
+  if (!grid || (append && vsHistoryLazyState.loading)) return;
+  const searchInput = document.getElementById("vsHistorySearch");
+  const term = String(
+    options.searchTerm !== undefined
+      ? options.searchTerm
+      : (options.append ? vsHistoryLazyState.searchTerm : (searchInput?.value || ""))
+  ).trim();
+
+  if (append) {
+    if (!vsHistoryLazyState.hasMore || vsHistoryLazyState.searchMode) return;
+  } else {
+    vsHistoryLazyState.requestId += 1;
+    vsHistoryLazyState.offset = 0;
+    vsHistoryLazyState.hasMore = false;
+    vsHistoryLazyState.searchTerm = term;
+    vsHistoryLazyState.searchMode = !!term;
+    vsHistoryLazyState.renderedIds = new Set();
+    grid.innerHTML = "";
+  }
+
+  const requestId = vsHistoryLazyState.requestId;
+  vsHistoryLazyState.loading = true;
+  try {
+    if (term && !append) {
+      vsHistorySetPager(`Searching all archived bot games for “${term}”…`);
+      const [studentRows, botRows] = await Promise.all([
+        vsHistoryFetchAllMatches("student_name", term, requestId),
+        vsHistoryFetchAllMatches("bot_name", term, requestId)
+      ]);
+      if (requestId !== vsHistoryLazyState.requestId) return;
+      const unique = new Map();
+      [...studentRows, ...botRows].forEach(row => unique.set(String(row.id), row));
+      const matches = Array.from(unique.values()).sort((a, b) =>
+        (String(b.created_at || "").localeCompare(String(a.created_at || ""))) ||
+        String(b.id || "").localeCompare(String(a.id || ""), undefined, { numeric: true })
+      );
+      if (!matches.length) {
+        grid.innerHTML = '<div class="card" style="grid-column:1/-1;text-align:center;">No games match this player.</div>';
+        vsHistorySetPager("Search completed · 0 matches");
+        return;
+      }
+      for (let i = 0; i < matches.length; i += 20) {
+        if (requestId !== vsHistoryLazyState.requestId) return;
+        matches.slice(i, i + 20).forEach(vsHistoryRenderGame);
+        vsHistorySetPager(`Found ${matches.length} matching games · Displaying ${Math.min(i + 20, matches.length)} of ${matches.length}`);
+        await new Promise(resolve => requestAnimationFrame(resolve));
+      }
+      vsHistorySetPager(`Search completed · ${matches.length} matching games`);
+      vsHistoryLazyState.hasMore = false;
+      return;
+    }
+
+    vsHistorySetPager(append ? "Loading the next 50 games…" : "Loading the latest history page…");
+    const offset = append ? vsHistoryLazyState.offset : 0;
     const { data, error } = await supabase
       .from("vs_bot_games")
       .select("id, pgn, result, student_name, bot_name, difficulty, created_at, player_color")
       .order("created_at", { ascending: false })
-      .range(0, 50); // 🔥 REMOVE LIMIT, FETCH ALL
-
-    if (error) {
-      console.error(error);
-      return;
+      .order("id", { ascending: false })
+      .range(offset, offset + (append ? vsHistoryLazyState.pageSize : vsHistoryLazyState.firstPageSize) - 1);
+    if (error) throw error;
+    if (requestId !== vsHistoryLazyState.requestId) return;
+    const page = data || [];
+    page.forEach(vsHistoryRenderGame);
+    vsHistoryLazyState.offset = offset + page.length;
+    vsHistoryLazyState.hasMore = page.length === (append ? vsHistoryLazyState.pageSize : vsHistoryLazyState.firstPageSize);
+    vsHistorySetPager(
+      `Showing ${vsHistoryLazyState.offset} games${vsHistoryLazyState.hasMore ? "" : " · All games loaded"}`,
+      vsHistoryLazyState.hasMore
+    );
+    if (!page.length && !append) {
+      grid.innerHTML = '<div class="card" style="grid-column:1/-1;text-align:center;">No bot games recorded yet.</div>';
     }
-
-    const grid = document.getElementById("vsHistoryGrid");
-
-    grid.innerHTML = "";
-
-    data.forEach(game => {
-
-      // ♟️ Build final position from PGN
-      const replayChess = new Chess();
-
-      replayChess.load_pgn(game.pgn);
-
-      const finalFen = replayChess.fen();
-
-      const card = document.createElement("div");
-
-      card.className = "vs-history-card";
-
-      card.innerHTML = `
-        <div class="vs-mini-board" id="mini-${game.id}"></div>
-
-        <div class="vs-history-meta">
-
-          <div class="vs-history-player">
-            ${game.student_name}
-            (${game.player_color === "white" ? "White" : "Black"})
-          </div>
-
-          <div class="vs-history-bot">
-            vs ${game.bot_name} (${game.difficulty})
-          </div>
-
-          <div class="vs-history-result ${game.result}">
-            ${game.result.toUpperCase()}
-          </div>
-
-          <div class="vs-history-date">
-            ${formatVsGameDate(game.created_at)}
-          </div>
-
-        </div>
-      `;
-
-      card.onclick = () => openVsReplay(game);
-
-      grid.appendChild(card);
-
-      Chessboard(`mini-${game.id}`, {
-        position: finalFen,
-        pieceTheme: getPieceThemePath(currentPieceTheme),
-        draggable: false,
-        showNotation: false
-      });
-
-    });
-
+  } catch (error) {
+    console.error("VS Bot game history load/search failed:", error);
+    vsHistorySetPager("Could not load game history. Check the console and try again.");
+    if (!grid.children.length) grid.innerHTML = '<div class="card" style="grid-column:1/-1;color:#ff7777;">Failed to load game history.</div>';
   } finally {
-
-    // ==========================================
-    // ✅ HISTORY LOADING COMPLETELY FINISHED
-    // ==========================================
-
-    hideActionLoading();
-
+    if (requestId === vsHistoryLazyState.requestId) vsHistoryLazyState.loading = false;
   }
 }
-
 
 // ===============================
 // VS BOT HISTORY — ISOLATED MODULE
@@ -216555,56 +217041,31 @@ function resetVsSubTabs() {
 
 
 
-function filterVsHistory(searchText) {
-
-  const cards = document.querySelectorAll("#vsHistoryGrid > div");
-
-  searchText = searchText.toLowerCase();
-
-  cards.forEach(card => {
-
-    const cardText = card.innerText.toLowerCase();
-
-    if (cardText.includes(searchText)) {
-      card.style.display = "block";
-    } else {
-      card.style.display = "none";
+let vsHistorySearchTimer = null;
+document.getElementById("vsHistorySearch")?.addEventListener("input", function () {
+  const value = this.value || "";
+  clearTimeout(vsHistorySearchTimer);
+  vsHistorySearchTimer = setTimeout(() => {
+    const historyPanel = document.getElementById("vs-tab-history");
+    if (historyPanel && historyPanel.classList.contains("active")) {
+      loadVsBotHistory({ searchTerm: value });
     }
-
-  });
-}
-
-document.getElementById("vsHistorySearch")
-  .addEventListener("input", function () {
-    filterVsHistory(this.value);
-  });
+  }, 350);
+});
 
 
 
-function filterMpArchive(searchText) {
-
-  const cards = document.querySelectorAll("#mpArchivePanel .mp-archive-card");
-
-  searchText = searchText.toLowerCase();
-
-  cards.forEach(card => {
-
-    const text = card.innerText.toLowerCase();
-
-    if (text.includes(searchText)) {
-      card.style.display = "block";
-    } else {
-      card.style.display = "none";
+let mpArchiveSearchTimer = null;
+document.getElementById("mpArchiveSearch")?.addEventListener("input", function () {
+  const value = this.value || "";
+  clearTimeout(mpArchiveSearchTimer);
+  mpArchiveSearchTimer = setTimeout(() => {
+    const archivePanel = document.getElementById("mpArchivePanel");
+    if (archivePanel && archivePanel.style.display !== "none") {
+      mpLoadArchive({ searchTerm: value });
     }
-
-  });
-}
-
-
-document.getElementById("mpArchiveSearch")
-  .addEventListener("input", function () {
-    filterMpArchive(this.value);
-  });
+  }, 350);
+});
 
 
 
@@ -216623,33 +217084,17 @@ document.getElementById("studentSearch").addEventListener("input", function() {
 });
 
 
-document.addEventListener("DOMContentLoaded", () => {
-
-  const searchBox = document.getElementById("attemptSearchBox");
-  const attemptsList = document.getElementById("attemptsList");
-
-  if (!searchBox || !attemptsList) return;
-
-  searchBox.addEventListener("input", () => {
-
-    const term = searchBox.value.toLowerCase();
-    const cards = attemptsList.querySelectorAll(".card");
-
-    cards.forEach(card => {
-
-      const text = card.textContent.toLowerCase();
-
-      if (text.includes(term)) {
-        card.style.display = "";
-      } else {
-        card.style.display = "none";
-      }
-
-    });
-
+let adminAttemptSearchTimer = null;
+const adminAttemptSearchBox = document.getElementById("attemptSearchBox");
+if (adminAttemptSearchBox) {
+  adminAttemptSearchBox.addEventListener("input", () => {
+    const term = adminAttemptSearchBox.value || "";
+    clearTimeout(adminAttemptSearchTimer);
+    adminAttemptSearchTimer = setTimeout(() => {
+      loadAttempts({ searchTerm: term });
+    }, 350);
   });
-
-});
+}
 
 
 
