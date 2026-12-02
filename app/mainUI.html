@@ -184280,13 +184280,13 @@ mpArchiveSaved = true
 
 
 // ============================================================
-// 🗃️ LIVE MATCH ARCHIVE — PAGED GRID + COMPLETE REMOTE SEARCH
+// 🗃️ LIVE MATCH ARCHIVE — PAGED GRID + RESPONSIVE REMOTE SEARCH
 // Initial view preserves original range(0, 50) (51 rows). Load More: next 50.
-// Search: queries every matching Supabase page, independent
-// of the currently rendered page count.
+// Search queries all matching Supabase pages; rendering/mini-boards are
+// staged to keep typing and scrolling responsive.
 // ============================================================
 let mpArchiveLazyState = {
-  firstPageSize: 51, // preserve the original inclusive range(0, 50)
+  firstPageSize: 51,
   pageSize: 50,
   offset: 0,
   hasMore: false,
@@ -184294,7 +184294,9 @@ let mpArchiveLazyState = {
   searchTerm: "",
   requestId: 0,
   renderedIds: new Set(),
-  searchMode: false
+  searchMode: false,
+  abortController: null,
+  boardObserver: null
 };
 
 function mpArchiveEnsurePager() {
@@ -184304,7 +184306,7 @@ function mpArchiveEnsurePager() {
   if (!wrap) {
     wrap = document.createElement("div");
     wrap.id = "mpArchiveLazyPager";
-    wrap.style.cssText = "width:100%;display:flex;flex-direction:column;align-items:center;gap:8px;padding:14px 0 8px;box-sizing:border-box;";
+    wrap.className = "olympus-archive-pager";
     grid.insertAdjacentElement("afterend", wrap);
   }
   if (!wrap.dataset.olympusAutoLoadBound && "IntersectionObserver" in window) {
@@ -184315,51 +184317,118 @@ function mpArchiveEnsurePager() {
       if (!panel || !panel.getClientRects().length) return;
       if (mpArchiveLazyState.loading || !mpArchiveLazyState.hasMore || mpArchiveLazyState.searchMode) return;
       mpLoadArchive({ append: true }).catch(error => console.error("Live Match archive auto-load failed:", error));
-    }, { root: null, rootMargin: "280px 0px" });
+    }, { root: null, rootMargin: "320px 0px" });
     mpArchiveLazyState.autoObserver.observe(wrap);
   }
   return wrap;
 }
 
-function mpArchiveSetPager(message = "", showButton = false) {
+function mpArchiveSetPager(message = "", showButton = false, progress = null) {
   const wrap = mpArchiveEnsurePager();
   if (!wrap) return;
-  wrap.innerHTML = "";
+  wrap.replaceChildren();
   if (message) {
     const note = document.createElement("div");
+    note.className = "olympus-archive-progress-label";
     note.textContent = message;
-    note.style.cssText = "font-size:12px;color:#aeb6d4;text-align:center;padding:3px 8px;";
     wrap.appendChild(note);
   }
+
+  const busy = progress !== false && (progress !== null || mpArchiveLazyState.loading);
+  if (busy) {
+    const track = document.createElement("div");
+    track.className = "olympus-archive-progress-track";
+    track.setAttribute("role", "progressbar");
+    if (typeof progress === "number") {
+      const pct = Math.max(0, Math.min(100, progress));
+      track.setAttribute("aria-valuemin", "0");
+      track.setAttribute("aria-valuemax", "100");
+      track.setAttribute("aria-valuenow", String(pct));
+      const fill = document.createElement("div");
+      fill.className = "olympus-archive-progress-fill is-determinate";
+      fill.style.width = pct + "%";
+      track.appendChild(fill);
+    } else {
+      track.setAttribute("aria-label", "Loading");
+      const fill = document.createElement("div");
+      fill.className = "olympus-archive-progress-fill is-indeterminate";
+      track.appendChild(fill);
+    }
+    wrap.appendChild(track);
+  }
+
   if (showButton) {
     const button = document.createElement("button");
     button.type = "button";
     button.id = "mpArchiveLoadMoreBtn";
+    button.className = "olympus-archive-load-more";
     button.textContent = "⬇ Load 50 More Games";
-    button.style.cssText = "padding:10px 22px;border-radius:9px;border:1px solid rgba(255,215,0,.35);background:linear-gradient(135deg,#26305a,#1b2140);color:#ffe873;font-weight:800;cursor:pointer;";
     button.addEventListener("click", () => mpLoadArchive({ append: true }));
     wrap.appendChild(button);
   }
 }
 
+function mpArchiveCancelActiveRequest() {
+  mpArchiveLazyState.requestId += 1;
+  if (mpArchiveLazyState.abortController) {
+    try { mpArchiveLazyState.abortController.abort(); } catch (_) {}
+    mpArchiveLazyState.abortController = null;
+  }
+  mpArchiveLazyState.loading = false;
+}
+
+function mpArchiveQueueMiniBoard(boardDiv, game) {
+  if (!boardDiv || boardDiv.dataset.mpBoardQueued === "1") return;
+  boardDiv.dataset.mpBoardQueued = "1";
+  boardDiv.__mpArchiveGame = game;
+  const draw = element => {
+    if (!element || element.dataset.mpBoardRendered === "1") return;
+    element.dataset.mpBoardRendered = "1";
+    try {
+      const row = element.__mpArchiveGame;
+      Chessboard(element, {
+        position: row?.final_fen || "start",
+        draggable: false,
+        pieceTheme: getPieceThemePath(currentPieceTheme)
+      });
+    } catch (error) {
+      element.dataset.mpBoardRendered = "error";
+      console.warn("Live Match archive mini-board could not render:", error);
+    }
+  };
+  if (!("IntersectionObserver" in window)) {
+    draw(boardDiv);
+    return;
+  }
+  if (!mpArchiveLazyState.boardObserver) {
+    mpArchiveLazyState.boardObserver = new IntersectionObserver(entries => {
+      entries.forEach(entry => {
+        if (!entry.isIntersecting) return;
+        mpArchiveLazyState.boardObserver.unobserve(entry.target);
+        draw(entry.target);
+      });
+    }, { root: null, rootMargin: "260px 0px" });
+  }
+  mpArchiveLazyState.boardObserver.observe(boardDiv);
+}
+
 function mpArchiveRenderGame(g) {
   const grid = document.getElementById("mpArchiveGrid");
-  if (!grid || !g) return;
+  if (!grid || !g) return false;
   const id = String(g.id ?? `${g.ended_at || ""}-${g.white_name || ""}-${g.black_name || ""}`);
-  if (mpArchiveLazyState.renderedIds.has(id)) return;
+  if (mpArchiveLazyState.renderedIds.has(id)) return false;
   mpArchiveLazyState.renderedIds.add(id);
 
   const card = document.createElement("div");
   card.className = "mp-archive-card";
   card.dataset.mpArchiveId = id;
-
   const boardDiv = document.createElement("div");
+  boardDiv.className = "mp-archive-mini-board";
   boardDiv.style.height = "120px";
 
   const names = document.createElement("div");
   names.className = "mp-archive-names";
   names.textContent = `${g.white_name || "White"} vs ${g.black_name || "Black"}`;
-
   const winnerDiv = document.createElement("div");
   winnerDiv.className = "mp-archive-winner";
   if (g.winner === "draw") {
@@ -184374,39 +184443,45 @@ function mpArchiveRenderGame(g) {
   } else {
     winnerDiv.textContent = "Result unavailable";
   }
-
   const dateDiv = document.createElement("div");
   dateDiv.className = "mp-archive-date";
   dateDiv.textContent = g.ended_at ? formatLiveArchiveDate(g.ended_at) : "Date unavailable";
-
   card.append(boardDiv, names, winnerDiv, dateDiv);
   card.addEventListener("click", () => mpOpenReplay(g));
   grid.appendChild(card);
-
-  try {
-    Chessboard(boardDiv, {
-      position: g.final_fen || "start",
-      draggable: false,
-      pieceTheme: getPieceThemePath(currentPieceTheme)
-    });
-  } catch (error) {
-    console.warn("Live Match archive mini-board could not render:", error);
-  }
+  mpArchiveQueueMiniBoard(boardDiv, g);
+  return true;
 }
 
-async function mpArchiveFetchAllMatches(column, term, requestId) {
+async function mpArchiveRenderRowsBatched(rows, requestId, label) {
+  const total = rows.length;
+  const batchSize = 8;
+  for (let i = 0; i < total; i += batchSize) {
+    if (requestId !== mpArchiveLazyState.requestId) return false;
+    rows.slice(i, i + batchSize).forEach(mpArchiveRenderGame);
+    const done = Math.min(i + batchSize, total);
+    const pct = total ? Math.min(98, Math.round(done / total * 98)) : 98;
+    mpArchiveSetPager(`${label} · Displaying ${done.toLocaleString()} of ${total.toLocaleString()}`, false, pct);
+    await new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)));
+  }
+  return requestId === mpArchiveLazyState.requestId;
+}
+
+async function mpArchiveFetchAllMatches(column, term, requestId, signal) {
   const rows = [];
   let offset = 0;
-  const size = 500;
+  const size = 300;
   while (true) {
-    if (requestId !== mpArchiveLazyState.requestId) return rows;
-    const { data, error } = await supabase
+    if (requestId !== mpArchiveLazyState.requestId || signal?.aborted) return rows;
+    let query = supabase
       .from("live_match_archive")
-      .select("*")
+      .select("id, white_name, black_name, winner, ended_at, final_fen, pgn")
       .ilike(column, `%${term}%`)
       .order("ended_at", { ascending: false })
       .order("id", { ascending: false })
       .range(offset, offset + size - 1);
+    if (signal && typeof query.abortSignal === "function") query = query.abortSignal(signal);
+    const { data, error } = await query;
     if (error) throw error;
     const page = data || [];
     rows.push(...page);
@@ -184425,33 +184500,38 @@ async function mpLoadArchive(options = {}) {
   const term = String(
     options.searchTerm !== undefined
       ? options.searchTerm
-      : (options.append ? mpArchiveLazyState.searchTerm : (searchInput?.value || ""))
+      : (append ? mpArchiveLazyState.searchTerm : (searchInput?.value || ""))
   ).trim();
 
   if (append) {
     if (!mpArchiveLazyState.hasMore || mpArchiveLazyState.searchMode) return;
   } else {
+    if (mpArchiveLazyState.abortController) {
+      try { mpArchiveLazyState.abortController.abort(); } catch (_) {}
+    }
     mpArchiveLazyState.requestId += 1;
     mpArchiveLazyState.offset = 0;
     mpArchiveLazyState.hasMore = false;
     mpArchiveLazyState.searchTerm = term;
     mpArchiveLazyState.searchMode = !!term;
     mpArchiveLazyState.renderedIds = new Set();
-    grid.innerHTML = "";
+    if (mpArchiveLazyState.boardObserver) { mpArchiveLazyState.boardObserver.disconnect(); mpArchiveLazyState.boardObserver = null; }
+    grid.replaceChildren();
   }
 
   const requestId = mpArchiveLazyState.requestId;
+  const controller = new AbortController();
+  mpArchiveLazyState.abortController = controller;
   mpArchiveLazyState.loading = true;
 
   try {
     if (term && !append) {
       mpArchiveSetPager(`Searching all archived games for “${term}”…`);
       const [whiteRows, blackRows] = await Promise.all([
-        mpArchiveFetchAllMatches("white_name", term, requestId),
-        mpArchiveFetchAllMatches("black_name", term, requestId)
+        mpArchiveFetchAllMatches("white_name", term, requestId, controller.signal),
+        mpArchiveFetchAllMatches("black_name", term, requestId, controller.signal)
       ]);
-      if (requestId !== mpArchiveLazyState.requestId) return;
-
+      if (requestId !== mpArchiveLazyState.requestId || controller.signal.aborted) return;
       const unique = new Map();
       [...whiteRows, ...blackRows].forEach(row => {
         unique.set(String(row.id ?? `${row.ended_at}-${row.white_name}-${row.black_name}`), row);
@@ -184460,62 +184540,58 @@ async function mpLoadArchive(options = {}) {
         (String(b.ended_at || "").localeCompare(String(a.ended_at || ""))) ||
         String(b.id || "").localeCompare(String(a.id || ""), undefined, { numeric: true })
       );
-
       if (!matches.length) {
         grid.innerHTML = '<div class="card" style="grid-column:1/-1;text-align:center;">No archived games match this player.</div>';
-        mpArchiveSetPager("Search completed · 0 matches");
+        mpArchiveSetPager("Search completed · 0 matches", false, false);
         return;
       }
-
-      // Render in small frames so large player histories do not lock the UI.
-      for (let i = 0; i < matches.length; i += 20) {
-        if (requestId !== mpArchiveLazyState.requestId) return;
-        matches.slice(i, i + 20).forEach(mpArchiveRenderGame);
-        mpArchiveSetPager(`Found ${matches.length} matching games · Displaying ${Math.min(i + 20, matches.length)} of ${matches.length}`);
-        await new Promise(resolve => requestAnimationFrame(resolve));
-      }
-      mpArchiveSetPager(`Search completed · ${matches.length} matching games`);
+      const rendered = await mpArchiveRenderRowsBatched(matches, requestId, `Found ${matches.length.toLocaleString()} matching games`);
+      if (!rendered || requestId !== mpArchiveLazyState.requestId) return;
+      mpArchiveSetPager(`Search completed · ${matches.length.toLocaleString()} matching games`, false, false);
       mpArchiveLazyState.hasMore = false;
       return;
     }
 
-    if (!append) {
-      mpArchiveSetPager("Loading the latest archive page…");
-    } else {
-      mpArchiveSetPager("Loading the next 50 games…");
-    }
-
+    mpArchiveSetPager(append ? "Loading the next 50 games…" : "Loading the latest archive page…");
     const offset = append ? mpArchiveLazyState.offset : 0;
     const batchSize = append ? mpArchiveLazyState.pageSize : mpArchiveLazyState.firstPageSize;
-    const { data, error } = await supabase
+    let query = supabase
       .from("live_match_archive")
-      .select("*")
+      .select("id, white_name, black_name, winner, ended_at, final_fen, pgn")
       .order("ended_at", { ascending: false })
       .order("id", { ascending: false })
       .range(offset, offset + batchSize - 1);
+    if (typeof query.abortSignal === "function") query = query.abortSignal(controller.signal);
+    const { data, error } = await query;
     if (error) throw error;
-    if (requestId !== mpArchiveLazyState.requestId) return;
-
+    if (requestId !== mpArchiveLazyState.requestId || controller.signal.aborted) return;
     const page = data || [];
-    page.forEach(mpArchiveRenderGame);
+    if (page.length) {
+      const rendered = await mpArchiveRenderRowsBatched(page, requestId, append ? "Loading more games" : "Loading latest games");
+      if (!rendered || requestId !== mpArchiveLazyState.requestId) return;
+    }
     mpArchiveLazyState.offset = offset + page.length;
     mpArchiveLazyState.hasMore = page.length === batchSize;
     mpArchiveSetPager(
-      `Showing ${mpArchiveLazyState.offset} archived games${mpArchiveLazyState.hasMore ? "" : " · All games loaded"}`,
-      mpArchiveLazyState.hasMore
+      `Showing ${mpArchiveLazyState.offset.toLocaleString()} archived games${mpArchiveLazyState.hasMore ? "" : " · All games loaded"}`,
+      mpArchiveLazyState.hasMore,
+      false
     );
     if (!page.length && !append) {
       grid.innerHTML = '<div class="card" style="grid-column:1/-1;text-align:center;">No archived games yet.</div>';
     }
   } catch (error) {
+    if (requestId !== mpArchiveLazyState.requestId || controller.signal.aborted || error?.name === "AbortError") return;
     console.error("Live Match archive load/search failed:", error);
-    mpArchiveSetPager("Could not load archived games. Check the console and try again.");
+    mpArchiveSetPager("Could not load archived games. Check the console and try again.", false, false);
     if (!grid.children.length) grid.innerHTML = '<div class="card" style="grid-column:1/-1;color:#ff7777;">Failed to load archived games.</div>';
   } finally {
-    if (requestId === mpArchiveLazyState.requestId) mpArchiveLazyState.loading = false;
+    if (requestId === mpArchiveLazyState.requestId) {
+      mpArchiveLazyState.loading = false;
+      if (mpArchiveLazyState.abortController === controller) mpArchiveLazyState.abortController = null;
+    }
   }
 }
-
 
 async function mpHardResetRoom(newSide = null, keepTime = false) {
   liveMatchXPGranted = false
@@ -212026,11 +212102,11 @@ function formatVsGameDate(dateString) {
 }
 
 // ============================================================
-// 🤖 OLYMPUS AI / VS-BOT GAME HISTORY — 50-GAME PAGES
-// Search always queries all Supabase matches, not only rendered cards.
+// 🤖 OLYMPUS AI / VS-BOT GAME HISTORY — RESPONSIVE 50-GAME PAGES
+// Search queries every matching Supabase page; card/mini-board work is staged.
 // ============================================================
 let vsHistoryLazyState = {
-  firstPageSize: 51, // preserve the original inclusive range(0, 50)
+  firstPageSize: 51,
   pageSize: 50,
   offset: 0,
   hasMore: false,
@@ -212038,7 +212114,9 @@ let vsHistoryLazyState = {
   searchTerm: "",
   requestId: 0,
   renderedIds: new Set(),
-  searchMode: false
+  searchMode: false,
+  abortController: null,
+  boardObserver: null
 };
 
 function vsHistoryEnsurePager() {
@@ -212048,7 +212126,7 @@ function vsHistoryEnsurePager() {
   if (!wrap) {
     wrap = document.createElement("div");
     wrap.id = "vsHistoryLazyPager";
-    wrap.style.cssText = "width:100%;display:flex;flex-direction:column;align-items:center;gap:8px;padding:14px 0 8px;box-sizing:border-box;";
+    wrap.className = "olympus-archive-pager";
     grid.insertAdjacentElement("afterend", wrap);
   }
   if (!wrap.dataset.olympusAutoLoadBound && "IntersectionObserver" in window) {
@@ -212059,55 +212137,117 @@ function vsHistoryEnsurePager() {
       if (!panel || !panel.classList.contains("active") || !panel.getClientRects().length) return;
       if (vsHistoryLazyState.loading || !vsHistoryLazyState.hasMore || vsHistoryLazyState.searchMode) return;
       loadVsBotHistory({ append: true }).catch(error => console.error("VS Bot history auto-load failed:", error));
-    }, { root: null, rootMargin: "280px 0px" });
+    }, { root: null, rootMargin: "320px 0px" });
     vsHistoryLazyState.autoObserver.observe(wrap);
   }
   return wrap;
 }
 
-function vsHistorySetPager(message = "", showButton = false) {
+function vsHistorySetPager(message = "", showButton = false, progress = null) {
   const wrap = vsHistoryEnsurePager();
   if (!wrap) return;
-  wrap.innerHTML = "";
+  wrap.replaceChildren();
   if (message) {
     const note = document.createElement("div");
+    note.className = "olympus-archive-progress-label";
     note.textContent = message;
-    note.style.cssText = "font-size:12px;color:#aeb6d4;text-align:center;padding:3px 8px;";
     wrap.appendChild(note);
+  }
+  const busy = progress !== false && (progress !== null || vsHistoryLazyState.loading);
+  if (busy) {
+    const track = document.createElement("div");
+    track.className = "olympus-archive-progress-track";
+    track.setAttribute("role", "progressbar");
+    if (typeof progress === "number") {
+      const pct = Math.max(0, Math.min(100, progress));
+      track.setAttribute("aria-valuemin", "0");
+      track.setAttribute("aria-valuemax", "100");
+      track.setAttribute("aria-valuenow", String(pct));
+      const fill = document.createElement("div");
+      fill.className = "olympus-archive-progress-fill is-determinate";
+      fill.style.width = pct + "%";
+      track.appendChild(fill);
+    } else {
+      track.setAttribute("aria-label", "Loading");
+      const fill = document.createElement("div");
+      fill.className = "olympus-archive-progress-fill is-indeterminate";
+      track.appendChild(fill);
+    }
+    wrap.appendChild(track);
   }
   if (showButton) {
     const button = document.createElement("button");
     button.type = "button";
+    button.className = "olympus-archive-load-more";
     button.textContent = "⬇ Load 50 More Games";
-    button.style.cssText = "padding:10px 22px;border-radius:9px;border:1px solid rgba(255,215,0,.35);background:linear-gradient(135deg,#26305a,#1b2140);color:#ffe873;font-weight:800;cursor:pointer;";
     button.addEventListener("click", () => loadVsBotHistory({ append: true }));
     wrap.appendChild(button);
   }
 }
 
+function vsHistoryCancelActiveRequest() {
+  vsHistoryLazyState.requestId += 1;
+  if (vsHistoryLazyState.abortController) {
+    try { vsHistoryLazyState.abortController.abort(); } catch (_) {}
+    vsHistoryLazyState.abortController = null;
+  }
+  vsHistoryLazyState.loading = false;
+}
+
+function vsHistoryQueueMiniBoard(mini, game) {
+  if (!mini || mini.dataset.vsBoardQueued === "1") return;
+  mini.dataset.vsBoardQueued = "1";
+  mini.__vsHistoryGame = game;
+  const draw = element => {
+    if (!element || element.dataset.vsBoardRendered === "1") return;
+    element.dataset.vsBoardRendered = "1";
+    try {
+      const row = element.__vsHistoryGame;
+      const replayChess = new Chess();
+      let finalFen = "start";
+      if (row?.pgn) {
+        replayChess.load_pgn(row.pgn);
+        finalFen = replayChess.fen();
+      }
+      Chessboard(element, {
+        position: finalFen,
+        pieceTheme: getPieceThemePath(currentPieceTheme),
+        draggable: false,
+        showNotation: false
+      });
+    } catch (error) {
+      element.dataset.vsBoardRendered = "error";
+      console.warn("Could not render archived bot mini-board", element.__vsHistoryGame?.id, error);
+    }
+  };
+  if (!("IntersectionObserver" in window)) {
+    draw(mini);
+    return;
+  }
+  if (!vsHistoryLazyState.boardObserver) {
+    vsHistoryLazyState.boardObserver = new IntersectionObserver(entries => {
+      entries.forEach(entry => {
+        if (!entry.isIntersecting) return;
+        vsHistoryLazyState.boardObserver.unobserve(entry.target);
+        draw(entry.target);
+      });
+    }, { root: null, rootMargin: "260px 0px" });
+  }
+  vsHistoryLazyState.boardObserver.observe(mini);
+}
+
 function vsHistoryRenderGame(game) {
   const grid = document.getElementById("vsHistoryGrid");
-  if (!grid || !game) return;
+  if (!grid || !game) return false;
   const id = String(game.id);
-  if (vsHistoryLazyState.renderedIds.has(id)) return;
+  if (vsHistoryLazyState.renderedIds.has(id)) return false;
   vsHistoryLazyState.renderedIds.add(id);
-
-  const replayChess = new Chess();
-  let finalFen = "start";
-  try {
-    if (game.pgn) {
-      replayChess.load_pgn(game.pgn);
-      finalFen = replayChess.fen();
-    }
-  } catch (error) {
-    console.warn("Could not parse archived bot PGN", game.id, error);
-  }
 
   const card = document.createElement("div");
   card.className = "vs-history-card";
   card.dataset.vsHistoryGameId = id;
   const mini = document.createElement("div");
-  mini.className = "vs-mini-board";
+  mini.className = "vs-history-board";
   mini.id = `mini-${id}`;
   card.appendChild(mini);
 
@@ -212129,32 +212269,39 @@ function vsHistoryRenderGame(game) {
   card.appendChild(meta);
   card.addEventListener("click", () => openVsReplay(game));
   grid.appendChild(card);
-
-  try {
-    Chessboard(mini, {
-      position: finalFen,
-      pieceTheme: getPieceThemePath(currentPieceTheme),
-      draggable: false,
-      showNotation: false
-    });
-  } catch (error) {
-    console.warn("Could not render archived bot mini-board", game.id, error);
-  }
+  vsHistoryQueueMiniBoard(mini, game);
+  return true;
 }
 
-async function vsHistoryFetchAllMatches(column, term, requestId) {
+async function vsHistoryRenderRowsBatched(rows, requestId, label) {
+  const total = rows.length;
+  const batchSize = 8;
+  for (let i = 0; i < total; i += batchSize) {
+    if (requestId !== vsHistoryLazyState.requestId) return false;
+    rows.slice(i, i + batchSize).forEach(vsHistoryRenderGame);
+    const done = Math.min(i + batchSize, total);
+    const pct = total ? Math.min(98, Math.round(done / total * 98)) : 98;
+    vsHistorySetPager(`${label} · Displaying ${done.toLocaleString()} of ${total.toLocaleString()}`, false, pct);
+    await new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)));
+  }
+  return requestId === vsHistoryLazyState.requestId;
+}
+
+async function vsHistoryFetchAllMatches(column, term, requestId, signal) {
   const rows = [];
   let offset = 0;
-  const size = 500;
+  const size = 300;
   while (true) {
-    if (requestId !== vsHistoryLazyState.requestId) return rows;
-    const { data, error } = await supabase
+    if (requestId !== vsHistoryLazyState.requestId || signal?.aborted) return rows;
+    let query = supabase
       .from("vs_bot_games")
       .select("id, pgn, result, student_name, bot_name, difficulty, created_at, player_color")
       .ilike(column, `%${term}%`)
       .order("created_at", { ascending: false })
       .order("id", { ascending: false })
       .range(offset, offset + size - 1);
+    if (signal && typeof query.abortSignal === "function") query = query.abortSignal(signal);
+    const { data, error } = await query;
     if (error) throw error;
     const page = data || [];
     rows.push(...page);
@@ -212172,31 +212319,37 @@ async function loadVsBotHistory(options = {}) {
   const term = String(
     options.searchTerm !== undefined
       ? options.searchTerm
-      : (options.append ? vsHistoryLazyState.searchTerm : (searchInput?.value || ""))
+      : (append ? vsHistoryLazyState.searchTerm : (searchInput?.value || ""))
   ).trim();
 
   if (append) {
     if (!vsHistoryLazyState.hasMore || vsHistoryLazyState.searchMode) return;
   } else {
+    if (vsHistoryLazyState.abortController) {
+      try { vsHistoryLazyState.abortController.abort(); } catch (_) {}
+    }
     vsHistoryLazyState.requestId += 1;
     vsHistoryLazyState.offset = 0;
     vsHistoryLazyState.hasMore = false;
     vsHistoryLazyState.searchTerm = term;
     vsHistoryLazyState.searchMode = !!term;
     vsHistoryLazyState.renderedIds = new Set();
-    grid.innerHTML = "";
+    if (vsHistoryLazyState.boardObserver) { vsHistoryLazyState.boardObserver.disconnect(); vsHistoryLazyState.boardObserver = null; }
+    grid.replaceChildren();
   }
 
   const requestId = vsHistoryLazyState.requestId;
+  const controller = new AbortController();
+  vsHistoryLazyState.abortController = controller;
   vsHistoryLazyState.loading = true;
   try {
     if (term && !append) {
       vsHistorySetPager(`Searching all archived bot games for “${term}”…`);
       const [studentRows, botRows] = await Promise.all([
-        vsHistoryFetchAllMatches("student_name", term, requestId),
-        vsHistoryFetchAllMatches("bot_name", term, requestId)
+        vsHistoryFetchAllMatches("student_name", term, requestId, controller.signal),
+        vsHistoryFetchAllMatches("bot_name", term, requestId, controller.signal)
       ]);
-      if (requestId !== vsHistoryLazyState.requestId) return;
+      if (requestId !== vsHistoryLazyState.requestId || controller.signal.aborted) return;
       const unique = new Map();
       [...studentRows, ...botRows].forEach(row => unique.set(String(row.id), row));
       const matches = Array.from(unique.values()).sort((a, b) =>
@@ -212205,50 +212358,56 @@ async function loadVsBotHistory(options = {}) {
       );
       if (!matches.length) {
         grid.innerHTML = '<div class="card" style="grid-column:1/-1;text-align:center;">No games match this player.</div>';
-        vsHistorySetPager("Search completed · 0 matches");
+        vsHistorySetPager("Search completed · 0 matches", false, false);
         return;
       }
-      for (let i = 0; i < matches.length; i += 20) {
-        if (requestId !== vsHistoryLazyState.requestId) return;
-        matches.slice(i, i + 20).forEach(vsHistoryRenderGame);
-        vsHistorySetPager(`Found ${matches.length} matching games · Displaying ${Math.min(i + 20, matches.length)} of ${matches.length}`);
-        await new Promise(resolve => requestAnimationFrame(resolve));
-      }
-      vsHistorySetPager(`Search completed · ${matches.length} matching games`);
+      const rendered = await vsHistoryRenderRowsBatched(matches, requestId, `Found ${matches.length.toLocaleString()} matching games`);
+      if (!rendered || requestId !== vsHistoryLazyState.requestId) return;
+      vsHistorySetPager(`Search completed · ${matches.length.toLocaleString()} matching games`, false, false);
       vsHistoryLazyState.hasMore = false;
       return;
     }
 
     vsHistorySetPager(append ? "Loading the next 50 games…" : "Loading the latest history page…");
     const offset = append ? vsHistoryLazyState.offset : 0;
-    const { data, error } = await supabase
+    const batchSize = append ? vsHistoryLazyState.pageSize : vsHistoryLazyState.firstPageSize;
+    let query = supabase
       .from("vs_bot_games")
       .select("id, pgn, result, student_name, bot_name, difficulty, created_at, player_color")
       .order("created_at", { ascending: false })
       .order("id", { ascending: false })
-      .range(offset, offset + (append ? vsHistoryLazyState.pageSize : vsHistoryLazyState.firstPageSize) - 1);
+      .range(offset, offset + batchSize - 1);
+    if (typeof query.abortSignal === "function") query = query.abortSignal(controller.signal);
+    const { data, error } = await query;
     if (error) throw error;
-    if (requestId !== vsHistoryLazyState.requestId) return;
+    if (requestId !== vsHistoryLazyState.requestId || controller.signal.aborted) return;
     const page = data || [];
-    page.forEach(vsHistoryRenderGame);
+    if (page.length) {
+      const rendered = await vsHistoryRenderRowsBatched(page, requestId, append ? "Loading more games" : "Loading latest games");
+      if (!rendered || requestId !== vsHistoryLazyState.requestId) return;
+    }
     vsHistoryLazyState.offset = offset + page.length;
-    vsHistoryLazyState.hasMore = page.length === (append ? vsHistoryLazyState.pageSize : vsHistoryLazyState.firstPageSize);
+    vsHistoryLazyState.hasMore = page.length === batchSize;
     vsHistorySetPager(
-      `Showing ${vsHistoryLazyState.offset} games${vsHistoryLazyState.hasMore ? "" : " · All games loaded"}`,
-      vsHistoryLazyState.hasMore
+      `Showing ${vsHistoryLazyState.offset.toLocaleString()} games${vsHistoryLazyState.hasMore ? "" : " · All games loaded"}`,
+      vsHistoryLazyState.hasMore,
+      false
     );
     if (!page.length && !append) {
       grid.innerHTML = '<div class="card" style="grid-column:1/-1;text-align:center;">No bot games recorded yet.</div>';
     }
   } catch (error) {
+    if (requestId !== vsHistoryLazyState.requestId || controller.signal.aborted || error?.name === "AbortError") return;
     console.error("VS Bot game history load/search failed:", error);
-    vsHistorySetPager("Could not load game history. Check the console and try again.");
+    vsHistorySetPager("Could not load game history. Check the console and try again.", false, false);
     if (!grid.children.length) grid.innerHTML = '<div class="card" style="grid-column:1/-1;color:#ff7777;">Failed to load game history.</div>';
   } finally {
-    if (requestId === vsHistoryLazyState.requestId) vsHistoryLazyState.loading = false;
+    if (requestId === vsHistoryLazyState.requestId) {
+      vsHistoryLazyState.loading = false;
+      if (vsHistoryLazyState.abortController === controller) vsHistoryLazyState.abortController = null;
+    }
   }
 }
-
 // ===============================
 // VS BOT HISTORY — ISOLATED MODULE
 // ===============================
@@ -217041,30 +217200,33 @@ function resetVsSubTabs() {
 
 
 
+// Fast archive search: cancel the previous query immediately while typing,
+// then issue one new request after the user pauses. This prevents stale pages
+// from continuing in the background and avoids rebuilding cards per keystroke.
 let vsHistorySearchTimer = null;
 document.getElementById("vsHistorySearch")?.addEventListener("input", function () {
-  const value = this.value || "";
+  const value = String(this.value || "").trim();
   clearTimeout(vsHistorySearchTimer);
+  if (value !== vsHistoryLazyState.searchTerm) vsHistoryCancelActiveRequest();
   vsHistorySearchTimer = setTimeout(() => {
     const historyPanel = document.getElementById("vs-tab-history");
-    if (historyPanel && historyPanel.classList.contains("active")) {
+    if (historyPanel && historyPanel.classList.contains("active") && value !== vsHistoryLazyState.searchTerm) {
       loadVsBotHistory({ searchTerm: value });
     }
-  }, 350);
+  }, 400);
 });
-
-
 
 let mpArchiveSearchTimer = null;
 document.getElementById("mpArchiveSearch")?.addEventListener("input", function () {
-  const value = this.value || "";
+  const value = String(this.value || "").trim();
   clearTimeout(mpArchiveSearchTimer);
+  if (value !== mpArchiveLazyState.searchTerm) mpArchiveCancelActiveRequest();
   mpArchiveSearchTimer = setTimeout(() => {
     const archivePanel = document.getElementById("mpArchivePanel");
-    if (archivePanel && archivePanel.style.display !== "none") {
+    if (archivePanel && archivePanel.style.display !== "none" && value !== mpArchiveLazyState.searchTerm) {
       mpLoadArchive({ searchTerm: value });
     }
-  }, 350);
+  }, 400);
 });
 
 
@@ -296080,6 +296242,55 @@ height: 34px;
 
 })();
 </script>
+
+
+<style id="olympus-archive-smooth-progress-css">
+/* Archive-only progress bars and load buttons. */
+#mpArchiveLazyPager.olympus-archive-pager,
+#vsHistoryLazyPager.olympus-archive-pager {
+  width:100%;display:flex;flex-direction:column;align-items:center;
+  gap:8px;padding:14px 8px 10px;box-sizing:border-box;min-height:34px;
+}
+#mpArchiveLazyPager .olympus-archive-progress-label,
+#vsHistoryLazyPager .olympus-archive-progress-label {
+  max-width:100%;color:#c4cbe0;font-size:12px;line-height:1.4;
+  text-align:center;overflow-wrap:anywhere;
+}
+#mpArchiveLazyPager .olympus-archive-progress-track,
+#vsHistoryLazyPager .olympus-archive-progress-track {
+  position:relative;width:min(420px,92%);height:7px;overflow:hidden;
+  border-radius:999px;background:rgba(255,255,255,.13);
+  border:1px solid rgba(255,255,255,.08);box-shadow:inset 0 1px 2px rgba(0,0,0,.25);
+}
+#mpArchiveLazyPager .olympus-archive-progress-fill,
+#vsHistoryLazyPager .olympus-archive-progress-fill {
+  display:block;height:100%;border-radius:999px;
+  background:linear-gradient(90deg,#35b7ff,#27df91,#ffe16a);
+  box-shadow:0 0 10px rgba(53,183,255,.25);
+  transition:width .18s ease-out;
+}
+#mpArchiveLazyPager .olympus-archive-progress-fill.is-indeterminate,
+#vsHistoryLazyPager .olympus-archive-progress-fill.is-indeterminate {
+  position:absolute;left:-42%;width:42%;
+  animation:olympusArchiveProgressSweep 1.15s ease-in-out infinite;
+}
+#mpArchiveLazyPager .olympus-archive-load-more,
+#vsHistoryLazyPager .olympus-archive-load-more {
+  min-height:36px;padding:9px 20px;border-radius:9px;
+  border:1px solid rgba(255,215,0,.3);
+  background:linear-gradient(135deg,#26305a,#1b2140);
+  color:#ffe873;font-weight:800;cursor:pointer;
+}
+#mpArchiveLazyPager .olympus-archive-load-more:hover,
+#vsHistoryLazyPager .olympus-archive-load-more:hover {filter:brightness(1.12);}
+@keyframes olympusArchiveProgressSweep {
+  0% {left:-42%;} 100% {left:105%;}
+}
+@media (prefers-reduced-motion:reduce) {
+  #mpArchiveLazyPager .is-indeterminate,
+  #vsHistoryLazyPager .is-indeterminate {animation:none;left:0;width:100%;opacity:.65;}
+}
+</style>
 
 </body>
 <img id="academyLogo" src="favicons.png" style="display:none;" />
