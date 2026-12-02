@@ -42222,7 +42222,81 @@ body.admin-view #lpDrawHelpWrapper {
   left: 10px !important;
 }
 </style>
-</head>
+<style id="olympus-compact-search-refresh-styles">
+/* Isolated compact refresh icons for the six requested search fields only. */
+.olympus-search-refresh-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.olympus-search-refresh-field > input {
+  min-width: 0 !important;
+  flex: 1 1 auto !important;
+}
+.olympus-search-refresh-field > .olympus-search-refresh-btn {
+  appearance: none;
+  -webkit-appearance: none;
+  flex: 0 0 30px;
+  width: 30px;
+  min-width: 30px;
+  height: 30px;
+  margin: 0 !important;
+  padding: 0 !important;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid rgba(255, 215, 0, .30);
+  border-radius: 7px;
+  background: linear-gradient(135deg, rgba(38,48,90,.96), rgba(27,33,64,.96));
+  color: #ffe873;
+  font-size: 17px;
+  font-weight: 800;
+  line-height: 1;
+  cursor: pointer;
+  box-shadow: none;
+  transition: background .16s ease, border-color .16s ease, color .16s ease, opacity .16s ease;
+}
+.olympus-search-refresh-field > .olympus-search-refresh-btn:hover:not(:disabled) {
+  background: linear-gradient(135deg, #354276, #242d55);
+  border-color: rgba(255, 215, 0, .62);
+  color: #fff09a;
+}
+.olympus-search-refresh-field > .olympus-search-refresh-btn:focus-visible {
+  outline: 2px solid rgba(79,163,255,.8);
+  outline-offset: 2px;
+}
+.olympus-search-refresh-field > .olympus-search-refresh-btn:disabled {
+  opacity: .65;
+  cursor: wait;
+}
+.olympus-search-refresh-field > .olympus-search-refresh-btn.is-refreshing .olympus-search-refresh-icon {
+  animation: olympusCompactSearchRefreshSpin .8s linear infinite;
+}
+.olympus-search-refresh-icon { display: inline-block; transform-origin: 50% 50%; }
+@keyframes olympusCompactSearchRefreshSpin { to { transform: rotate(360deg); } }
+
+/* Preserve each original search field's width and surrounding layout. */
+#study-section .olympus-search-refresh-field--study { display:flex; width:100%; }
+#study-section .olympus-search-refresh-field--study > #studySearchBox { width:100% !important; }
+#olympus-ai .olympus-search-refresh-field--bot,
+#vs-tab-history .olympus-search-refresh-field--bot { width:max-content; max-width:100%; }
+.olympus-search-refresh-field--live { width:max-content; max-width:100%; }
+#assignments-section .olympus-search-refresh-field--assignments { flex:0 0 auto; width:max-content; max-width:100%; }
+#assignments-section .olympus-search-refresh-field--students { flex:1 1 100%; width:100%; min-width:0; }
+#assignments-section .olympus-search-refresh-field--students > #assignStudentSearch { width:100% !important; margin-bottom:0 !important; }
+#assignments-section .olympus-search-refresh-field--library { display:flex; width:100%; margin:10px 0 12px; }
+#assignments-section .olympus-search-refresh-field--library > #pgnLibrarySearch {
+  width:auto !important;
+  margin:0 !important;
+}
+@media (max-width: 620px) {
+  #assignments-section .olympus-search-refresh-field--assignments { flex:1 1 100%; width:100%; }
+  #assignments-section .olympus-search-refresh-field--assignments > #assignmentsSearchBox { width:100%; }
+}
+</style></head>
 <body>
 
 <!-- ==============================
@@ -285954,6 +286028,132 @@ if (document.readyState === "loading") {
   initOlympusWikiPanels();
 }
 
+
+
+
+// ============================================================
+// OLYMPUS — COMPACT SEARCH REFRESH ICONS (ISOLATED)
+// Clears only the corresponding search filter. Archive controls
+// immediately reload their original first page; local filters are
+// simply reset without extra database requests.
+// ============================================================
+(function initOlympusCompactSearchRefresh() {
+  function install(inputId, scopeClass, title, onRefresh) {
+    const input = document.getElementById(inputId);
+    if (!input || input.dataset.olympusRefreshControl === "1") return null;
+
+    const parent = input.parentElement;
+    if (!parent) return null;
+
+    const row = document.createElement("div");
+    row.className = `olympus-search-refresh-field ${scopeClass || ""}`.trim();
+    row.dataset.olympusRefreshFor = inputId;
+    parent.insertBefore(row, input);
+    row.appendChild(input);
+
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "olympus-search-refresh-btn";
+    button.title = title || "Clear search and return to the default list";
+    button.setAttribute("aria-label", title || "Clear search and return to the default list");
+    button.innerHTML = '<span class="olympus-search-refresh-icon" aria-hidden="true">↻</span>';
+    row.appendChild(button);
+    input.dataset.olympusRefreshControl = "1";
+
+    button.addEventListener("click", async () => {
+      if (button.disabled) return;
+      button.disabled = true;
+      button.classList.add("is-refreshing");
+      input.value = "";
+      try {
+        await onRefresh(input, button);
+      } catch (error) {
+        console.error(`Search refresh failed for #${inputId}:`, error);
+      } finally {
+        button.disabled = false;
+        button.classList.remove("is-refreshing");
+        input.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+    });
+    return { input, button, row };
+  }
+
+  // 1) Olympus AI / Bot Game History — return to the normal first page.
+  install(
+    "vsHistorySearch",
+    "olympus-search-refresh-field--bot",
+    "Clear player search and reload the latest bot games",
+    async () => {
+      if (typeof vsHistorySearchTimer !== "undefined") {
+        clearTimeout(vsHistorySearchTimer);
+        vsHistorySearchTimer = null;
+      }
+      await loadVsBotHistory({ searchTerm: "" });
+    }
+  );
+
+  // 2) Live Match archive — return to the normal first archive page.
+  install(
+    "mpArchiveSearch",
+    "olympus-search-refresh-field--live",
+    "Clear player search and reload the latest Live Match games",
+    async () => {
+      if (typeof mpArchiveSearchTimer !== "undefined") {
+        clearTimeout(mpArchiveSearchTimer);
+        mpArchiveSearchTimer = null;
+      }
+      await mpLoadArchive({ searchTerm: "" });
+    }
+  );
+
+  // 3) Assignments list — clear its existing client-side card filter only.
+  install(
+    "assignmentsSearchBox",
+    "olympus-search-refresh-field--assignments",
+    "Clear assignment search and show the current assignment list",
+    input => {
+      const list = document.getElementById("assignmentsList");
+      if (list) list.querySelectorAll(".card").forEach(card => { card.style.display = ""; });
+    }
+  );
+
+  // 4) Student/batch search — show all student rows without changing checks.
+  install(
+    "assignStudentSearch",
+    "olympus-search-refresh-field--students",
+    "Clear student search and show all students",
+    () => {
+      const box = document.getElementById("assignStudentsBox");
+      if (box) box.querySelectorAll("label").forEach(row => { row.style.display = "flex"; });
+      // Deliberately preserve checked students, the selected-student tray,
+      // and the separate batch dropdown.
+    }
+  );
+
+  // 5) PGN Database — clear the existing in-memory list filter, no DB refetch.
+  install(
+    "pgnLibrarySearch",
+    "olympus-search-refresh-field--library",
+    "Clear PGN title search and show the loaded library",
+    input => {
+      document.querySelectorAll("#pgnLibraryList .pgn-item").forEach(item => { item.style.display = ""; });
+    }
+  );
+
+  // 6) Study PGN search — clear and close its dropdown without changing study.
+  install(
+    "studySearchBox",
+    "olympus-search-refresh-field--study",
+    "Clear Study PGN search",
+    () => {
+      const dropdown = document.getElementById("studySearchDropdown");
+      if (dropdown) {
+        dropdown.replaceChildren();
+        dropdown.classList.add("hidden");
+      }
+    }
+  );
+})();
 
 </script>
 
