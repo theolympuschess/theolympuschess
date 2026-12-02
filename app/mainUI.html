@@ -52760,7 +52760,7 @@ async function getFullArticle(url, teaserText) {
     title="Open this saved Study in Assignments → PGN Database"
     aria-label="Open this saved Study in the PGN Database"
   >
-    📦 
+    📦 DB
   </button>
 </div>
 
@@ -127273,9 +127273,12 @@ Submit solution</button>
 </button>
 
             </div>
-            <div class="create-actions">
-              <button class="btn-success" onclick="createAssignment()">Create / Update Assignment</button>
-              <button class="clear-filters-btn" id="clearAssignmentFormBtn" type="button">Clear</button>
+            <div id="olympusAssignmentCreateActions" class="olympus-assignment-create-actions">
+              <button class="btn-success olympus-assignment-save-btn" type="button" onclick="createAssignment()">Create / Update Assignment</button>
+              <div class="olympus-assignment-secondary-actions">
+                <button class="olympus-puzzle-selection-open-btn" id="olympusPuzzleSelectionOpenBtn" type="button">🧩 Puzzle Selection</button>
+                <button class="clear-filters-btn olympus-assignment-clear-btn" id="clearAssignmentFormBtn" type="button">Clear</button>
+              </div>
             </div>
             
           </div>
@@ -135739,6 +135742,30 @@ overlay.addEventListener(
 
 }
 
+
+// ============================================================
+// 🧩 PUZZLE RANGE PICKER BRIDGE
+// Keeps the isolated picker connected to the canonical assignment parser
+// and renderer, which live inside this module scope.
+// ============================================================
+window.__olympusAssignmentPuzzleRangeBridge = Object.freeze({
+  getPuzzles() {
+    const textarea = document.getElementById("assignPGN");
+    if (!textarea) return [];
+    return splitAssignmentPGNIntoCards(textarea.value || "")
+      .filter(puzzle => String(puzzle || "").trim());
+  },
+  applyPuzzles(puzzles) {
+    const textarea = document.getElementById("assignPGN");
+    if (!textarea || !Array.isArray(puzzles)) return false;
+
+    const clean = puzzles.filter(puzzle => String(puzzle || "").trim());
+    textarea.value = clean.join("\n\n");
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    renderAssignmentPGNCards();
+    return true;
+  }
+});
 
 // ============================================================
 // 📂 ASSIGNMENT PGN IMPORT
@@ -295048,11 +295075,22 @@ height: 34px;
 
     var hint = document.createElement("div");
     hint.id = "opcsh-hint";
-    hint.setAttribute("aria-hidden", "true");
+    hint.setAttribute("aria-hidden", "false");
     hint.innerHTML =
       '<span class="opcsh-ico">📘</span>' +
       '<span class="opcsh-t">No chapters yet</span>' +
-      'Tap <b>➕ New</b> to add a chapter,<br>or <b>+ Import PGN</b> / <b>📂 Upload</b> to open a study.';
+      '<div class="opcsh-intro">Tap <b>➕ New</b> to add a chapter, or <b>Import PGN / Upload</b> to open a study.</div>' +
+      '<div class="opcsh-guide" aria-label="Quick Study guide">' +
+        '<div><b>Search:</b> Find a PGN in your studies; use the Lichess username box and 🔎 to fetch games.</div>' +
+        '<div><b>Coach:</b> Toggle the coach above the board.</div>' +
+        '<div><b>Trainer:</b> Enable practice and choose <b>White</b> or <b>Black</b>.</div>' +
+        '<div><b>AI Review:</b> Review the loaded game and its moves.</div>' +
+        '<div><b>Chapters:</b> Use <b>Prev / Next</b> above the board to change chapters.</div>' +
+        '<div><b>Move controls:</b> Start, previous, play, pause, next and last move. Play opens replay-speed options.</div>' +
+        '<div><b>Rotate / Filter:</b> Click 🔄 or press <b>F</b>; ♜ offers King + Pawn, Hide Major and Hide Minor filters.</div>' +
+        '<div><b>Notation / Editor:</b> 📜 toggles notation; 🛠️ opens the board editor.</div>' +
+        '<div><b>Voice:</b> 🔇 toggles narration; use the slider for volume and the voice menu to choose a voice.</div>' +
+      '</div>';
     list.parentNode.insertBefore(hint, list);
 
     function sync() {
@@ -295094,6 +295132,509 @@ height: 34px;
 })();
 </script>
 <!-- ===================== /OLYMPUS UI ADDITIONS ===================== -->
+
+<style id="olympus-study-guide-puzzle-selection-styles">
+/* Study empty-state guide: compact and scoped to the Study sidebar. */
+#opcsh-hint .opcsh-intro {
+  margin: 0 0 8px;
+  color: rgba(255,255,255,.62);
+  font-size: 11px;
+  line-height: 1.35;
+}
+#opcsh-hint .opcsh-guide {
+  display: grid;
+  gap: 5px;
+  max-height: min(48vh, 390px);
+  overflow-y: auto;
+  padding: 8px 8px 2px;
+  border-top: 1px solid rgba(255,255,255,.10);
+  text-align: left;
+  color: rgba(235,239,255,.78);
+  font-size: 10.5px;
+  line-height: 1.32;
+  scrollbar-width: thin;
+}
+#opcsh-hint .opcsh-guide > div {
+  position: relative;
+  padding-left: 10px;
+}
+#opcsh-hint .opcsh-guide > div::before {
+  content: "•";
+  position: absolute;
+  left: 0;
+  top: 0;
+  color: #ffd84d;
+}
+#opcsh-hint .opcsh-guide b { color: #ffe779; }
+
+/* Assignment action area: two compact rows, scoped to the admin form. */
+#assignments-section #olympusAssignmentCreateActions {
+  display: flex !important;
+  flex-direction: column !important;
+  width: 100%;
+  gap: 8px;
+  margin-top: 4px;
+}
+#assignments-section #olympusAssignmentCreateActions .olympus-assignment-save-btn {
+  display: block;
+  width: 100%;
+  min-height: 38px;
+}
+#assignments-section #olympusAssignmentCreateActions .olympus-assignment-secondary-actions {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 8px;
+  width: 100%;
+}
+#assignments-section #olympusAssignmentCreateActions .olympus-puzzle-selection-open-btn,
+#assignments-section #olympusAssignmentCreateActions .olympus-assignment-clear-btn {
+  width: 100%;
+  min-width: 0;
+  min-height: 36px;
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 800;
+}
+#assignments-section #olympusAssignmentCreateActions .olympus-puzzle-selection-open-btn {
+  border: 1px solid rgba(129,140,248,.58);
+  color: #e7eaff;
+  background: linear-gradient(135deg, rgba(79,70,229,.35), rgba(36,39,72,.96));
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.05);
+}
+#assignments-section #olympusAssignmentCreateActions .olympus-puzzle-selection-open-btn:hover {
+  border-color: rgba(165,180,252,.9);
+  background: linear-gradient(135deg, rgba(99,102,241,.52), rgba(36,39,72,.98));
+}
+
+/* Floating puzzle-range picker. Every selector is rooted at its unique ID. */
+#olympusAssignmentPuzzleRangeModal {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483646;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  box-sizing: border-box;
+  background: rgba(3,6,18,.76);
+  backdrop-filter: blur(5px);
+  -webkit-backdrop-filter: blur(5px);
+  overscroll-behavior: contain;
+}
+#olympusAssignmentPuzzleRangeModal[hidden] { display: none !important; }
+#olympusAssignmentPuzzleRangeModal .oapr-dialog {
+  position: relative;
+  width: min(520px, 96vw);
+  max-height: min(88vh, 720px);
+  overflow: auto;
+  padding: 18px;
+  border: 1px solid rgba(129,140,248,.55);
+  border-radius: 15px;
+  color: #f5f7ff;
+  background: linear-gradient(155deg, #202746, #11162b 72%);
+  box-shadow: 0 24px 70px rgba(0,0,0,.62), inset 0 1px 0 rgba(255,255,255,.05);
+  box-sizing: border-box;
+}
+#olympusAssignmentPuzzleRangeModal .oapr-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0 32px 6px 0;
+  color: #ffe477;
+  font-size: 17px;
+  font-weight: 900;
+}
+#olympusAssignmentPuzzleRangeModal .oapr-close {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 1px solid rgba(255,255,255,.18);
+  border-radius: 8px;
+  color: #fff;
+  background: rgba(255,255,255,.08);
+  font-size: 15px;
+  font-weight: 900;
+  cursor: pointer;
+}
+#olympusAssignmentPuzzleRangeModal .oapr-close:hover { background: rgba(239,68,68,.42); }
+#olympusAssignmentPuzzleRangeModal .oapr-subtitle {
+  margin: 0 0 14px;
+  color: #b9c2dc;
+  font-size: 12px;
+  line-height: 1.45;
+}
+#olympusAssignmentPuzzleRangeModal .oapr-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 12px;
+  padding: 5px 9px;
+  border: 1px solid rgba(129,140,248,.3);
+  border-radius: 999px;
+  color: #dce3ff;
+  background: rgba(99,102,241,.14);
+  font-size: 11px;
+  font-weight: 800;
+}
+#olympusAssignmentPuzzleRangeModal .oapr-section-title {
+  margin: 8px 0 8px;
+  color: #e7ebff;
+  font-size: 12px;
+  font-weight: 850;
+}
+#olympusAssignmentPuzzleRangeModal .oapr-presets {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 7px;
+}
+#olympusAssignmentPuzzleRangeModal .oapr-preset {
+  min-width: 0;
+  min-height: 34px;
+  padding: 7px 5px;
+  border: 1px solid rgba(129,140,248,.4);
+  border-radius: 8px;
+  color: #e8eaff;
+  background: rgba(49,58,103,.72);
+  font-size: 11px;
+  font-weight: 800;
+  cursor: pointer;
+}
+#olympusAssignmentPuzzleRangeModal .oapr-preset:hover,
+#olympusAssignmentPuzzleRangeModal .oapr-preset.is-active {
+  border-color: #facc15;
+  color: #fff2a8;
+  background: rgba(161,98,7,.34);
+}
+#olympusAssignmentPuzzleRangeModal .oapr-no-presets {
+  grid-column: 1 / -1;
+  padding: 10px;
+  border: 1px dashed rgba(255,255,255,.15);
+  border-radius: 8px;
+  color: #9eabc9;
+  font-size: 11px;
+  text-align: center;
+}
+#olympusAssignmentPuzzleRangeModal .oapr-range-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+#olympusAssignmentPuzzleRangeModal .oapr-range-field label {
+  display: block;
+  margin: 0 0 5px;
+  color: #b9c2dc;
+  font-size: 11px;
+  font-weight: 800;
+}
+#olympusAssignmentPuzzleRangeModal .oapr-range-field input {
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 9px 10px;
+  border: 1px solid rgba(129,140,248,.42);
+  border-radius: 8px;
+  color: #fff;
+  background: #11162b;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+#olympusAssignmentPuzzleRangeModal .oapr-preview {
+  min-height: 36px;
+  margin-top: 12px;
+  padding: 9px 10px;
+  border: 1px solid rgba(255,215,0,.2);
+  border-radius: 8px;
+  color: #ffe477;
+  background: rgba(255,215,0,.07);
+  font-size: 12px;
+  font-weight: 800;
+  line-height: 1.4;
+}
+#olympusAssignmentPuzzleRangeModal .oapr-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 14px;
+}
+#olympusAssignmentPuzzleRangeModal .oapr-footer button {
+  min-height: 36px;
+  padding: 8px 13px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 850;
+  cursor: pointer;
+}
+#olympusAssignmentPuzzleRangeModal .oapr-cancel {
+  border: 1px solid rgba(255,255,255,.18);
+  color: #e5e7eb;
+  background: rgba(255,255,255,.07);
+}
+#olympusAssignmentPuzzleRangeModal .oapr-apply {
+  border: 1px solid rgba(34,197,94,.5);
+  color: #071b11;
+  background: linear-gradient(135deg,#4ade80,#16a34a);
+}
+#olympusAssignmentPuzzleRangeModal .oapr-apply:disabled {
+  opacity: .42;
+  cursor: not-allowed;
+}
+@media (max-width: 480px) {
+  #olympusAssignmentPuzzleRangeModal .oapr-dialog { padding: 15px; }
+  #olympusAssignmentPuzzleRangeModal .oapr-presets { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+</style>
+
+
+<script id="olympus-assignment-puzzle-range-script">
+(function initOlympusAssignmentPuzzleRangePicker() {
+  "use strict";
+  if (window.__olympusAssignmentPuzzleRangePickerReady) return;
+  window.__olympusAssignmentPuzzleRangePickerReady = true;
+
+  const openButton = document.getElementById("olympusPuzzleSelectionOpenBtn");
+  const textarea = document.getElementById("assignPGN");
+  if (!openButton || !textarea) return;
+
+  const overlay = document.createElement("div");
+  overlay.id = "olympusAssignmentPuzzleRangeModal";
+  overlay.hidden = true;
+  overlay.setAttribute("role", "presentation");
+  overlay.innerHTML = `
+    <section class="oapr-dialog" role="dialog" aria-modal="true" aria-labelledby="oaprTitle">
+      <button type="button" class="oapr-close" data-oapr-close aria-label="Close puzzle selection" title="Close">✕</button>
+      <h3 class="oapr-header" id="oaprTitle">🧩 Puzzle Selection</h3>
+      <p class="oapr-subtitle">Choose a quick preset or enter an inclusive puzzle range. Press OK to keep only that range in this assignment.</p>
+      <div class="oapr-count" id="oaprAvailableCount">0 puzzles available</div>
+      <div class="oapr-section-title">Quick selection</div>
+      <div class="oapr-presets" id="oaprPresets"></div>
+      <div class="oapr-section-title" style="margin-top:15px">Manual range</div>
+      <div class="oapr-range-row">
+        <div class="oapr-range-field">
+          <label for="oaprRangeFrom">From puzzle</label>
+          <input id="oaprRangeFrom" type="number" min="1" step="1" inputmode="numeric" placeholder="1">
+        </div>
+        <div class="oapr-range-field">
+          <label for="oaprRangeTo">To puzzle</label>
+          <input id="oaprRangeTo" type="number" min="1" step="1" inputmode="numeric" placeholder="50">
+        </div>
+      </div>
+      <div class="oapr-preview" id="oaprPreview" aria-live="polite">Select a range.</div>
+      <div class="oapr-footer">
+        <button type="button" class="oapr-cancel" data-oapr-close>Cancel</button>
+        <button type="button" class="oapr-apply" id="oaprApply" disabled>OK — Apply selection</button>
+      </div>
+    </section>
+  `;
+  document.body.appendChild(overlay);
+
+  const fromInput = overlay.querySelector("#oaprRangeFrom");
+  const toInput = overlay.querySelector("#oaprRangeTo");
+  const presetBox = overlay.querySelector("#oaprPresets");
+  const availableLabel = overlay.querySelector("#oaprAvailableCount");
+  const preview = overlay.querySelector("#oaprPreview");
+  const applyButton = overlay.querySelector("#oaprApply");
+  const dialog = overlay.querySelector(".oapr-dialog");
+
+  let sourcePuzzles = [];
+  let lastFocusedElement = null;
+
+  function readCurrentPuzzles() {
+    const bridge = window.__olympusAssignmentPuzzleRangeBridge;
+    if (bridge && typeof bridge.getPuzzles === "function") {
+      try {
+        const parsed = bridge.getPuzzles();
+        if (Array.isArray(parsed)) {
+          return parsed.filter(item => String(item || "").trim());
+        }
+      } catch (error) {
+        console.warn("Puzzle Selection: canonical PGN reader failed; using isolated fallback.", error);
+      }
+    }
+
+    // Safe fallback mirrors splitAssignmentPGNIntoCards exactly. The main
+    // module bridge above is preferred so the picker and visible card count
+    // always use the same parser.
+    const raw = String(textarea.value || "").trim();
+    if (!raw) return [];
+    const text = raw.replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
+    const matches = [...text.matchAll(/^\[Event\s+/gmi)];
+    if (!matches.length) return [text];
+
+    const puzzles = [];
+    for (let i = 0; i < matches.length; i++) {
+      const start = matches[i].index;
+      const end = i + 1 < matches.length ? matches[i + 1].index : text.length;
+      const puzzle = text.slice(start, end).trim();
+      if (puzzle) puzzles.push(puzzle);
+    }
+    return puzzles;
+  }
+
+  function setRange(start, end) {
+    fromInput.value = String(start);
+    toInput.value = String(end);
+    updatePreview();
+  }
+
+  function currentRange() {
+    const start = Number(fromInput.value);
+    const end = Number(toInput.value);
+    const total = sourcePuzzles.length;
+    const valid = total > 0 &&
+      Number.isInteger(start) && Number.isInteger(end) &&
+      start >= 1 && end >= start && end <= total;
+    return { start, end, total, valid, count: valid ? end - start + 1 : 0 };
+  }
+
+  function updatePreview() {
+    const range = currentRange();
+    applyButton.disabled = !range.valid;
+    presetBox.querySelectorAll(".oapr-preset").forEach(button => {
+      const isActive = Number(button.dataset.start) === range.start &&
+        Number(button.dataset.end) === range.end && range.valid;
+      button.classList.toggle("is-active", isActive);
+    });
+
+    if (!range.total) {
+      preview.textContent = "No puzzles are loaded. Import or load a PGN first.";
+      preview.style.color = "#fca5a5";
+    } else if (!range.valid) {
+      preview.textContent = `Enter a valid range from 1 to ${range.total}; the end must be equal to or greater than the start.`;
+      preview.style.color = "#fca5a5";
+    } else {
+      preview.textContent = `Ready: ${range.count} of ${range.total} puzzles (Puzzle ${range.start}–${range.end}).`;
+      preview.style.color = "#ffe477";
+    }
+  }
+
+  function renderPresets() {
+    presetBox.replaceChildren();
+    const total = sourcePuzzles.length;
+    const sizes = [5, 10, 20, 30].filter(size => size <= total);
+
+    if (!sizes.length) {
+      const note = document.createElement("div");
+      note.className = "oapr-no-presets";
+      note.textContent = total
+        ? `Only ${total} puzzle${total === 1 ? " is" : "s are"} available. Use the manual range below.`
+        : "No puzzles are loaded yet. Quick selections will appear after loading a PGN.";
+      presetBox.appendChild(note);
+      return;
+    }
+
+    sizes.forEach(size => {
+      const first = document.createElement("button");
+      first.type = "button";
+      first.className = "oapr-preset";
+      first.textContent = `First ${size}`;
+      first.dataset.start = "1";
+      first.dataset.end = String(size);
+      first.addEventListener("click", () => setRange(1, size));
+      presetBox.appendChild(first);
+
+      const last = document.createElement("button");
+      last.type = "button";
+      last.className = "oapr-preset";
+      last.textContent = `Last ${size}`;
+      last.dataset.start = String(total - size + 1);
+      last.dataset.end = String(total);
+      last.addEventListener("click", () => setRange(total - size + 1, total));
+      presetBox.appendChild(last);
+    });
+  }
+
+  function openModal() {
+    sourcePuzzles = readCurrentPuzzles();
+    const total = sourcePuzzles.length;
+    availableLabel.textContent = `${total} puzzle${total === 1 ? "" : "s"} available`;
+    fromInput.max = String(Math.max(1, total));
+    toInput.max = String(Math.max(1, total));
+    renderPresets();
+    if (total) setRange(1, total);
+    else {
+      fromInput.value = "1";
+      toInput.value = "";
+      updatePreview();
+    }
+
+    lastFocusedElement = document.activeElement;
+    overlay.hidden = false;
+    requestAnimationFrame(() => {
+      if (total) fromInput.focus();
+      else overlay.querySelector("[data-oapr-close]")?.focus();
+    });
+  }
+
+  function closeModal() {
+    overlay.hidden = true;
+    if (lastFocusedElement && typeof lastFocusedElement.focus === "function") {
+      lastFocusedElement.focus();
+    }
+  }
+
+  openButton.addEventListener("click", event => {
+    event.preventDefault();
+    event.stopPropagation();
+    openModal();
+  });
+
+  fromInput.addEventListener("input", updatePreview);
+  toInput.addEventListener("input", updatePreview);
+
+  overlay.addEventListener("click", event => {
+    if (event.target === overlay) closeModal();
+  });
+
+  // Close buttons are handled directly because dialog clicks do not bubble
+  // to the overlay (the dialog intentionally stops propagation).
+  dialog.querySelectorAll("[data-oapr-close]").forEach(button => {
+    button.addEventListener("click", event => {
+      event.preventDefault();
+      closeModal();
+    });
+  });
+
+  dialog.addEventListener("click", event => event.stopPropagation());
+
+  document.addEventListener("keydown", event => {
+    if (overlay.hidden) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeModal();
+    } else if (event.key === "Enter" && !applyButton.disabled &&
+               (event.target === fromInput || event.target === toInput)) {
+      event.preventDefault();
+      applyButton.click();
+    }
+  });
+
+  applyButton.addEventListener("click", () => {
+    const range = currentRange();
+    if (!range.valid) return;
+
+    const selected = sourcePuzzles.slice(range.start - 1, range.end);
+    if (!selected.length) return;
+
+    const bridge = window.__olympusAssignmentPuzzleRangeBridge;
+    if (bridge && typeof bridge.applyPuzzles === "function") {
+      if (!bridge.applyPuzzles(selected)) return;
+    } else {
+      // Fallback keeps the source textarea correct; the canonical module
+      // bridge is normally ready before an admin can open this dialog.
+      textarea.value = selected.join("\n\n");
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    closeModal();
+  });
+
+})();
+</script>
 
 </body>
 <img id="academyLogo" src="favicons.png" style="display:none;" />
