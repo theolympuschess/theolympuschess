@@ -230903,11 +230903,22 @@ showJoinBanner(
 
 document.addEventListener("DOMContentLoaded",()=>{
 
-const btn=document.getElementById("coachToggleBtn");
+  // Coach Avatar OFF by default
+  window.coachEnabled = false;
 
-if(btn){
-btn.addEventListener("click",toggleCoachSystem);
-}
+  const btn = document.getElementById("coachToggleBtn");
+  const container = document.getElementById("studyCoachContainer");
+
+  // Hide avatar initially
+  if(container){
+    container.style.display = "none";
+  }
+
+  // Show button as OFF
+  if(btn){
+    btn.classList.add("off");
+    btn.addEventListener("click", toggleCoachSystem);
+  }
 
 });
 
@@ -286326,6 +286337,1136 @@ if (document.readyState === "loading") {
   );
 })();
 
+
+// =============================================================
+// OLYMPUS STUDY — LAZY LICHESS OPENING REFERENCE (ISOLATED)
+// Runs only while the Study > Reference sub-tab is visible.
+// Uses the public Lichess Opening Explorer API; no local DB.
+// =============================================================
+(() => {
+  "use strict";
+
+  const ROOT_ID = "study-section";
+  const TOKEN_HELP_URL = "https://lichess.org/account/oauth/token";
+  const EXPLORER_BASE = "https://explorer.lichess.org";
+  const LICHESS_BASE = "https://lichess.org";
+  const CACHE_LIMIT = 48;
+  const DEBOUNCE_MS = 320;
+  const RATE_LIMIT_MS = 60000;
+  const TOKEN_STORAGE_KEY = "olympus.study.reference.lichessToken.v1";
+
+  function readSavedToken() {
+    try { return localStorage.getItem(TOKEN_STORAGE_KEY) || ""; }
+    catch (_) { return ""; }
+  }
+
+  function persistToken(token) {
+    try {
+      if (token) localStorage.setItem(TOKEN_STORAGE_KEY, token);
+      else localStorage.removeItem(TOKEN_STORAGE_KEY);
+      return true;
+    } catch (error) {
+      console.warn("Olympus Study Reference: browser storage is unavailable.", error);
+      return false;
+    }
+  }
+
+  const state = {
+    selected: false,
+    source: "masters",
+    playerColor: "white",
+    token: readSavedToken(),
+    requestId: 0,
+    timer: 0,
+    cooldownUntil: 0,
+    cache: new Map(),
+    activeController: null,
+    activePromise: null,
+    activeKind: "",
+    lastKey: "",
+    lastData: null,
+    lastSource: "masters",
+    importBusy: false,
+    refreshAfterImport: false,
+    mutationObserver: null,
+    visibilityObserver: null,
+    dom: null
+  };
+
+  function addScopedStyles() {
+    if (document.getElementById("olympus-study-reference-v1-css")) return;
+    const style = document.createElement("style");
+    style.id = "olympus-study-reference-v1-css";
+    style.textContent = `
+      /* The Reference pane shares the complete Notation panel height. */
+      #${ROOT_ID} .study-notation {
+        display:flex !important; flex:1 1 0% !important; flex-direction:column !important;
+        height:0 !important; max-height:none !important; min-height:0 !important;
+        overflow:hidden !important;
+      }
+      #${ROOT_ID} .study-notation-heading { flex:0 0 auto; }
+      /* Hide Opening label only in Reference mode */
+#${ROOT_ID} .study-notation.osr-reference-active > .study-notation-heading {
+  display: none !important;
+}
+      #${ROOT_ID} .osr-pane-tabs {
+        display:flex; align-items:center; gap:5px; flex:0 0 auto;
+        padding:3px 0 5px; border-bottom:1px solid rgba(255,255,255,.08);
+        margin:0 0 5px;
+      }
+      #${ROOT_ID} .osr-pane-tab {
+        appearance:none; border:1px solid rgba(255,255,255,.12);
+        background:rgba(255,255,255,.045); color:#cbd2e5;
+        border-radius:6px; padding:4px 10px; min-height:25px;
+        font-size:10px; line-height:1.1; font-weight:800; cursor:pointer;
+        transition:background .15s ease,color .15s ease,border-color .15s ease;
+      }
+      #${ROOT_ID} .osr-pane-tab:hover { border-color:rgba(255,215,0,.45); color:#fff; }
+      #${ROOT_ID} .osr-pane-tab.active {
+        background:linear-gradient(135deg,rgba(255,215,0,.22),rgba(255,185,45,.10));
+        border-color:rgba(255,215,0,.65); color:#ffe477;
+      }
+      #${ROOT_ID} #studyNotation {
+        flex:1 1 0%; height:0; max-height:none; min-height:0; min-width:0; overflow-y:auto;
+      }
+      #${ROOT_ID} .osr-panel {
+        display:none; flex:1 1 0%; height:0; max-height:none; min-height:0; min-width:0;
+        flex-direction:column; overflow:hidden; color:#e8ebf7;
+        font-family:inherit; font-size:12px;
+      }
+      #${ROOT_ID} .osr-controls {
+        flex:0 0 auto; display:flex; flex-direction:column; gap:5px;
+        padding:1px 0 5px; border-bottom:1px solid rgba(255,255,255,.08);
+      }
+      #${ROOT_ID} .osr-source-row { display:flex; gap:4px; align-items:center; flex-wrap:wrap; }
+      #${ROOT_ID} .osr-source-btn, #${ROOT_ID} .osr-small-btn {
+        appearance:none; border:1px solid rgba(255,255,255,.12);
+        border-radius:6px; padding:4px 8px; min-height:24px;
+        color:#d7dced; background:rgba(255,255,255,.055);
+        font-size:10px; line-height:1.1; font-weight:800; cursor:pointer;
+      }
+      #${ROOT_ID} .osr-source-btn.active {
+        color:#14172a; background:#f3d15b; border-color:#f3d15b;
+      }
+      #${ROOT_ID} .osr-small-btn:hover, #${ROOT_ID} .osr-source-btn:hover {
+        filter:brightness(1.12); border-color:rgba(255,215,0,.5);
+      }
+      #${ROOT_ID} .osr-player-controls { display:flex; gap:5px; align-items:center; }
+      #${ROOT_ID} .osr-player-controls[hidden], #${ROOT_ID} .osr-auth-connected[hidden],
+      #${ROOT_ID} .osr-auth-needed[hidden], #${ROOT_ID} .osr-progress[hidden] { display:none !important; }
+      #${ROOT_ID} .osr-input, #${ROOT_ID} .osr-select {
+        min-width:0; margin:0 !important; padding:4px 7px !important;
+        height:25px; border-radius:6px; background:#171b35;
+        color:#f4f5fb; border:1px solid rgba(255,255,255,.14);
+        font-size:10px; line-height:1.1; box-shadow:none;
+      }
+      #${ROOT_ID} .osr-player-controls .osr-input { flex:1 1 auto; }
+      #${ROOT_ID} .osr-select { flex:0 0 82px; width:82px; }
+      #${ROOT_ID} .osr-auth-needed, #${ROOT_ID} .osr-auth-connected {
+        display:flex; align-items:center; gap:5px; min-width:0; flex-wrap:wrap;
+        padding:5px 7px; border:1px solid rgba(255,255,255,.10);
+        background:rgba(9,12,29,.35); border-radius:7px;
+      }
+      #${ROOT_ID} .osr-auth-copy { flex:1 1 145px; min-width:120px; color:#aeb8d1; font-size:9px; line-height:1.3; }
+      #${ROOT_ID} .osr-auth-copy a { color:#8fc8ff; text-decoration:underline; }
+      #${ROOT_ID} .osr-token-input { flex:1 1 120px; }
+      #${ROOT_ID} .osr-connected-label { flex:1 1 auto; color:#72d89c; font-size:10px; font-weight:800; }
+      #${ROOT_ID} .osr-progress { display:flex; flex-direction:column; gap:3px; }
+      #${ROOT_ID} .osr-progress-label { color:#b8c0d8; font-size:9px; }
+      #${ROOT_ID} .osr-progress-track { height:4px; width:100%; overflow:hidden; border-radius:99px; background:rgba(255,255,255,.10); }
+      #${ROOT_ID} .osr-progress-bar {
+        width:34%; height:100%; border-radius:99px;
+        background:linear-gradient(90deg,#48b5ff,#f4d35e,#48b5ff);
+        transform:translateX(-120%); animation:osrReferenceProgress 1.15s ease-in-out infinite;
+      }
+      @keyframes osrReferenceProgress {
+        0% { transform:translateX(-120%); }
+        100% { transform:translateX(330%); }
+      }
+      #${ROOT_ID} .osr-scroll {
+        flex:1 1 0%; height:0; min-height:0; overflow-y:auto; overflow-x:hidden;
+        padding:4px 4px 7px 0; overscroll-behavior:contain;
+        scrollbar-width:thin; scrollbar-color:rgba(210,218,232,.65) rgba(255,255,255,.05);
+      }
+      #${ROOT_ID} .osr-scroll::-webkit-scrollbar { width:8px; }
+      #${ROOT_ID} .osr-scroll::-webkit-scrollbar-thumb { background:rgba(190,201,222,.58); border:2px solid rgba(20,25,46,.8); border-radius:8px; }
+      #${ROOT_ID} .osr-scroll::-webkit-scrollbar-thumb:hover { background:rgba(224,231,243,.82); }
+      #${ROOT_ID} .osr-empty { padding:12px 9px; border:1px dashed rgba(255,255,255,.14); border-radius:7px; color:#aeb8d1; text-align:center; font-size:10px; line-height:1.45; }
+      #${ROOT_ID} .osr-section { margin:0 0 8px; }
+      #${ROOT_ID} .osr-section-title { display:flex; justify-content:space-between; align-items:center; gap:6px; margin:4px 0 5px; color:#f4d86a; font-size:10px; font-weight:900; }
+      #${ROOT_ID} .osr-opening-card {
+        padding:7px 8px; border:1px solid rgba(255,215,0,.14); border-radius:7px;
+        background:linear-gradient(135deg,rgba(255,215,0,.065),rgba(255,255,255,.02));
+      }
+      #${ROOT_ID} .osr-opening-kicker { color:#8f9ab7; font-size:8px; font-weight:800; letter-spacing:.08em; text-transform:uppercase; }
+      #${ROOT_ID} .osr-opening-name { margin-top:2px; color:#ffe17b; font-size:13px; font-weight:900; line-height:1.22; overflow-wrap:anywhere; }
+      #${ROOT_ID} .osr-opening-eco { margin-top:2px; color:#9eabc8; font-size:9px; }
+      #${ROOT_ID} .osr-total { margin-top:4px; color:#c7cde0; font-size:9px; }
+      #${ROOT_ID} .osr-stats { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:4px; margin-top:5px; }
+      #${ROOT_ID} .osr-stat { min-width:0; padding:4px 3px; text-align:center; border:1px solid rgba(255,255,255,.07); background:rgba(7,10,25,.24); border-radius:5px; }
+      #${ROOT_ID} .osr-stat-label { color:#9fa9c2; font-size:8px; }
+      #${ROOT_ID} .osr-stat-value { margin-top:1px; color:#f5f6fb; font-size:11px; font-weight:900; font-variant-numeric:tabular-nums; }
+      #${ROOT_ID} .osr-stat-pct { margin-top:0; color:#adb7d0; font-size:9px; }
+      #${ROOT_ID} .osr-result-bar, #${ROOT_ID} .osr-move-bar { display:flex; height:8px; width:100%; overflow:hidden; border-radius:99px; background:rgba(255,255,255,.08); }
+      #${ROOT_ID} .osr-result-bar { margin-top:5px; }
+      #${ROOT_ID} .osr-white { background:#d9dce3; }
+      #${ROOT_ID} .osr-draw { background:#9098a9; }
+      #${ROOT_ID} .osr-black { background:#424a5e; }
+      #${ROOT_ID} .osr-move-list, #${ROOT_ID} .osr-game-list { display:flex; flex-direction:column; gap:3px; }
+      #${ROOT_ID} .osr-move-head { display:grid; grid-template-columns:minmax(42px, .72fr) 42px 42px minmax(92px,1.7fr) 30px; gap:4px; align-items:center; padding:0 4px 3px; color:#9fa9bf; font-size:8px; border-bottom:1px solid rgba(255,255,255,.08); }
+      #${ROOT_ID} .osr-move-head span:nth-child(4) { text-align:center; }
+      #${ROOT_ID} .osr-move-row { display:grid; grid-template-columns:minmax(42px, .72fr) 42px 42px minmax(92px,1.7fr) 30px; gap:4px; align-items:center; min-height:23px; padding:3px 4px; border:0; border-radius:3px; background:rgba(255,255,255,.025); }
+      #${ROOT_ID} .osr-move-row:nth-child(even) { background:rgba(255,255,255,.055); }
+      #${ROOT_ID} .osr-move-row:hover { background:rgba(255,255,255,.09); }
+      #${ROOT_ID} .osr-move-san { color:#f6f7fc; font-size:11px; font-weight:800; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+      #${ROOT_ID} .osr-move-frequency, #${ROOT_ID} .osr-move-games { color:#b6bfd2; font-size:8px; font-variant-numeric:tabular-nums; white-space:nowrap; }
+      #${ROOT_ID} .osr-move-games { text-align:right; }
+      #${ROOT_ID} .osr-move-bar { height:13px; gap:0; border:1px solid rgba(255,255,255,.10); background:rgba(255,255,255,.05); }
+      #${ROOT_ID} .osr-move-bar span { display:flex; align-items:center; justify-content:center; min-width:0; overflow:hidden; color:#202333; font-size:8px; font-weight:800; line-height:1; white-space:nowrap; }
+      #${ROOT_ID} .osr-move-bar span.osr-draw, #${ROOT_ID} .osr-move-bar span.osr-black { color:#f3f4f8; }
+      #${ROOT_ID} .osr-move-opening { grid-column:1 / 5; margin-top:-1px; color:#a8b4d2; font-size:8px; line-height:1.2; }
+      #${ROOT_ID} .osr-move-count { color:#c5cee3; font-size:8px; white-space:nowrap; text-align:center; }
+      #${ROOT_ID} .osr-play-move { justify-self:end; align-self:center; min-width:28px; padding:3px 4px; font-size:8px; line-height:1; border-radius:4px; }
+      #${ROOT_ID} .osr-game-card { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:3px 6px; align-items:center; padding:5px 6px; border:0; border-bottom:1px solid rgba(255,255,255,.075); border-radius:2px; background:rgba(255,255,255,.025); }
+      #${ROOT_ID} .osr-game-card:nth-child(even) { background:rgba(255,255,255,.05); }
+      #${ROOT_ID} .osr-game-players { color:#f0f2fa; font-size:10px; font-weight:800; line-height:1.25; overflow-wrap:anywhere; }
+      #${ROOT_ID} .osr-game-detail { display:flex; flex-wrap:wrap; gap:3px 7px; color:#9da8c2; font-size:8px; grid-column:1; }
+      #${ROOT_ID} .osr-game-result { color:#ffe076; font-weight:900; }
+      #${ROOT_ID} .osr-open-game { grid-column:2; grid-row:1 / span 2; align-self:center; padding:4px 6px; font-size:8px; }
+      #${ROOT_ID} .osr-small-note { color:#8995b2; font-size:8px; line-height:1.35; margin:5px 0 3px; }
+      #${ROOT_ID} .osr-footer { margin-top:7px; padding:6px 2px 2px; border-top:1px solid rgba(255,255,255,.08); }
+      #${ROOT_ID} .osr-footer .osr-auth-connected { margin-top:5px; padding:5px 6px; }
+      #${ROOT_ID} .osr-status { min-height:12px; padding:3px 0 0; color:#aeb8d1; font-size:8px; line-height:1.3; overflow-wrap:anywhere; }
+      #${ROOT_ID} .osr-status.error { color:#ff949c; }
+      #${ROOT_ID} .osr-status.success { color:#83e2ab; }
+      #${ROOT_ID} .osr-small-btn:disabled, #${ROOT_ID} .osr-play-move:disabled, #${ROOT_ID} .osr-open-game:disabled { opacity:.5; cursor:wait; }
+      @media (max-width:700px) {
+        #${ROOT_ID} .osr-auth-needed, #${ROOT_ID} .osr-auth-connected { align-items:stretch; }
+        #${ROOT_ID} .osr-source-row { gap:4px; }
+        #${ROOT_ID} .osr-source-btn { flex:1 1 auto; }
+        #${ROOT_ID} .osr-move-head, #${ROOT_ID} .osr-move-row { grid-template-columns: minmax(35px,.65fr) 32px 35px minmax(70px,1.5fr) 27px; gap:3px; }
+      }
+      @media (prefers-reduced-motion:reduce) {
+        #${ROOT_ID} .osr-progress-bar { animation-duration:2.8s; }
+        #${ROOT_ID} .osr-pane-tab, #${ROOT_ID} .osr-source-btn, #${ROOT_ID} .osr-small-btn { transition:none; }
+      }
+        /* =========================================
+   OLYMPUS REFERENCE — TEXT CLARITY
+   ========================================= */
+
+/* Opening information */
+#study-section .osr-opening-kicker {
+  color: #c2cce3 !important;
+  font-size: 10px !important;
+  font-weight: 800 !important;
+}
+
+#study-section .osr-opening-eco {
+  color: #d0d8eb !important;
+  font-size: 11px !important;
+  font-weight: 600 !important;
+}
+
+#study-section .osr-total {
+  color: #edf1ff !important;
+  font-size: 11px !important;
+  font-weight: 600 !important;
+}
+
+/* Win / Draw / Loss statistics */
+#study-section .osr-stat-label {
+  color: #d5dced !important;
+  font-size: 10px !important;
+  font-weight: 700 !important;
+}
+
+#study-section .osr-stat-value {
+  color: #ffffff !important;
+  font-weight: 900 !important;
+}
+
+#study-section .osr-stat-pct {
+  color: #e0e6f5 !important;
+  font-size: 10px !important;
+  font-weight: 600 !important;
+}
+
+/* Move names and opening variations */
+#study-section .osr-move-san {
+  color: #ffffff !important;
+  font-weight: 900 !important;
+}
+
+#study-section .osr-move-opening {
+  color: #d0dbf1 !important;
+  font-size: 11px !important;
+  font-weight: 600 !important;
+}
+
+#study-section .osr-move-meta {
+  color: #bac6df !important;
+  font-size: 10px !important;
+  font-weight: 600 !important;
+}
+
+#study-section .osr-move-count {
+  color: #edf1ff !important;
+  font-size: 10px !important;
+  font-weight: 700 !important;
+}
+
+/* Reference game listings */
+#study-section .osr-game-players {
+  color: #ffffff !important;
+  font-size: 12px !important;
+  font-weight: 800 !important;
+}
+
+#study-section .osr-game-detail {
+  color: #cbd5e9 !important;
+  font-size: 10px !important;
+  font-weight: 600 !important;
+}
+
+#study-section .osr-game-result {
+  color: #ffe58a !important;
+  font-weight: 900 !important;
+}
+
+/* Small explanatory text */
+#study-section .osr-small-note {
+  color: #c2cce3 !important;
+  font-size: 10px !important;
+  font-weight: 600 !important;
+}
+    `;
+    document.head.appendChild(style);
+  }
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function isStudyVisible() {
+    const section = document.getElementById(ROOT_ID);
+    if (!section) return false;
+    const cs = getComputedStyle(section);
+    return cs.display !== "none" && cs.visibility !== "hidden" && section.getClientRects().length > 0;
+  }
+
+  function setStatus(message, kind = "") {
+    if (!state.dom || !state.dom.status) return;
+    state.dom.status.textContent = message || "";
+    state.dom.status.className = "osr-status" + (kind ? " " + kind : "");
+  }
+
+  function setBusy(isBusy, message = "Fetching opening references from Lichess…") {
+    if (!state.dom) return;
+    state.dom.progress.hidden = !isBusy;
+    state.dom.progressLabel.textContent = isBusy ? message : "";
+    state.dom.refresh.disabled = !!isBusy;
+  }
+
+  function updateAuthUi() {
+    if (!state.dom) return;
+    const connected = !!state.token;
+    state.dom.authNeeded.hidden = connected;
+    state.dom.authConnected.hidden = !connected;
+  }
+
+  function updateSourceUi() {
+    if (!state.dom) return;
+    state.dom.sourceButtons.forEach(button => {
+      const active = button.dataset.osrSource === state.source;
+      button.classList.toggle("active", active);
+      button.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+    state.dom.playerControls.hidden = state.source !== "player";
+  }
+
+  function stopExplorerRequest() {
+    state.requestId++;
+    clearTimeout(state.timer);
+    state.timer = 0;
+    if (state.activeKind === "explorer" && state.activeController) {
+      try { state.activeController.abort(); } catch (_) {}
+    }
+    setBusy(false);
+  }
+
+  function pauseForHiddenStudy() {
+    clearTimeout(state.timer);
+    state.timer = 0;
+    if (state.activeKind === "explorer" && state.activeController) {
+      state.requestId++;
+      try { state.activeController.abort(); } catch (_) {}
+    }
+    setBusy(false);
+  }
+
+  function buildCurrentPath() {
+    if (!studyMoveTreeRoot || !studyChess) return null;
+    const root = studyMoveTreeRoot;
+    const current = studyCurrentNode || root;
+    const reverse = [];
+    let node = current;
+    while (node && node !== root) {
+      const move = node.move;
+      if (move && move.from && move.to) {
+        reverse.push(String(move.from + move.to + (move.promotion || "")).toLowerCase());
+      }
+      node = node.parent;
+    }
+    if (node !== root) return null;
+    reverse.reverse();
+    const fen = String(root.fen || "").trim();
+    if (!fen) return null;
+    return { fen, play: reverse, currentFen: String(current.fen || studyChess.fen() || "") };
+  }
+
+  function makeQueryUrl(path) {
+    const params = new URLSearchParams();
+    params.set("fen", path.fen);
+    if (path.play.length) params.set("play", path.play.join(","));
+    params.set("moves", "12");
+    if (state.source === "masters") {
+      params.set("topGames", "15");
+    } else if (state.source === "lichess") {
+      params.set("topGames", "4");
+      params.set("recentGames", "4");
+    } else {
+      const player = state.dom.playerName.value.trim();
+      if (!player) return { error: "Enter a Lichess username to search that player's games." };
+      params.set("player", player);
+      params.set("color", state.dom.playerColor.value);
+      params.set("recentGames", "8");
+    }
+    return {
+      url: EXPLORER_BASE + "/" + state.source + "?" + params.toString(),
+      player: state.source === "player" ? state.dom.playerName.value.trim().toLowerCase() : "",
+      color: state.source === "player" ? state.dom.playerColor.value : ""
+    };
+  }
+
+  function makeCacheKey(path, queryInfo) {
+    return [state.source, path.fen, path.play.join(","), queryInfo.player || "", queryInfo.color || ""].join("|_");
+  }
+
+  function cacheSet(key, data) {
+    if (state.cache.has(key)) state.cache.delete(key);
+    state.cache.set(key, data);
+    while (state.cache.size > CACHE_LIMIT) {
+      const oldest = state.cache.keys().next().value;
+      state.cache.delete(oldest);
+    }
+  }
+
+  async function oneAtATimeFetch(url, accept, kind, requestId = 0) {
+    // Opening Explorer asks clients to make one request at a time.
+    // Cancel stale Explorer work; a running PGN import is allowed to finish
+    // before the next position query starts.
+    if (state.activeController) {
+      const letPgnFinish = kind === "explorer" && state.activeKind === "pgn";
+      if (!letPgnFinish) {
+        try { state.activeController.abort(); } catch (_) {}
+      }
+    }
+    if (state.activePromise) {
+      try { await state.activePromise; } catch (_) {}
+    }
+    if (kind === "explorer" && requestId !== state.requestId) {
+      const abortError = new Error("Stale position request");
+      abortError.name = "AbortError";
+      throw abortError;
+    }
+
+    const controller = new AbortController();
+    state.activeController = controller;
+    state.activeKind = kind;
+    const timeout = setTimeout(() => controller.abort(), 45000);
+    const task = (async () => {
+      const response = await fetch(url, {
+        method: "GET",
+        mode: "cors",
+        cache: "no-store",
+        credentials: "omit",
+        headers: {
+          "Authorization": "Bearer " + state.token,
+          "Accept": accept
+        },
+        signal: controller.signal
+      });
+      const body = await response.text();
+      return { response, body };
+    })();
+    state.activePromise = task;
+    try {
+      return await task;
+    } finally {
+      clearTimeout(timeout);
+      if (state.activePromise === task) state.activePromise = null;
+      if (state.activeController === controller) {
+        state.activeController = null;
+        state.activeKind = "";
+      }
+    }
+  }
+
+  function countTotal(row) {
+    return Math.max(0, Number(row && row.white || 0)) +
+      Math.max(0, Number(row && row.draws || 0)) +
+      Math.max(0, Number(row && row.black || 0));
+  }
+
+  function percent(value, total) {
+    return total > 0 ? Math.round((Number(value || 0) / total) * 100) : 0;
+  }
+
+  function addResultBar(parent, values) {
+    const total = countTotal(values);
+    const bar = el("div", "osr-result-bar");
+    const parts = [
+      ["osr-white", values.white],
+      ["osr-draw", values.draws],
+      ["osr-black", values.black]
+    ];
+    parts.forEach(([className, value]) => {
+      const segment = el("span", className);
+      segment.style.width = total ? (Number(value || 0) / total * 100) + "%" : "0%";
+      bar.appendChild(segment);
+    });
+    parent.appendChild(bar);
+  }
+
+  function renderOpeningStats(data) {
+    const section = el("section", "osr-section");
+    const opening = data.opening || null;
+    const card = el("div", "osr-opening-card");
+    card.appendChild(el("div", "osr-opening-kicker", "Current position reference"));
+    card.appendChild(el("div", "osr-opening-name", opening && opening.name ? opening.name : "No named opening found"));
+    if (opening && opening.eco) card.appendChild(el("div", "osr-opening-eco", "ECO " + opening.eco));
+    const total = countTotal(data);
+    card.appendChild(el("div", "osr-total", total.toLocaleString() + " reference games in this position"));
+    const stats = el("div", "osr-stats");
+    [
+      ["White wins", data.white, "osr-white"],
+      ["Draws", data.draws, "osr-draw"],
+      ["Black wins", data.black, "osr-black"]
+    ].forEach(([label, value, color]) => {
+      const stat = el("div", "osr-stat");
+      stat.appendChild(el("div", "osr-stat-label", label));
+      stat.appendChild(el("div", "osr-stat-value", Number(value || 0).toLocaleString()));
+      stat.appendChild(el("div", "osr-stat-pct", percent(value, total) + "%"));
+      stats.appendChild(stat);
+    });
+    card.appendChild(stats);
+    addResultBar(card, data);
+    section.appendChild(card);
+    return section;
+  }
+
+  function playReferenceMove(uci, button) {
+    if (!studyChess || !studyBoard || !studyMoveTreeRoot || !studyCurrentNode) {
+      setStatus("Load a Study chapter before playing a reference move.", "error");
+      return;
+    }
+    const moveText = String(uci || "").toLowerCase();
+    if (!/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(moveText)) {
+      setStatus("Lichess returned an invalid move code.", "error");
+      return;
+    }
+    const move = studyChess.move({
+      from: moveText.slice(0, 2),
+      to: moveText.slice(2, 4),
+      ...(moveText.length > 4 ? { promotion: moveText[4] } : {})
+    });
+    if (!move) {
+      setStatus("That continuation is not legal from the current Study position.", "error");
+      return;
+    }
+
+    try {
+      if (move.flags && (move.flags.includes("k") || move.flags.includes("q"))) playSound("castle");
+      else if (move.captured) playSound("capture");
+      else playSound("move");
+      if (studyChess.in_check()) playSound("check");
+    } catch (_) {}
+
+    highlightLastMove(move.from, move.to);
+    addStudyMoveToTree(move);
+    if (studyState && Number.isInteger(studyState.currentChapterIndex) && studyState.currentChapterIndex >= 0) {
+      studyState.chapterTrees[studyState.currentChapterIndex] = studyMoveTreeRoot;
+    }
+
+    // Keep the legacy Study move list in sync, exactly like a board move.
+    try {
+      const absoluteIndex = currentMoveIndex >= 0 ? currentMoveIndex + 1 : studyMoves.length;
+      studyMoves.push({ san: move.san, absoluteIndex, fen: studyChess.fen() });
+      appendInlineVariation(move.san, absoluteIndex, studyChess.fen());
+    } catch (error) {
+      console.warn("Study reference move legacy-list sync:", error);
+    }
+
+    renderStudyNotationTree();
+    try { showStudyMoveMarker(studyCurrentNode); } catch (_) {}
+    studyBoard.position(studyChess.fen(), false);
+    if (studyEngineEnabled) analyzeStudyPosition();
+    setStatus("Played " + move.san + ". Updating references for the new position…", "success");
+    scheduleRefresh(360, false);
+  }
+
+  function renderMoves(data) {
+    const section = el("section", "osr-section");
+    const totalPositionGames = countTotal(data || {});
+    const heading = el("div", "osr-section-title");
+    heading.appendChild(el("span", "", "Move statistics"));
+    heading.appendChild(el("span", "", (data.moves || []).length + " moves"));
+    section.appendChild(heading);
+
+    const list = el("div", "osr-move-list");
+    const header = el("div", "osr-move-head");
+    ["Move", "Share", "Games", "White / Draw / Black", ""].forEach(label => header.appendChild(el("span", "", label)));
+    list.appendChild(header);
+
+    const moves = Array.isArray(data.moves) ? data.moves.slice(0, 16) : [];
+    if (!moves.length) {
+      list.appendChild(el("div", "osr-empty", "No continuation statistics are available for this position."));
+    } else {
+      moves.forEach(item => {
+        const row = el("div", "osr-move-row");
+        const moveTotal = countTotal(item);
+        const share = totalPositionGames > 0 ? percent(moveTotal, totalPositionGames) : 0;
+        row.appendChild(el("div", "osr-move-san", item.san || item.uci || "Move"));
+        row.appendChild(el("div", "osr-move-frequency", share + "%"));
+        row.appendChild(el("div", "osr-move-games", moveTotal ? compactCount(moveTotal) : "—"));
+
+        const bar = el("div", "osr-move-bar");
+        const segments = [
+          ["osr-white", item.white],
+          ["osr-draw", item.draws],
+          ["osr-black", item.black]
+        ];
+        segments.forEach(([className, value]) => {
+          const segment = el("span", className);
+          const width = moveTotal > 0 ? (Number(value || 0) / moveTotal * 100) : 0;
+          segment.style.width = width + "%";
+          if (width >= 17) segment.textContent = Math.round(width) + "%";
+          segment.title = Math.round(width) + "%";
+          bar.appendChild(segment);
+        });
+        row.appendChild(bar);
+
+        const controls = el("div", "");
+        const play = el("button", "osr-small-btn osr-play-move", "▶");
+        play.type = "button";
+        play.title = "Play " + (item.san || item.uci || "this continuation") + " on the Study board";
+        play.setAttribute("aria-label", play.title);
+        play.addEventListener("click", () => playReferenceMove(item.uci, play));
+        controls.appendChild(play);
+        row.appendChild(controls);
+
+        if (item.opening && item.opening.name) {
+          row.appendChild(el("div", "osr-move-opening", (item.opening.eco ? item.opening.eco + " · " : "") + item.opening.name));
+        }
+        list.appendChild(row);
+      });
+    }
+    section.appendChild(list);
+    return section;
+  }
+
+  function compactCount(value) {
+    const n = Math.max(0, Number(value || 0));
+    if (n >= 1000000) return (n / 1000000).toFixed(n >= 10000000 ? 0 : 1).replace(/\.0$/, "") + "M";
+    if (n >= 1000) return (n / 1000).toFixed(n >= 10000 ? 0 : 1).replace(/\.0$/, "") + "K";
+    return n.toLocaleString();
+  }
+
+  function gameName(player) {
+    if (!player) return "Unknown";
+    const name = player.name || player.username || "Unknown";
+    const rating = player.rating ? " (" + player.rating + ")" : "";
+    return name + rating;
+  }
+
+  function gameResult(game) {
+    if (game.winner === "white") return "1–0";
+    if (game.winner === "black") return "0–1";
+    return "½–½";
+  }
+
+  function gameDate(game) {
+    const month = String(game.month || "").trim();
+    if (month) return month;
+    return game.year ? String(game.year) : "Date unavailable";
+  }
+
+  function extractPgnTag(pgn, tag) {
+    const escaped = tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const match = String(pgn || "").match(new RegExp("^\\[" + escaped + "\\s+\\\"([^\\\"]*)\\\"\\]", "im"));
+    return match ? match[1].trim() : "";
+  }
+
+  function renderGamesSection(title, games, gameSource) {
+    const section = el("section", "osr-section");
+    const heading = el("div", "osr-section-title");
+    heading.appendChild(el("span", "", title));
+    heading.appendChild(el("span", "", (games || []).length + " games"));
+    section.appendChild(heading);
+    const list = el("div", "osr-game-list");
+    const usable = Array.isArray(games) ? games.filter(g => g && (g.id || (g.game && g.game.id))).slice(0, 15) : [];
+    if (!usable.length) {
+      list.appendChild(el("div", "osr-empty", "No sample games are available for this position."));
+    } else {
+      usable.forEach(rawGame => {
+        const game = rawGame.game && rawGame.game.id ? { ...rawGame.game, uci: rawGame.uci || rawGame.game.uci } : rawGame;
+        const card = el("div", "osr-game-card");
+        card.appendChild(el("div", "osr-game-players", gameName(game.white) + "  vs  " + gameName(game.black)));
+        const detail = el("div", "osr-game-detail");
+        detail.appendChild(el("span", "osr-game-result", gameResult(game)));
+        detail.appendChild(el("span", "", gameDate(game)));
+        if (game.speed) detail.appendChild(el("span", "", game.speed));
+        if (game.mode) detail.appendChild(el("span", "", game.mode));
+        card.appendChild(detail);
+        const button = el("button", "osr-small-btn osr-open-game", "＋ Study");
+        button.type = "button";
+        button.title = "Download this game and add it as a new Study chapter";
+        button.addEventListener("click", () => openGameAsChapter(game, gameSource, button));
+        card.appendChild(button);
+        list.appendChild(card);
+      });
+    }
+    section.appendChild(list);
+    return section;
+  }
+
+  function renderExplorerData(data, source) {
+    if (!state.dom) return;
+    const body = state.dom.body;
+    body.replaceChildren();
+    body.appendChild(renderOpeningStats(data || {}));
+    body.appendChild(renderMoves(data || {}));
+
+    if (source === "masters") {
+      body.appendChild(renderGamesSection("Top master games", data.topGames || [], "masters"));
+    } else if (source === "lichess") {
+      body.appendChild(renderGamesSection("Top Lichess games", data.topGames || [], "lichess"));
+      body.appendChild(renderGamesSection("Recent Lichess games", data.recentGames || [], "lichess"));
+    } else {
+      body.appendChild(renderGamesSection("Player games", data.recentGames || [], "player"));
+    }
+    body.appendChild(state.dom.footer);
+  }
+
+  function renderEmptyMessage(message) {
+    if (!state.dom) return;
+    state.dom.body.replaceChildren(el("div", "osr-empty", message));
+    state.dom.body.appendChild(state.dom.footer);
+  }
+
+  function parseExplorerResponse(text) {
+    const raw = String(text || "").trim();
+    if (!raw) return {};
+    try {
+      const direct = JSON.parse(raw);
+      if (Array.isArray(direct)) {
+        return direct.find(row => row && (Array.isArray(row.moves) || row.opening || row.white !== undefined)) || {};
+      }
+      return direct;
+    } catch (_) {
+      // Be tolerant of an NDJSON response variant from the Player endpoint.
+      const rows = raw.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+      const parsed = [];
+      for (const line of rows) {
+        try { parsed.push(JSON.parse(line)); } catch (_) {}
+      }
+      const aggregate = parsed.find(row => row && (Array.isArray(row.moves) || Array.isArray(row.recentGames) || row.opening || (row.white !== undefined && row.draws !== undefined)));
+      if (aggregate) return aggregate;
+      if (parsed.length === 1 && parsed[0] && typeof parsed[0] === "object") return parsed[0];
+      throw new Error("Lichess returned a response format the Study Reference panel could not read.");
+    }
+  }
+
+  async function runExplorerQuery(requestId, forceRefresh = false) {
+    if (!state.selected || !isStudyVisible() || requestId !== state.requestId) return;
+    if (!state.token) {
+      setBusy(false);
+      renderEmptyMessage("Connect a Lichess personal access token to view opening references. Once connected, it is saved in this browser so you do not need to paste it again on your next visit.");
+      setStatus("A Lichess token is required for the Opening Explorer API.", "error");
+      return;
+    }
+    const path = buildCurrentPath();
+    if (!path) {
+      setBusy(false);
+      renderEmptyMessage("Load a Study chapter to see opening statistics and games for its current position.");
+      setStatus("No active Study position is loaded.");
+      return;
+    }
+    const queryInfo = makeQueryUrl(path);
+    if (queryInfo.error) {
+      setBusy(false);
+      renderEmptyMessage(queryInfo.error);
+      setStatus(queryInfo.error, "error");
+      return;
+    }
+    const key = makeCacheKey(path, queryInfo);
+    if (!forceRefresh && state.cache.has(key)) {
+      const cached = state.cache.get(key);
+      state.lastKey = key;
+      state.lastData = cached;
+      state.lastSource = state.source;
+      renderExplorerData(cached, state.source);
+      setBusy(false);
+      setStatus("Loaded instantly from this page's reference cache.", "success");
+      return;
+    }
+    if (Date.now() < state.cooldownUntil) {
+      const seconds = Math.ceil((state.cooldownUntil - Date.now()) / 1000);
+      setBusy(false);
+      setStatus("Lichess rate limit reached. Please wait about " + seconds + " seconds before trying again.", "error");
+      return;
+    }
+
+    setBusy(true, state.source === "player" ? "Fetching this player's opening statistics and games…" : "Fetching this position's opening statistics and games…");
+    setStatus("Position synced · waiting for Lichess reference data…");
+    try {
+      const explorerAccept = state.source === "player"
+        ? "application/x-ndjson, application/json, text/plain"
+        : "application/json, text/plain";
+      const result = await oneAtATimeFetch(queryInfo.url, explorerAccept, "explorer", requestId);
+      if (requestId !== state.requestId || !state.selected || !isStudyVisible()) return;
+      if (result.response.status === 429) {
+        state.cooldownUntil = Date.now() + RATE_LIMIT_MS;
+        setStatus("Lichess rate limit reached. The app will pause API requests for 60 seconds.", "error");
+        renderEmptyMessage("Lichess asked clients to wait one full minute after a 429 response. Please wait, then press refresh.");
+        return;
+      }
+      if (result.response.status === 401 || result.response.status === 403) {
+        setStatus("Lichess rejected this token. Check the token or create a new one.", "error");
+        renderEmptyMessage("Authentication failed. Your saved token was not deleted. Disconnect, then connect again with a valid Lichess personal access token.");
+        return;
+      }
+      if (!result.response.ok) {
+        throw new Error("Lichess returned HTTP " + result.response.status + (result.body ? ": " + result.body.slice(0, 180) : ""));
+      }
+      const data = parseExplorerResponse(result.body);
+      cacheSet(key, data);
+      state.lastKey = key;
+      state.lastData = data;
+      state.lastSource = state.source;
+      renderExplorerData(data, state.source);
+      const total = countTotal(data);
+      const name = data.opening && data.opening.name ? data.opening.name : "position reference";
+      setStatus("Updated · " + name + " · " + total.toLocaleString() + " games", "success");
+    } catch (error) {
+      if (error && error.name === "AbortError") return;
+      if (requestId !== state.requestId) return;
+      console.warn("Olympus Study Opening Reference:", error);
+      setStatus(error && error.message ? error.message : "Could not load Lichess references. Check your connection.", "error");
+      renderEmptyMessage("Reference data could not be loaded. Check your internet connection and Lichess token, then press refresh.");
+    } finally {
+      if (requestId === state.requestId) setBusy(false);
+    }
+  }
+
+  function scheduleRefresh(delay = DEBOUNCE_MS, forceRefresh = false) {
+    if (!state.selected || !isStudyVisible()) return;
+    if (state.importBusy) { state.refreshAfterImport = true; return; }
+    clearTimeout(state.timer);
+    const requestId = ++state.requestId;
+    if (state.activeKind === "explorer" && state.activeController) {
+      try { state.activeController.abort(); } catch (_) {}
+    }
+    if (delay > 0) setStatus("Study position changed · preparing the latest reference…");
+    state.timer = setTimeout(() => {
+      state.timer = 0;
+      runExplorerQuery(requestId, forceRefresh);
+    }, Math.max(0, delay));
+  }
+
+  function setSelectedPane(selected) {
+    state.selected = !!selected;
+    // Hide the Opening heading only while Reference is active
+state.dom.notationWrap.classList.toggle(
+  "osr-reference-active",
+  state.selected
+);
+    state.dom.notationTab.classList.toggle("active", !state.selected);
+    state.dom.referenceTab.classList.toggle("active", state.selected);
+    state.dom.notationTab.setAttribute("aria-selected", state.selected ? "false" : "true");
+    state.dom.referenceTab.setAttribute("aria-selected", state.selected ? "true" : "false");
+    state.dom.notation.style.display = state.selected ? "none" : "";
+    state.dom.panel.style.display = state.selected ? "flex" : "none";
+    if (state.selected) {
+      updateSourceUi();
+      updateAuthUi();
+      scheduleRefresh(0, false);
+    } else {
+      pauseForHiddenStudy();
+    }
+  }
+
+  function parsePgnTitle(pgn, game) {
+    const white = extractPgnTag(pgn, "White") || (game.white && game.white.name) || "White";
+    const black = extractPgnTag(pgn, "Black") || (game.black && game.black.name) || "Black";
+    const event = extractPgnTag(pgn, "Event");
+    const date = extractPgnTag(pgn, "Date") || String(game.month || game.year || "");
+    const matchup = white + " - " + black;
+    return (event && event !== "?") ? event + " · " + matchup + (date ? " · " + date : "") : matchup + (date ? " · " + date : "");
+  }
+
+  async function openGameAsChapter(game, source, button) {
+    if (state.importBusy) return;
+    if (!state.token) {
+      setStatus("Connect your Lichess token before importing a reference game.", "error");
+      return;
+    }
+    const id = game && game.id ? String(game.id) : "";
+    if (!id) {
+      setStatus("This reference game has no downloadable game ID.", "error");
+      return;
+    }
+    if (Date.now() < state.cooldownUntil) {
+      setStatus("Lichess rate-limit pause is active. Please wait before downloading a game.", "error");
+      return;
+    }
+    state.importBusy = true;
+    state.refreshAfterImport = true;
+    clearTimeout(state.timer);
+    state.timer = 0;
+    state.requestId++;
+    if (state.activeKind === "explorer" && state.activeController) {
+      try { state.activeController.abort(); } catch (_) {}
+    }
+    if (button) button.disabled = true;
+    setBusy(true, "Downloading game PGN and adding a Study chapter…");
+    setStatus("Downloading selected reference game…");
+    try {
+      const url = source === "masters"
+        ? EXPLORER_BASE + "/masters/pgn/" + encodeURIComponent(id)
+        : LICHESS_BASE + "/game/export/" + encodeURIComponent(id) + "?clocks=false&evals=false&opening=true";
+      const result = await oneAtATimeFetch(url, "application/x-chess-pgn", "pgn", state.requestId);
+      if (result.response.status === 429) {
+        state.cooldownUntil = Date.now() + RATE_LIMIT_MS;
+        throw new Error("Lichess rate limit reached. Please wait one minute before another request.");
+      }
+      if (!result.response.ok) throw new Error("Could not download this game (HTTP " + result.response.status + ").");
+      const pgn = String(result.body || "").trim();
+      if (!pgn || !pgn.includes("[")) throw new Error("Lichess returned an empty or invalid PGN for this game.");
+      const title = "Reference · " + parsePgnTitle(pgn, game);
+      if (typeof window.olympusAddStudyChapter !== "function") {
+        throw new Error("The Study chapter bridge is not ready. Reopen Study and try again.");
+      }
+      const added = window.olympusAddStudyChapter(title, pgn);
+      if (!added) throw new Error("The PGN was downloaded, but Study could not create the new chapter.");
+      setStatus("Added as a new Study chapter: " + title, "success");
+      // The existing Study bridge opens the newly appended chapter. If Reference
+      // remains selected, its notation mutation will trigger a position refresh.
+    } catch (error) {
+      if (error && error.name === "AbortError") return;
+      console.warn("Olympus Study reference game import:", error);
+      setStatus(error && error.message ? error.message : "Game import failed.", "error");
+    } finally {
+      state.importBusy = false;
+      if (button) button.disabled = false;
+      setBusy(false);
+      if (state.refreshAfterImport) {
+        state.refreshAfterImport = false;
+        scheduleRefresh(360, false);
+      }
+    }
+  }
+
+  function buildUi() {
+    const section = document.getElementById(ROOT_ID);
+    const notationWrap = section && section.querySelector(".study-notation");
+    const heading = notationWrap && notationWrap.querySelector(".study-notation-heading");
+    const notation = document.getElementById("studyNotation");
+    if (!section || !notationWrap || !heading || !notation) return false;
+    if (notationWrap.dataset.olympusStudyReferenceReady === "true") return true;
+    notationWrap.dataset.olympusStudyReferenceReady = "true";
+
+    const tabs = el("div", "osr-pane-tabs");
+    tabs.setAttribute("role", "tablist");
+    tabs.setAttribute("aria-label", "Study notation views");
+    const notationTab = el("button", "osr-pane-tab active", "Notation");
+    notationTab.type = "button";
+    notationTab.setAttribute("role", "tab");
+    notationTab.setAttribute("aria-selected", "true");
+    const referenceTab = el("button", "osr-pane-tab", "Reference");
+    referenceTab.type = "button";
+    referenceTab.setAttribute("role", "tab");
+    referenceTab.setAttribute("aria-selected", "false");
+    tabs.append(notationTab, referenceTab);
+    heading.insertAdjacentElement("afterend", tabs);
+
+    const panel = el("div", "osr-panel");
+    panel.id = "olympusStudyReferencePanel";
+    panel.setAttribute("role", "tabpanel");
+    panel.innerHTML = `
+      <div class="osr-controls">
+        <div class="osr-source-row" aria-label="Reference database">
+          <button class="osr-source-btn active" type="button" data-osr-source="masters" aria-pressed="true">Masters</button>
+          <button class="osr-source-btn" type="button" data-osr-source="lichess" aria-pressed="false">Lichess</button>
+          <button class="osr-source-btn" type="button" data-osr-source="player" aria-pressed="false">Player</button>
+          <button class="osr-small-btn" type="button" data-osr-refresh title="Refresh current position" aria-label="Refresh current position">↻</button>
+        </div>
+        <div class="osr-player-controls" data-osr-player hidden>
+          <input class="osr-input" data-osr-player-name type="text" maxlength="40" autocomplete="off" placeholder="Lichess username" aria-label="Lichess username">
+          <select class="osr-select" data-osr-player-color aria-label="Player colour">
+            <option value="white">White</option><option value="black">Black</option>
+          </select>
+          <button class="osr-small-btn" data-osr-load-player type="button">Load</button>
+        </div>
+        <div class="osr-auth-needed" data-osr-auth-needed>
+          <div class="osr-auth-copy">Opening Explorer requires a Lichess token. <a href="${TOKEN_HELP_URL}" target="_blank" rel="noopener noreferrer">Create a read-only personal token</a>. It will be saved in this browser's local storage. Anyone with access to this browser profile can use it; disconnect or revoke it on shared devices.</div>
+          <input class="osr-input osr-token-input" data-osr-token type="password" autocomplete="off" spellcheck="false" placeholder="Paste Lichess access token" aria-label="Lichess access token">
+          <button class="osr-small-btn" data-osr-connect type="button">Save & Connect</button>
+        </div>
+        <div class="osr-progress" data-osr-progress hidden>
+          <div class="osr-progress-label" data-osr-progress-label>Fetching references…</div>
+          <div class="osr-progress-track"><div class="osr-progress-bar"></div></div>
+        </div>
+      </div>
+      <div class="osr-scroll" data-osr-body>
+        <div class="osr-empty">Reference lookup is idle. Open this tab to load Lichess opening data for the current Study position.</div>
+        <div class="osr-footer" data-osr-footer>
+          <div class="osr-small-note">Opening reference data is supplied by Lichess. Game availability depends on the selected database and position.</div>
+          <div class="osr-status" data-osr-status aria-live="polite">Open Reference to fetch the active Study position.</div>
+          <div class="osr-auth-connected" data-osr-auth-connected hidden>
+            <span class="osr-connected-label">✓ Lichess token saved in this browser</span>
+            <button class="osr-small-btn" data-osr-disconnect type="button">Disconnect</button>
+          </div>
+        </div>
+      </div>
+    `;
+    notation.insertAdjacentElement("afterend", panel);
+
+    state.dom = {
+      section, notationWrap, notation, tabs, notationTab, referenceTab, panel,
+      sourceButtons: Array.from(panel.querySelectorAll("[data-osr-source]")),
+      playerControls: panel.querySelector("[data-osr-player]"),
+      playerName: panel.querySelector("[data-osr-player-name]"),
+      playerColor: panel.querySelector("[data-osr-player-color]"),
+      authNeeded: panel.querySelector("[data-osr-auth-needed]"),
+      authConnected: panel.querySelector("[data-osr-auth-connected]"),
+      footer: panel.querySelector("[data-osr-footer]"),
+      token: panel.querySelector("[data-osr-token]"),
+      connect: panel.querySelector("[data-osr-connect]"),
+      disconnect: panel.querySelector("[data-osr-disconnect]"),
+      refresh: panel.querySelector("[data-osr-refresh]"),
+      loadPlayer: panel.querySelector("[data-osr-load-player]"),
+      progress: panel.querySelector("[data-osr-progress]"),
+      progressLabel: panel.querySelector("[data-osr-progress-label]"),
+      status: panel.querySelector("[data-osr-status]"),
+      body: panel.querySelector("[data-osr-body]")
+    };
+
+    notationTab.addEventListener("click", () => setSelectedPane(false));
+    referenceTab.addEventListener("click", () => setSelectedPane(true));
+
+    state.dom.sourceButtons.forEach(button => {
+      button.addEventListener("click", () => {
+        const next = button.dataset.osrSource;
+        if (!next || next === state.source) return;
+        state.source = next;
+        updateSourceUi();
+        if (state.selected) scheduleRefresh(0, false);
+      });
+    });
+
+    state.dom.refresh.addEventListener("click", () => scheduleRefresh(0, true));
+    state.dom.loadPlayer.addEventListener("click", () => scheduleRefresh(0, false));
+    state.dom.playerName.addEventListener("keydown", event => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        scheduleRefresh(0, false);
+      }
+    });
+    state.dom.playerColor.addEventListener("change", () => {
+      state.playerColor = state.dom.playerColor.value;
+      if (state.selected && state.source === "player" && state.dom.playerName.value.trim()) scheduleRefresh(0, false);
+    });
+    state.dom.connect.addEventListener("click", () => {
+      const token = state.dom.token.value.trim();
+      if (!token) {
+        setStatus("Paste a Lichess personal access token first.", "error");
+        return;
+      }
+      state.token = token;
+      state.dom.token.value = "";
+      const saved = persistToken(token);
+      updateAuthUi();
+      setStatus(saved
+        ? "Token saved in this browser. It will be available on your next visit."
+        : "Connected for this page, but browser storage is unavailable; you may need to reconnect next visit.", "success");
+      if (state.selected) scheduleRefresh(0, false);
+    });
+    state.dom.token.addEventListener("keydown", event => {
+      if (event.key === "Enter") state.dom.connect.click();
+    });
+    state.dom.disconnect.addEventListener("click", () => {
+      state.token = "";
+      persistToken("");
+      pauseForHiddenStudy();
+      updateAuthUi();
+      renderEmptyMessage("Lichess is disconnected. Connect again to load references.");
+      setStatus("Disconnected. The saved token was removed from this browser.");
+    });
+
+    state.mutationObserver = new MutationObserver(() => {
+      // The observer is intentionally passive unless Reference is selected.
+      if (state.selected && isStudyVisible()) scheduleRefresh(DEBOUNCE_MS, false);
+    });
+    state.mutationObserver.observe(notation, { childList: true, subtree: true, characterData: true });
+
+    state.visibilityObserver = new MutationObserver(() => {
+      if (!state.selected) return;
+      if (isStudyVisible()) scheduleRefresh(120, false);
+      else pauseForHiddenStudy();
+    });
+    state.visibilityObserver.observe(section, { attributes: true, attributeFilter: ["class", "style"] });
+
+    document.addEventListener("click", event => {
+      const nav = event.target && event.target.closest ? event.target.closest('.nav-btn[data-tab]') : null;
+      if (!nav || !state.selected) return;
+      if (nav.dataset.tab !== "study") pauseForHiddenStudy();
+      else setTimeout(() => { if (state.selected && isStudyVisible()) scheduleRefresh(80, false); }, 80);
+    }, true);
+
+    window.addEventListener("pagehide", () => {
+      clearTimeout(state.timer);
+      state.requestId++;
+      if (state.activeController) {
+        try { state.activeController.abort(); } catch (_) {}
+      }
+    }, { once: true });
+
+    updateSourceUi();
+    updateAuthUi();
+    if (state.token) setStatus("Lichess token restored from this browser. Open Reference to load the current position.", "success");
+    else setStatus("Open Reference to fetch the active Study position.");
+    setSelectedPane(false);
+    return true;
+  }
+
+  function boot() {
+    addScopedStyles();
+    buildUi();
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", boot, { once: true });
+  } else {
+    boot();
+  }
+})();
+// ================= END OLYMPUS STUDY REFERENCE =================
+
+
 </script>
 
   <!-- Result Modal -->
@@ -296161,7 +297302,7 @@ height: 34px;
       '<div class="opcsh-intro">Tap <b>➕ New</b> to add a chapter, or <b>Import PGN / Upload</b> to open a study.</div>' +
       '<div class="opcsh-guide" aria-label="Quick Study guide">' +
         '<div><b>Search:</b> Find a PGN in your studies; use the Lichess username box and 🔎 to fetch games.</div>' +
-        '<div><b>Coach:</b> Toggle the coach above the board.</div>' +
+        '<div><b>Coach Avatar:</b> Toggle the coach above the board.</div>' +
         '<div><b>Trainer:</b> Enable practice and choose <b>White</b> or <b>Black</b>.</div>' +
         '<div><b>AI Review:</b> Review the loaded game and its moves.</div>' +
         '<div><b>Chapters:</b> Use <b>Prev / Next</b> above the board to change chapters.</div>' +
@@ -296169,6 +297310,11 @@ height: 34px;
         '<div><b>Rotate / Filter:</b> Click 🔄 or press <b>F</b>; ♜ offers King + Pawn, Hide Major and Hide Minor filters.</div>' +
         '<div><b>Notation / Editor:</b> 📜 toggles notation; 🛠️ opens the board editor.</div>' +
         '<div><b>Voice:</b> 🔇 toggles narration; use the slider for volume and the voice menu to choose a voice.</div>' +
+        '<div><b>Reference:</b> Open the <b>Reference</b> tab next to Notation to explore opening statistics and reference games for the current position.</div>' +
+'<div><b>Masters:</b> Explore master games, opening names, ECO codes, move frequencies and White / Draw / Black percentages.</div>' +
+'<div><b>Lichess:</b> Browse Lichess opening statistics and available games. Connect your Lichess API token to access the database.</div>' +
+'<div><b>Player:</b> Enter a Lichess username, choose <b>White</b> or <b>Black</b>, and click <b>Load</b> to explore that player’s games.</div>' +
+'<div><b>Move statistics:</b> View popular continuations, number of games and win / draw / loss percentages. Click the play arrow to try a move on the board.</div>' +
       '</div>';
     list.parentNode.insertBefore(hint, list);
 
