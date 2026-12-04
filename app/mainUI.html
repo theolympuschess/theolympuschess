@@ -42675,6 +42675,14 @@ body.admin-view #lpDrawHelpWrapper {
   #study-section #studyNotation .ln-cell > .ln-mv,
   #study-section #studyNotation .ln-gap { font-size: 0.95rem; padding: 0 8px; }
 }
+
+/* ==========================================
+   STUDY — HIDE OPENING HEADER WHEN ECO OFF
+   ========================================== */
+
+#study-section .study-notation-heading.study-opening-disabled {
+    display: none !important;
+}
 </style>
 </head>
 <body>
@@ -158016,6 +158024,16 @@ async function refreshStudyOpeningName() {
 
   if (!label) return;
 
+    // Hide the complete Opening header when ECO is disabled.
+  const heading = label.closest(".study-notation-heading");
+
+  if (heading) {
+    heading.classList.toggle(
+      "study-opening-disabled",
+      !studyCfg.openingEco
+    );
+  }
+
   // Opening ECO is opt-in: do not fetch or index the local catalogue by default.
   // Incrementing the request id also prevents an older lookup from painting
   // after the user switches ECO off while a first load is still in progress.
@@ -158580,369 +158598,247 @@ let studyPieceFilterMode = "all";
 // =====================================================
 // ✨ OLYMPUS — CHESS.COM STYLE ANNOTATION REVEAL
 // Shared animation for Study + Live Classroom
-// Smooth outward + return animation
+//
+// Timeline (1.5s total, all inside the square):
+//   0.00 - 0.25s  tint fades in, big symbol pops in at the
+//                 centre, name pill drops in above it
+//   0.25 - 0.90s  hold
+//   0.90 - 1.50s  symbol shrinks into the top-right corner,
+//                 pill + tint fade out, final marker fades in
+//
+// Fast moves: starting a new reveal instantly cancels any
+// reveal that is still running, anywhere on the board.
 // =====================================================
 
-window.playOlympusAnnotationReveal = function(
-  squareEl,
-  anno,
-  nagColor,
-  finalMarker,
-  targetId = ""
-) {
+(function () {
 
-  if (!squareEl || !anno || !finalMarker) return;
+  const TOTAL = 1500;
 
-  // -------------------------------------------------
-  // REMOVE OLDER ANIMATION
-  // -------------------------------------------------
+  // Only one reveal can be alive at a time
+  let activeRun = null;
 
-  squareEl
-    .querySelectorAll(".olympus-anno-reveal")
-    .forEach(el => el.remove());
-
-  squareEl.style.position = "relative";
-
-  // -------------------------------------------------
-  // MAIN ANIMATION LAYER
-  // -------------------------------------------------
-
-  const reveal = document.createElement("div");
-
-  reveal.className = "olympus-anno-reveal";
-
-  if (targetId) {
-    reveal.dataset.targetId = targetId;
+  function cancelActiveRun() {
+    if (activeRun) {
+      activeRun.cancel();
+      activeRun = null;
+    }
+    // Safety net: wipe any reveal layer left anywhere on the page
+    document
+      .querySelectorAll(".olympus-anno-reveal")
+      .forEach(el => el.remove());
   }
 
-  reveal.style.cssText = `
-    position: absolute;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-    z-index: 999998;
-    pointer-events: none;
-    overflow: visible;
-  `;
+  // Call this at the START of every move change / navigation
+  // (even when the new move has no annotation) so nothing is left over.
+  window.cancelOlympusAnnotationReveal = cancelActiveRun;
 
-  // -------------------------------------------------
-  // SQUARE TINT
-  // -------------------------------------------------
+  window.playOlympusAnnotationReveal = function (
+    squareEl,
+    anno,
+    nagColor,
+    finalMarker,
+    targetId = ""
+  ) {
 
-  const tint = document.createElement("div");
+    if (!squareEl || !anno || !finalMarker) return;
 
-  tint.style.cssText = `
-    position: absolute;
-    inset: 0;
-    background: ${nagColor};
-    opacity: 0.45;
-    pointer-events: none;
-  `;
+    // -------------------------------------------------
+    // CANCEL EVERYTHING FROM THE PREVIOUS MOVE
+    // -------------------------------------------------
 
-  // -------------------------------------------------
-  // ANNOTATION NAME PILL
-  // -------------------------------------------------
+    cancelActiveRun();
 
-  const pill = document.createElement("div");
+    squareEl.style.position = "relative";
 
-  pill.textContent = anno.label || "";
+    // -------------------------------------------------
+    // REDUCED MOTION: just show the final marker
+    // -------------------------------------------------
 
-  pill.style.cssText = `
-    position: absolute;
-    left: 50%;
-    top: -20%;
-    transform: translate(-50%, -50%);
-    background: #ffffff;
-    color: ${nagColor};
-    padding: 5px 13px;
-    border-radius: 30px;
-    font-size: clamp(13px, 2vw, 21px);
-    font-weight: 900;
-    line-height: 1.4;
-    white-space: nowrap;
-    box-shadow: 0 2px 9px rgba(0,0,0,0.20);
-    z-index: 3;
-    opacity: 1;
-    will-change: opacity, transform;
-    pointer-events: none;
-  `;
+    const reduceMotion =
+      window.matchMedia &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-  // -------------------------------------------------
-  // ANNOTATION SYMBOL
-  // -------------------------------------------------
-
-  const symbol = document.createElement("div");
-
-  symbol.textContent = anno.symbol || "";
-
-  symbol.style.cssText = `
-    position: absolute;
-    left: 65%;
-    top: 30%;
-    transform: translate(-50%, -50%) scale(1);
-    color: ${nagColor};
-    font-size: clamp(42px, 7vw, 76px);
-    font-weight: 1000;
-    line-height: 1;
-    z-index: 2;
-    text-shadow: 0 1px 3px rgba(0,0,0,0.12);
-    will-change: left, top, transform, opacity;
-    pointer-events: none;
-  `;
-
-  reveal.appendChild(tint);
-  reveal.appendChild(symbol);
-  reveal.appendChild(pill);
-
-  squareEl.appendChild(reveal);
-
-  // -------------------------------------------------
-  // REDUCED MOTION
-  // -------------------------------------------------
-
-  const reduceMotion =
-    window.matchMedia &&
-    window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-
-  if (reduceMotion) {
-
-    reveal.remove();
-
-    if (!finalMarker.isConnected) {
-      squareEl.appendChild(finalMarker);
+    if (reduceMotion) {
+      if (!finalMarker.isConnected) squareEl.appendChild(finalMarker);
+      return;
     }
 
-    return;
-  }
+    // -------------------------------------------------
+    // ANIMATION LAYER (lives only inside this square)
+    // -------------------------------------------------
 
-  // -------------------------------------------------
-  // 1. SYMBOL MOVES TOWARDS UPPER-RIGHT CORNER
-  // -------------------------------------------------
+    const reveal = document.createElement("div");
+    reveal.className = "olympus-anno-reveal";
+    if (targetId) reveal.dataset.targetId = targetId;
 
-  const symbolAnimation = symbol.animate(
-    [
+    reveal.style.cssText = `
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      z-index: 999998;
+      pointer-events: none;
+      overflow: visible;
+    `;
+
+    // Square tint
+    const tint = document.createElement("div");
+    tint.style.cssText = `
+      position: absolute;
+      inset: 0;
+      background: ${nagColor};
+      opacity: 0;
+      pointer-events: none;
+    `;
+    // (deeper tint: peak opacity is 0.75 in the animation below)
+
+    // Big symbol in the centre of the square
+    const symbol = document.createElement("div");
+    symbol.textContent = anno.symbol || "";
+    symbol.style.cssText = `
+      position: absolute;
+      left: 50%;
+      top: 50%;
+      transform: translate(-50%, -50%) scale(0);
+      color: #ffffff;
+      font-size: clamp(42px, 7vw, 76px);
+      font-weight: 1000;
+      line-height: 1;
+      z-index: 2;
+      text-shadow: 0 2px 4px rgba(0,0,0,0.25);
+      will-change: transform, left, top, opacity;
+      pointer-events: none;
+    `;
+
+    // Name pill above the symbol
+    const pill = document.createElement("div");
+    pill.textContent = anno.label || "";
+    pill.style.cssText = `
+      position: absolute;
+      left: 50%;
+      top: -20%;
+      transform: translate(-50%, -50%);
+      background: #ffffff;
+      color: ${nagColor};
+      padding: 5px 13px;
+      border-radius: 30px;
+      font-size: clamp(13px, 2vw, 21px);
+      font-weight: 900;
+      line-height: 1.4;
+      white-space: nowrap;
+      box-shadow: 0 2px 9px rgba(0,0,0,0.20);
+      z-index: 3;
+      opacity: 0;
+      will-change: opacity, transform;
+      pointer-events: none;
+    `;
+
+    reveal.appendChild(tint);
+    reveal.appendChild(symbol);
+    reveal.appendChild(pill);
+    squareEl.appendChild(reveal);
+
+    // Final corner marker starts hidden, appears at the end
+    const weAppendedMarker = !finalMarker.isConnected;
+    if (weAppendedMarker) squareEl.appendChild(finalMarker);
+    finalMarker.style.opacity = "0";
+
+    // -------------------------------------------------
+    // ANIMATIONS (offsets are fractions of TOTAL)
+    // -------------------------------------------------
+
+    const opts = { duration: TOTAL, fill: "forwards", easing: "linear" };
+
+    const anims = [];
+
+    // Tint: quick fade in, hold, fade out
+    anims.push(tint.animate([
+      { opacity: 0,    offset: 0 },
+      { opacity: 0.85, offset: 0.17 },
+      { opacity: 0.85, offset: 0.60 },
+      { opacity: 0,    offset: 1 }
+    ], opts));
+
+    // Symbol: pop in (overshoot) -> hold -> fly to top-right corner and shrink
+    anims.push(symbol.animate([
       {
-        transform: "translate(-50%, -50%) scale(1)",
-        left: "65%",
-        top: "30%",
-        opacity: 1
+        left: "50%", top: "50%", opacity: 1,
+        transform: "translate(-50%, -50%) scale(0)",
+        offset: 0,
+        easing: "cubic-bezier(0.34, 1.56, 0.64, 1)"
       },
       {
-        transform: "translate(35%, -35%) scale(0.65)",
-        left: "100%",
-        top: "0%",
-        opacity: 0.95
-      }
-    ],
-    {
-      duration: 1000,
-      easing: "cubic-bezier(0.22, 1, 0.36, 1)",
-      fill: "forwards"
-    }
-  );
-
-  // -------------------------------------------------
-  // 2. PILL SLOWLY DISAPPEARS
-  // -------------------------------------------------
-
-  const pillAnimation = pill.animate(
-    [
-      {
-        opacity: 1,
+        left: "50%", top: "50%", opacity: 1,
         transform: "translate(-50%, -50%) scale(1)",
-        offset: 0
+        offset: 0.2
       },
       {
-        opacity: 1,
+        left: "50%", top: "50%", opacity: 1,
         transform: "translate(-50%, -50%) scale(1)",
-        offset: 0.55
+        offset: 0.6,
+        easing: "cubic-bezier(0.65, 0, 0.35, 1)"
       },
       {
-        opacity: 0,
-        transform: "translate(-50%, -60%) scale(0.95)",
+        left: "86%", top: "14%", opacity: 0,
+        transform: "translate(-50%, -50%) scale(0.35)",
         offset: 1
       }
-    ],
-    {
-      duration: 2000,
-      delay: 100,
-      easing: "ease-in-out",
-      fill: "forwards"
-    }
-  );
+    ], opts));
 
-  // -------------------------------------------------
-  // 3. SQUARE TINT FADES AWAY
-  // -------------------------------------------------
+    // Pill: drops in, holds, fades out
+    anims.push(pill.animate([
+      { opacity: 0, transform: "translate(-50%, -30%) scale(0.85)", offset: 0 },
+      { opacity: 1, transform: "translate(-50%, -50%) scale(1)",    offset: 0.15 },
+      { opacity: 1, transform: "translate(-50%, -50%) scale(1)",    offset: 0.6 },
+      { opacity: 0, transform: "translate(-50%, -60%) scale(0.95)", offset: 0.85 },
+      { opacity: 0, transform: "translate(-50%, -60%) scale(0.95)", offset: 1 }
+    ], opts));
 
-// -------------------------------------------------
-// 3. SQUARE TINT STAYS THE WHOLE DURATION,
-//    THEN FADES SLOWLY BEFORE THE FINAL MARKER SHOWS
-// -------------------------------------------------
+    // Final marker: fades in while the symbol lands in the corner
+    anims.push(finalMarker.animate([
+      { opacity: 0, offset: 0 },
+      { opacity: 0, offset: 0.7 },
+      { opacity: 1, offset: 1 }
+    ], opts));
 
-tint.animate(
-  [
-    { opacity: 0.45, offset: 0 },     // ← was 0.30
-    { opacity: 0.45, offset: 0.5 }, // ← hold time
-    { opacity: 0,    offset: 1 }
-  ],
-  {
-    duration: 2000,   // ← 1000 (outward) + 1100 (return) = whole animation
-    delay: 0,
-    easing: "ease-in-out",
-    fill: "forwards"
-  }
-);
+    // -------------------------------------------------
+    // FINISH / CANCEL
+    // -------------------------------------------------
 
-  // -------------------------------------------------
-  // ANIMATION COMPLETION TRACKING
-  // -------------------------------------------------
+    let done = false;
 
-  let returnAnimation = null;
-
-  let symbolFinished = false;
-  let pillFinished = false;
-  let revealCompleted = false;
-
-  // -------------------------------------------------
-  // 4. SYMBOL RETURNS BACK WHILE SLOWLY FADING AWAY,
-  //    AND THE NORMAL CORNER MARKER FADES IN
-  //    (symbol is fully invisible before it gets back
-  //    to the big size on the square, so it never holds)
-  // -------------------------------------------------
-
-  const RETURN_DURATION = 1100;
-
-  symbolAnimation.onfinish = () => {
-
-    if (!reveal.isConnected || revealCompleted) return;
-
-    // Normal corner marker fades in during the return
-    if (!finalMarker.isConnected) {
-      squareEl.appendChild(finalMarker);
-    }
-
-    finalMarker.animate(
-      [
-        { opacity: 0 },
-        { opacity: 1 }
-      ],
-      {
-        duration: RETURN_DURATION,
-        easing: "ease-in-out",
-        fill: "both"
-      }
-    );
-
-    returnAnimation = symbol.animate(
-      [
-        {
-          transform: "translate(35%, -35%) scale(0.65)",
-          left: "100%",
-          top: "0%",
-          opacity: 0.95,
-          offset: 0
-        },
-        {
-          // fully faded before it gets close to the big size
-          transform: "translate(-10%, -40%) scale(0.8)",
-          left: "86%",
-          top: "10%",
-          opacity: 0,
-          offset: 0.75
-        },
-        {
-          transform: "translate(-50%, -50%) scale(1)",
-          left: "65%",
-          top: "30%",
-          opacity: 0,
-          offset: 1
+    const run = {
+      cancel() {
+        if (done) return;
+        done = true;
+        anims.forEach(a => {
+          a.onfinish = null;
+          a.cancel();
+        });
+        reveal.remove();
+        // Interrupted: the old move's marker must not linger either
+        if (weAppendedMarker) {
+          finalMarker.remove();
+        } else {
+          finalMarker.style.opacity = "";
         }
-      ],
-      {
-        duration: RETURN_DURATION,
-        easing: "ease-in-out",
-        fill: "forwards"
       }
-    );
-
-    returnAnimation.onfinish = () => {
-
-      symbolFinished = true;
-
-      symbol.style.display = "none";
-
-      cleanupReveal();
-
     };
 
-    returnAnimation.oncancel = handleAnimationCancel;
+    activeRun = run;
+
+    anims[0].onfinish = () => {
+      if (done) return;
+      done = true;
+      anims.forEach(a => a.cancel());
+      reveal.remove();
+      finalMarker.style.opacity = "";
+      if (activeRun === run) activeRun = null;
+    };
 
   };
 
-  // -------------------------------------------------
-  // 5. REMOVE ANIMATION LAYER ONLY AFTER BOTH ARE DONE
-  //    (so the pill is never cut off)
-  // -------------------------------------------------
-
-  function cleanupReveal() {
-
-    if (revealCompleted || !reveal.isConnected) return;
-
-    if (!symbolFinished || !pillFinished) return;
-
-    revealCompleted = true;
-
-    reveal.remove();
-
-  }
-
-  // -------------------------------------------------
-  // PILL COMPLETELY DISAPPEARED
-  // -------------------------------------------------
-
-  pillAnimation.onfinish = () => {
-
-    pillFinished = true;
-
-    cleanupReveal();
-
-  };
-
-  // -------------------------------------------------
-  // FALLBACK IF AN ANIMATION IS CANCELLED
-  // -------------------------------------------------
-
-  function handleAnimationCancel() {
-
-    if (revealCompleted || !reveal.isConnected) return;
-
-    revealCompleted = true;
-
-    reveal.remove();
-
-    if (!finalMarker.isConnected) {
-      squareEl.appendChild(finalMarker);
-    }
-
-    finalMarker.animate(
-      [
-        { opacity: 0 },
-        { opacity: 1 }
-      ],
-      {
-        duration: 700,
-        easing: "ease-out",
-        fill: "forwards"
-      }
-    );
-
-  }
-
-  symbolAnimation.oncancel = handleAnimationCancel;
-  pillAnimation.oncancel = handleAnimationCancel;
-
-};
+})();
 
 
 
