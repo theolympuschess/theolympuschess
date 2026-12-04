@@ -32859,6 +32859,55 @@ transform: translateY(-50%);
   transform: scale(.93);
 }
 
+/* =====================================================
+   ADMIN STUDENT BOARD SPECTATOR CONTROLS
+   Isolated to the Live Classroom Lichess/search row.
+   ===================================================== */
+#livePuzzle-section .lp-live-lichess-search .lp-student-board-btn {
+  width: auto;
+  min-width: 104px;
+  height: 32px;
+  margin-top: -12px;
+  padding: 0 10px;
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  border: 1px solid rgba(96, 165, 250, .72);
+  border-radius: 9px;
+  background: linear-gradient(135deg, #1d4ed8, #4338ca);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 800;
+  white-space: nowrap;
+  box-shadow: 0 3px 10px rgba(37, 99, 235, .24);
+  cursor: pointer;
+}
+#livePuzzle-section .lp-live-lichess-search .lp-student-board-btn:hover:not(:disabled) {
+  filter: brightness(1.12);
+  transform: translateY(-1px);
+}
+#livePuzzle-section .lp-live-lichess-search .lp-student-board-btn.is-active {
+  border-color: rgba(74, 222, 128, .85);
+  background: linear-gradient(135deg, #15803d, #0f766e);
+}
+#livePuzzle-section .lp-live-lichess-search .lp-student-board-btn:disabled {
+  opacity: .42;
+  cursor: not-allowed;
+  filter: saturate(.55);
+}
+#livePuzzle-section .lp-live-lichess-search .lp-student-board-current-name {
+  max-width: 145px;
+  margin-top: -12px;
+  overflow: hidden;
+  color: #c7d2fe;
+  font-size: 10px;
+  font-weight: 700;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 
 /* =====================================================
    MOBILE
@@ -55118,6 +55167,39 @@ data-role="admin-only">
     <button id="lpLiveLichessSearchBtn">
       🔎
     </button>
+
+    <!-- ADMIN-ONLY: READ-ONLY STUDENT BOARD SPECTATOR -->
+    <button
+      id="lpStudentBoardToggleBtn"
+      type="button"
+      class="lp-student-board-btn"
+      data-role="admin-only"
+      style="display:none"
+      aria-pressed="false"
+      title="Watch a student's active puzzle board"
+    >
+      ↩ Student Board
+    </button>
+
+    <button
+      id="lpStudentBoardNextBtn"
+      type="button"
+      class="lp-student-board-btn lp-student-board-next-btn"
+      data-role="admin-only"
+      style="display:none"
+      title="View the next active student"
+      disabled
+    >
+      Next Student →
+    </button>
+
+    <span
+      id="lpStudentBoardCurrentStudent"
+      class="lp-student-board-current-name"
+      data-role="admin-only"
+      style="display:none"
+      aria-live="polite"
+    ></span>
 
   </div>
 
@@ -149229,6 +149311,7 @@ function loadStudyChapter(pgn) {
   // 🔒 Remove variations only (keep comments)
   const cleanPgn = pgn.replace(/\([^)]*\)/g, "");
 
+  clearStudyMoveMarker();
   studyChess.reset();
   studyChess.load_pgn(cleanPgn, { sloppy: true });
   studyBoard.position(studyChess.fen());
@@ -155108,6 +155191,8 @@ if (studyState.studyId) {
 // ============================================
 window.createNewStudyChapter = function(title) {
 
+  clearStudyMoveMarker();
+
   // 🔒 Ensure containers exist
   if (!studyState.chapterTrees) {
     studyState.chapterTrees = {};
@@ -155206,6 +155291,8 @@ window.olympusAddStudyChapter = function (title, pgn) {
 
 
 window.hardResetStudyState = function() {
+
+  clearStudyMoveMarker();
 
   studyState.studyId = null;
   studyState.chapters = [];
@@ -155681,6 +155768,7 @@ fenBtn.onclick = (e) => {
     return;
   }
 
+  clearStudyMoveMarker();
   studyChess.load(cleanFen);
   studyBoard.position(cleanFen, false);
 
@@ -155905,6 +155993,8 @@ function importStudyMultiplePgn(raw) {
 function importStudyPgn(raw) {
 
   if (!raw || !raw.trim()) return;
+
+  clearStudyMoveMarker();
 
   const cleanPgn = raw.trim();
 
@@ -156497,6 +156587,7 @@ if (!studyState.chapterTrees[idx]) {
 studyMoveTreeRoot = studyState.chapterTrees[idx];
 studyCurrentNode = studyMoveTreeRoot;
 
+clearStudyMoveMarker();
 studyChess.load(studyCurrentNode.fen);
 // 🔥 SET POV ONLY WHEN CHAPTER IS CLICKED
 const sideToMove = studyCurrentNode.fen.split(" ")[1];
@@ -156599,6 +156690,7 @@ if (!studyState.chapterTrees[idx]) {
 studyMoveTreeRoot = studyState.chapterTrees[idx];
 studyCurrentNode = studyMoveTreeRoot;
 
+clearStudyMoveMarker();
 
 // 🔁 Load board from CURRENT NODE FEN (not from PGN)
 studyChess.load(studyCurrentNode.fen);
@@ -156745,6 +156837,7 @@ document.addEventListener("click", (e) => {
 });
 
 function jumpToMove(index) {
+  clearStudyMoveMarker();
   studyChess.reset();
 
   // load base FEN if exists
@@ -156818,8 +156911,9 @@ const children = studyCurrentNode.children;
 function studyNavigateBackward() {
 
   if (studyCurrentNode && studyCurrentNode.parent) {
+    // goToStudyTreeNode performs cleanup before changing the board
+    // and schedules the correct destination marker after the board updates.
     goToStudyTreeNode(studyCurrentNode.parent);
-    clearStudyMoveMarker();
   }
 
 }
@@ -157855,6 +157949,8 @@ function deleteCurrentStudyMove() {
     return; // don't delete root
   }
 
+  clearStudyMoveMarker();
+
   const nodeToDelete = studyCurrentNode;
   const parent = nodeToDelete.parent;
 
@@ -158533,6 +158629,7 @@ function appendInlineVariation(san, absoluteIndex, fen) {
   varSpan.dataset.index = absoluteIndex;
 
   varSpan.addEventListener("click", () => {
+    clearStudyMoveMarker();
     clearNotationHighlights();
 varSpan.classList.add("active-variation");
 activeNotationNode = { type: "variation", index: absoluteIndex };
@@ -158614,23 +158711,61 @@ let studyPieceFilterMode = "all";
 
   const TOTAL = 1500;
 
-  // Only one reveal can be alive at a time
-  let activeRun = null;
+  // Keep independent reveal runs per board so Study navigation cannot
+  // cancel a Live Classroom / PGN board animation (and vice versa).
+  const activeRuns = new Map();
+  const BOARD_SCOPE_SELECTOR =
+    "#studyBoard, #lpBoard, #mpBoard, #mpReplayBoard, #chessboard, #puzzleRushBoard, #pgnViewerBoard";
 
-  function cancelActiveRun() {
-    if (activeRun) {
-      activeRun.cancel();
-      activeRun = null;
+  function resolveRevealScope(target) {
+    if (!target) return null;
+
+    if (typeof target === "string") {
+      try { target = document.querySelector(target); }
+      catch (_) { return null; }
     }
-    // Safety net: wipe any reveal layer left anywhere on the page
-    document
-      .querySelectorAll(".olympus-anno-reveal")
+
+    if (!target || target.nodeType !== 1) return null;
+
+    if (target.matches(BOARD_SCOPE_SELECTOR)) return target;
+
+    return target.closest(BOARD_SCOPE_SELECTOR) ||
+      target.closest(".board-b72b1") ||
+      target.parentElement ||
+      target;
+  }
+
+  function cancelActiveRun(scopeTarget = null) {
+    const scope = resolveRevealScope(scopeTarget);
+
+    // Backwards-compatible global cleanup for any legacy no-argument caller.
+    if (!scope) {
+      for (const [runScope, run] of Array.from(activeRuns.entries())) {
+        activeRuns.delete(runScope);
+        run.cancel();
+      }
+      document
+        .querySelectorAll(".olympus-anno-reveal")
+        .forEach(el => el.remove());
+      return;
+    }
+
+    const run = activeRuns.get(scope);
+    if (run) {
+      activeRuns.delete(scope);
+      run.cancel();
+    }
+
+    // Remove only reveal layers belonging to the requested board.
+    scope
+      .querySelectorAll?.(".olympus-anno-reveal")
       .forEach(el => el.remove());
   }
 
-  // Call this at the START of every move change / navigation
-  // (even when the new move has no annotation) so nothing is left over.
+  // Pass a board element (or selector) for isolated cleanup.
+  // Calling without an argument preserves the legacy global behaviour.
   window.cancelOlympusAnnotationReveal = cancelActiveRun;
+  window.cancelOlympusAnnotationRevealForBoard = cancelActiveRun;
 
   window.playOlympusAnnotationReveal = function (
     squareEl,
@@ -158643,10 +158778,11 @@ let studyPieceFilterMode = "all";
     if (!squareEl || !anno || !finalMarker) return;
 
     // -------------------------------------------------
-    // CANCEL EVERYTHING FROM THE PREVIOUS MOVE
+    // CANCEL THE PREVIOUS REVEAL ON THIS BOARD ONLY
     // -------------------------------------------------
 
-    cancelActiveRun();
+    const revealScope = resolveRevealScope(squareEl);
+    cancelActiveRun(revealScope);
 
     squareEl.style.position = "relative";
 
@@ -158825,7 +158961,7 @@ let studyPieceFilterMode = "all";
       }
     };
 
-    activeRun = run;
+    if (revealScope) activeRuns.set(revealScope, run);
 
     anims[0].onfinish = () => {
       if (done) return;
@@ -158833,7 +158969,9 @@ let studyPieceFilterMode = "all";
       anims.forEach(a => a.cancel());
       reveal.remove();
       finalMarker.style.opacity = "";
-      if (activeRun === run) activeRun = null;
+      if (revealScope && activeRuns.get(revealScope) === run) {
+        activeRuns.delete(revealScope);
+      }
     };
 
   };
@@ -158843,12 +158981,34 @@ let studyPieceFilterMode = "all";
 
 
 let studyMoveMarkerEl = null;
+let studyMoveMarkerRenderTimer = null;
+let studyMoveMarkerRenderToken = 0;
 
 function clearStudyMoveMarker() {
 
-  document
-    .querySelectorAll(".study-move-marker")
-    .forEach(el => el.remove());
+  // Invalidate any delayed marker render from the previous position.
+  studyMoveMarkerRenderToken++;
+
+  if (studyMoveMarkerRenderTimer !== null) {
+    clearTimeout(studyMoveMarkerRenderTimer);
+    studyMoveMarkerRenderTimer = null;
+  }
+
+  const studyBoardElement = document.getElementById("studyBoard");
+
+  // Cancel only the Study board's animation; do not touch Live Classroom.
+  if (
+    studyBoardElement &&
+    typeof window.cancelOlympusAnnotationReveal === "function"
+  ) {
+    window.cancelOlympusAnnotationReveal(studyBoardElement);
+  }
+
+  if (studyBoardElement) {
+    studyBoardElement
+      .querySelectorAll(".study-move-marker, .olympus-anno-reveal")
+      .forEach(el => el.remove());
+  }
 
   studyMoveMarkerEl = null;
 }
@@ -158863,52 +159023,63 @@ function showStudyMoveMarker(node) {
     window.syncStudyAnnotationToolbar();
   }
 
-  if (!studyNagBubbleEnabled) return;
+  // Ignore a late callback for an older node. It must never clear the
+  // annotation that belongs to the currently displayed node.
+  if (node && studyCurrentNode && node !== studyCurrentNode) return;
 
+  // Always cancel/remove the previous visual first, including when
+  // bubbles are disabled or the new move has no annotation.
   clearStudyMoveMarker();
 
-  if (!node || !node.move || !node.annotation) return;
+  if (
+    !studyNagBubbleEnabled ||
+    !node ||
+    !node.move ||
+    !node.annotation
+  ) return;
 
-  // Wait for board movement to finish
-  setTimeout(() => {
+  const renderToken = studyMoveMarkerRenderToken;
 
-    // Prevent outdated move animations
-    if (studyCurrentNode !== node) return;
+  // Wait for board movement to finish, but make this callback cancellable.
+  studyMoveMarkerRenderTimer = setTimeout(() => {
+
+    studyMoveMarkerRenderTimer = null;
+
+    // Prevent outdated / disabled / superseded move animations.
+    if (
+      renderToken !== studyMoveMarkerRenderToken ||
+      !studyNagBubbleEnabled ||
+      studyCurrentNode !== node
+    ) return;
 
     const anno = studyAnnotations[node.annotation];
-
     if (!anno) return;
 
     const cssClass = anno.class;
     const square = node.move.to;
+    const studyBoardElement = document.getElementById("studyBoard");
+    if (!studyBoardElement) return;
 
-    const squareEl = document.querySelector(
-      `#studyBoard .square-${square}`
+    const squareEl = studyBoardElement.querySelector(
+      `.square-${square}`
     );
-
     if (!squareEl) return;
 
-    // Create original annotation marker
+    // Create the original annotation marker.
     const marker = document.createElement("div");
-
     marker.className = "study-move-marker " + cssClass;
     marker.textContent = anno.symbol;
 
-    // Get exact annotation color from existing CSS
+    // Use the existing NAG colour definition.
     const temp = document.createElement("span");
-
     temp.className = cssClass;
-
     document.body.appendChild(temp);
-
     const nagColor = getComputedStyle(temp).color;
+    temp.remove();
 
-    document.body.removeChild(temp);
-
-    // Preserve existing circular marker design
+    // Preserve the original circular marker design.
     marker.style.background = nagColor;
     marker.style.color = "#ffffff";
-
     marker.style.cssText += `
       position: absolute;
       top: 0;
@@ -158931,8 +159102,7 @@ function showStudyMoveMarker(node) {
 
     squareEl.style.position = "relative";
 
-    // ✨ FIRST: animated square + annotation name
-    // ✨ THEN: original circular annotation marker
+    // The shared reveal API automatically scopes this animation to Study.
     window.playOlympusAnnotationReveal(
       squareEl,
       anno,
@@ -159777,6 +159947,8 @@ if (openingTrainerEnabled && trainerNode) {
 
   if (!moveAttempt) return "snapback";
 
+  clearStudyMoveMarker();
+
   // 🎙 RANDOM COACH LINES
 const goodLines = [
   "Excellent!",
@@ -159956,6 +160128,9 @@ trainerMistakes++;
   });
 
   if (!move) return "snapback";
+
+  clearStudyMoveMarker();
+
   // 🔊 MOVE SOUND
 if (move.flags.includes("k") || move.flags.includes("q")) {
   playSound("castle");
@@ -160143,6 +160318,8 @@ function studyFinishMove(source, target, promotion) {
     if (studyEngineEnabled) analyzeStudyPosition();
     return;
   }
+
+  clearStudyMoveMarker();
 
   // 🔊 PROMOTION MOVE SOUND
   if (move.flags.includes("k") || move.flags.includes("q")) {
@@ -181079,6 +181256,7 @@ if (!isThemeOwned(theme)) {
   // ===== STUDY (OPTIONAL) =====
   if (typeof initStudyBoard === "function" && studyBoard) {
     const fen = studyChess.fen();
+    clearStudyMoveMarker();
     document.getElementById("studyBoard").innerHTML = "";
     studyBoard = null;
     initStudyBoard();
@@ -187993,35 +188171,16 @@ window.mpRefreshLiveAnnotation = function () {
    🖱️ ADMIN SQUARE SELECTION
 ===================================================== */
 
+/* ==========================================
+   LIVE MATCH — DISABLE SQUARE-CLICK ANNOTATION
+   Toolbar is the only annotation control.
+   ========================================== */
+
 window.mpLiveAnnoClickHandler = function (event) {
-
-  if (currentProfile?.role !== "admin") return;
-
-  const selectedType = window.mpSelectedAnnotationType;
-  if (!selectedType) return;
-
-  const squareEl = event.target.closest("[data-square]");
-  if (!squareEl) return;
-
-  const square = squareEl.dataset.square;
-  if (!square) return;
-
-  event.preventDefault();
-  event.stopPropagation();
-
-  // Tap the same annotated square with the same tool → remove for everyone
-  if (
-    window.mpLiveAnnotation &&
-    window.mpLiveAnnotation.square === square &&
-    window.mpLiveAnnotation.type === selectedType
-  ) {
-    window.mpClearLiveMatchAnnotation();
-    window.mpBroadcastLiveAnnotation("clear");
-    return;
-  }
-
-  // Otherwise place / move / replace the marker for everyone
-  window.mpSetLiveAnnotation(square, selectedType);
+  // Intentionally do nothing.
+  // Board clicks must never place annotation bubbles.
+  // Normal chessboard interaction remains enabled.
+  return;
 };
 
 
@@ -231026,6 +231185,8 @@ document.getElementById("fenApplyBtn")?.addEventListener("click", () => {
 
   const fullFen = `${boardFen} ${turn} KQkq - 0 1`;
 
+  clearStudyMoveMarker();
+
   // load engine
   studyChess.load(fullFen);
 
@@ -239286,6 +239447,24 @@ window.lpLiveAnnoContext = false;
 window.lpLiveCurrentTarget = null;
 window.lpLiveAnnotationTargets = {};
 const LivePuzzle = (() => {
+// Clear only the Live Classroom board's persistent annotation marker and
+// cancel the shared reveal animation before the displayed move changes.
+function lpClearLiveAnnotationVisuals() {
+  const liveBoard = document.getElementById("lpBoard");
+
+  if (
+    liveBoard &&
+    typeof window.cancelOlympusAnnotationReveal === "function"
+  ) {
+    window.cancelOlympusAnnotationReveal(liveBoard);
+  }
+  if (liveBoard) {
+    liveBoard
+      .querySelectorAll(".lp-live-anno-marker, .olympus-anno-reveal")
+      .forEach(el => el.remove());
+  }
+}
+
 function lpSetLiveAnnotationTarget({
   targetId,
   mode = "live",
@@ -239306,11 +239485,21 @@ function lpSetLiveAnnotationTarget({
   const previousTarget =
     window.lpLiveCurrentTarget;
 
+  const nextTargetId = targetId || null;
+  const targetChanged =
+    (previousTarget?.targetId || null) !== nextTargetId;
+
+  // A navigation change must clear the old bubble even if the new
+  // position is the starting/root position and has no move annotation.
+  if (targetChanged || !nextTargetId) {
+    lpClearLiveAnnotationVisuals();
+  }
+
   if (
     isAdmin &&
     previousTarget &&
     previousTarget.targetId &&
-    previousTarget.targetId !== targetId
+    previousTarget.targetId !== nextTargetId
   ) {
 
     // ------------------------------------------
@@ -239326,14 +239515,7 @@ function lpSetLiveAnnotationTarget({
     // Remove old marker locally
     // ------------------------------------------
 
-// 🧹 REMOVE OLD MARKER + ACTIVE REVEAL ANIMATION
-document
-  .querySelectorAll(
-    ".lp-live-anno-marker, .olympus-anno-reveal"
-  )
-  .forEach(
-    el => el.remove()
-  );
+// Marker and reveal cleanup is handled by lpClearLiveAnnotationVisuals().
 
 
     // ------------------------------------------
@@ -239438,7 +239620,7 @@ function lpSetLivePuzzleMoveTarget(
     !move.to
   ) {
 
-    lpLiveCurrentTarget = null;
+    lpSetLiveAnnotationTarget({ targetId: null, mode: "puzzle" });
 
     return;
 
@@ -239484,7 +239666,7 @@ function lpSetLiveAnalysisMoveTarget(
     !move.to
   ) {
 
-    lpLiveCurrentTarget = null;
+    lpSetLiveAnnotationTarget({ targetId: null, mode: "analysis" });
 
     return;
 
@@ -252925,7 +253107,394 @@ function lpUpdatePresenceDots() {
 
   });
 
+  lpUpdateStudentBoardControls();
 }
+
+// =====================================================
+// 👁 ADMIN STUDENT BOARD — READ-ONLY SPECTATOR LAYER
+// -----------------------------------------------------
+// Student clients broadcast their own current puzzle FEN.
+// The admin only changes the visual Chessboard instance;
+// the admin's game, puzzle, scoring and room state remain
+// untouched.
+// =====================================================
+let lpStudentNames = Object.create(null);
+let lpStudentBoardStates = Object.create(null);
+let lpAdminStudentBoardView = {
+  active: false,
+  selectedUserId: null,
+  cycleIndex: -1,
+  snapshot: null
+};
+
+function lpGetOnlineStudentIds() {
+  return Object.keys(lpStudentPresence)
+    .filter(uid => lpIsUserOnline(uid))
+    .sort((a, b) => {
+      const an = String(lpStudentNames[a] || a).toLowerCase();
+      const bn = String(lpStudentNames[b] || b).toLowerCase();
+      return an.localeCompare(bn);
+    });
+}
+
+function lpGetActiveStudentBoardIds() {
+  return lpGetOnlineStudentIds().filter(uid => {
+    const state = lpStudentBoardStates[uid];
+    return !!(state && state.active && state.fen);
+  });
+}
+
+function lpStudentBoardName(uid) {
+  return String(
+    lpStudentNames[String(uid)] ||
+    lpStudentBoardStates[String(uid)]?.username ||
+    "Student"
+  );
+}
+
+function lpApplyStudentBoardState(state) {
+  if (!state || !state.fen || !board) return false;
+
+  try {
+    // Validate with a separate Chess instance; never mutate the student's/admin's game object.
+    const visualGame = new Chess();
+    visualGame.load(state.fen);
+    if (typeof visualGame.fen !== "function") return false;
+
+    board.position(state.fen, false);
+    if (state.orientation === "white" || state.orientation === "black") {
+      board.orientation(state.orientation);
+    }
+    updateBoardCoordinates();
+
+    if (state.from && state.to) {
+      highlightLastMove(state.from, state.to, "lpBoard");
+    } else if (typeof clearLastMoveHighlight === "function") {
+      clearLastMoveHighlight("lpBoard");
+    }
+    highlightCheckSquare(visualGame, "lpBoard");
+
+    return true;
+  } catch (error) {
+    console.warn("Student Board: ignored invalid student position", error);
+    return false;
+  }
+}
+
+function lpUpdateStudentBoardControls() {
+  const toggle = document.getElementById("lpStudentBoardToggleBtn");
+  const next = document.getElementById("lpStudentBoardNextBtn");
+  const name = document.getElementById("lpStudentBoardCurrentStudent");
+  if (!toggle || !next) return;
+
+  const canShow = !!(isAdmin && roomCode && !lpExitedRoom);
+  toggle.style.display = canShow ? "inline-flex" : "none";
+
+  const onlineIds = lpGetOnlineStudentIds();
+  next.style.display = canShow && onlineIds.length >= 2 ? "inline-flex" : "none";
+
+  toggle.classList.toggle("is-active", !!lpAdminStudentBoardView.active);
+  toggle.setAttribute("aria-pressed", String(!!lpAdminStudentBoardView.active));
+  toggle.textContent = lpAdminStudentBoardView.active
+    ? "↩ Admin Board"
+    : "↩ Student Board";
+  toggle.title = lpAdminStudentBoardView.active
+    ? "Return to your normal admin board"
+    : "Watch a student's active puzzle board";
+
+  next.disabled = !(lpAdminStudentBoardView.active && onlineIds.length >= 2);
+
+  if (name) {
+    const selected = lpAdminStudentBoardView.selectedUserId;
+    const selectedState = selected ? lpStudentBoardStates[String(selected)] : null;
+    name.style.display = canShow && lpAdminStudentBoardView.active ? "inline-block" : "none";
+    name.textContent = selected
+      ? ("Viewing: " + lpStudentBoardName(selected) + (selectedState?.mode === "race" ? " · Race" : ""))
+      : "";
+    name.title = name.textContent;
+  }
+}
+
+function lpExitStudentBoardView(restoreBoard = true) {
+  const wasActive = !!lpAdminStudentBoardView.active;
+  const snapshot = lpAdminStudentBoardView.snapshot;
+
+  lpAdminStudentBoardView.active = false;
+  lpAdminStudentBoardView.selectedUserId = null;
+  lpAdminStudentBoardView.cycleIndex = -1;
+  lpAdminStudentBoardView.snapshot = null;
+
+  if (restoreBoard && wasActive && isAdmin && roomCode && board) {
+    try {
+      if (snapshot && snapshot.position) {
+        board.position(snapshot.position, false);
+      } else {
+        board.position(
+          isAnalysisMode && allowStudentAnalysisView
+            ? analysisGame.fen()
+            : game.fen(),
+          false
+        );
+      }
+      board.orientation(snapshot?.orientation || "white");
+      updateBoardCoordinates();
+      if (typeof clearLastMoveHighlight === "function") {
+        clearLastMoveHighlight("lpBoard");
+      }
+      const lpBoardElement = document.getElementById("lpBoard");
+      if (lpBoardElement) {
+        lpBoardElement.querySelectorAll(".check-square").forEach(el => el.classList.remove("check-square"));
+        (snapshot?.highlights || []).forEach(mark => {
+          const squareEl = lpBoardElement.querySelector(".square-" + mark.square);
+          if (squareEl) (mark.classes || []).forEach(cls => squareEl.classList.add(cls));
+        });
+      }
+      lpTriggerEngineUpdate();
+      requestAnimationFrame(() => {
+        if (typeof lpSfRenderThreatArrows === "function") {
+          lpSfRenderThreatArrows();
+        }
+      });
+    } catch (error) {
+      console.warn("Student Board: admin board restore failed", error);
+    }
+  }
+
+  lpUpdateStudentBoardControls();
+}
+
+function lpSelectStudentBoardStudent(uid) {
+  const state = lpStudentBoardStates[String(uid)];
+  if (!state || !state.active || !state.fen) return false;
+  if (!lpApplyStudentBoardState(state)) return false;
+  lpAdminStudentBoardView.selectedUserId = String(uid);
+  lpAdminStudentBoardView.cycleIndex = lpGetOnlineStudentIds().indexOf(String(uid));
+  lpUpdateStudentBoardControls();
+  return true;
+}
+
+async function lpToggleStudentBoardView() {
+  if (!isAdmin || !roomCode || lpExitedRoom) return;
+
+  if (lpAdminStudentBoardView.active) {
+    lpExitStudentBoardView(true);
+    return;
+  }
+
+  let activeIds = lpGetActiveStudentBoardIds();
+  if (!activeIds.length && movesChannel) {
+    // Ask connected students for one fresh read-only snapshot before deciding
+    // that nobody is solving. This also covers a late channel subscription.
+    try {
+      const result = movesChannel.send({
+        type: "broadcast",
+        event: "student_board_sync_request",
+        payload: { requestedAt: Date.now() }
+      });
+      if (result && typeof result.catch === "function") {
+        result.catch(error => console.warn("Student Board sync request failed:", error));
+      }
+    } catch (error) {
+      console.warn("Student Board sync request failed:", error);
+    }
+    await new Promise(resolve => setTimeout(resolve, 260));
+    if (!isAdmin || !roomCode || lpExitedRoom) return;
+    activeIds = lpGetActiveStudentBoardIds();
+  }
+  if (!activeIds.length) {
+    showJoinBanner("No active puzzles to show right now.", false);
+    return;
+  }
+
+  let snapshot = null;
+  try {
+    const position = board && typeof board.position === "function"
+      ? board.position()
+      : null;
+    const boardElement = document.getElementById("lpBoard");
+    const highlights = boardElement
+      ? Array.from(boardElement.querySelectorAll(".last-move-from, .last-move-to, .check-square"))
+          .map(squareEl => {
+            const squareClass = Array.from(squareEl.classList).find(cls => /^square-[a-h][1-8]$/.test(cls));
+            if (!squareClass) return null;
+            return {
+              square: squareClass.slice(7),
+              classes: ["last-move-from", "last-move-to", "check-square"]
+                .filter(cls => squareEl.classList.contains(cls))
+            };
+          })
+          .filter(Boolean)
+      : [];
+    snapshot = {
+      position: position && typeof position === "object"
+        ? Object.assign({}, position)
+        : position,
+      orientation: board && typeof board.orientation === "function"
+        ? board.orientation()
+        : "white",
+      highlights
+    };
+  } catch (_) {
+    snapshot = {
+      position: game.fen(),
+      orientation: "white"
+    };
+  }
+
+  lpAdminStudentBoardView.snapshot = snapshot;
+  lpAdminStudentBoardView.active = true;
+  lpAdminStudentBoardView.cycleIndex = lpGetOnlineStudentIds().indexOf(activeIds[0]);
+
+  if (!lpSelectStudentBoardStudent(activeIds[0])) {
+    lpAdminStudentBoardView.active = false;
+    lpAdminStudentBoardView.selectedUserId = null;
+    lpAdminStudentBoardView.cycleIndex = -1;
+    lpAdminStudentBoardView.snapshot = null;
+    showJoinBanner("No active student board is available yet.", false);
+    lpUpdateStudentBoardControls();
+    return;
+  }
+
+  lpUpdateStudentBoardControls();
+}
+
+function lpNextStudentBoardStudent() {
+  if (!isAdmin || !roomCode || !lpAdminStudentBoardView.active) return;
+
+  const onlineIds = lpGetOnlineStudentIds();
+  if (onlineIds.length < 2) {
+    showJoinBanner("At least two students must be online to switch student boards.", false);
+    lpUpdateStudentBoardControls();
+    return;
+  }
+
+  const currentIndex = Number.isInteger(lpAdminStudentBoardView.cycleIndex)
+    ? lpAdminStudentBoardView.cycleIndex
+    : onlineIds.indexOf(String(lpAdminStudentBoardView.selectedUserId || ""));
+  const nextIndex = currentIndex < 0 ? 0 : (currentIndex + 1) % onlineIds.length;
+
+  const nextUid = onlineIds[nextIndex];
+  const nextState = lpStudentBoardStates[String(nextUid)];
+  if (!nextState || !nextState.active || !nextState.fen) {
+    showJoinBanner(lpStudentBoardName(nextUid) + " has no active puzzle right now.", false);
+    return;
+  }
+
+  lpSelectStudentBoardStudent(nextUid);
+}
+
+function lpHandleStudentBoardState(data) {
+  if (!isAdmin || !data || !data.user_id) return;
+  const uid = String(data.user_id);
+  if (data.username) lpStudentNames[uid] = String(data.username);
+
+  // Keep the latest student snapshot, but never merge it into admin game state.
+  if (data.fen) {
+    lpStudentBoardStates[uid] = {
+      user_id: uid,
+      username: lpStudentNames[uid] || "Student",
+      fen: String(data.fen),
+      orientation: data.orientation === "black" ? "black" : "white",
+      active: data.active !== false,
+      mode: data.mode === "race" ? "race" : "puzzle",
+      puzzleIndex: Number.isFinite(Number(data.puzzleIndex)) ? Number(data.puzzleIndex) : null,
+      moveIndex: Number.isFinite(Number(data.moveIndex)) ? Number(data.moveIndex) : 0,
+      from: data.from || null,
+      to: data.to || null,
+      sentAt: Number(data.sentAt) || Date.now()
+    };
+  } else if (lpStudentBoardStates[uid]) {
+    lpStudentBoardStates[uid].active = data.active !== false;
+    lpStudentBoardStates[uid].sentAt = Date.now();
+  }
+
+  if (lpAdminStudentBoardView.active) {
+    const selected = String(lpAdminStudentBoardView.selectedUserId || "");
+    if (selected === uid) {
+      const state = lpStudentBoardStates[uid];
+      if (state && state.active && lpIsUserOnline(uid)) {
+        lpApplyStudentBoardState(state);
+      } else {
+        const alternatives = lpGetActiveStudentBoardIds().filter(id => id !== uid);
+        if (alternatives.length && lpSelectStudentBoardStudent(alternatives[0])) {
+          // Automatically follow another student who is still solving.
+        } else {
+          lpExitStudentBoardView(true);
+          showJoinBanner("No active puzzles to show right now.", false);
+        }
+      }
+    }
+  }
+
+  lpUpdateStudentBoardControls();
+}
+
+function lpPublishStudentBoardState(options = {}) {
+  if (isAdmin || !roomCode || !movesChannel || lpExitedRoom || !currentUserId) return false;
+
+  const active = Object.prototype.hasOwnProperty.call(options, "active")
+    ? !!options.active
+    : !!(solutionMoves.length && moveIndex < solutionMoves.length && !isTimeUp && !isAnalysisMode);
+
+  let fen = null;
+  let orientation = "white";
+  try {
+    fen = game.fen();
+    orientation = board && typeof board.orientation === "function"
+      ? board.orientation()
+      : "white";
+  } catch (_) {
+    return false;
+  }
+  if (!fen) return false;
+
+  const payload = {
+    user_id: String(currentUserId),
+    username: currentUsername || "Student",
+    fen,
+    orientation: orientation === "black" ? "black" : "white",
+    active,
+    mode: isRaceMode ? "race" : "puzzle",
+    puzzleIndex: isRaceMode
+      ? (playerRaceIndex[currentUserId] ?? raceStartIndex)
+      : currentIndex,
+    moveIndex: Number(moveIndex) || 0,
+    from: options.from || null,
+    to: options.to || null,
+    reason: options.reason || "position-update",
+    sentAt: Date.now()
+  };
+
+  try {
+    const sendResult = movesChannel.send({
+      type: "broadcast",
+      event: "student_board_state",
+      payload
+    });
+    if (sendResult && typeof sendResult.catch === "function") {
+      sendResult.catch(error => console.warn("Student Board state send failed:", error));
+    }
+    return true;
+  } catch (error) {
+    console.warn("Student Board state send failed:", error);
+    return false;
+  }
+}
+
+// Bind once; this view never sends moves or modifies student progress.
+(function lpBindStudentBoardControls() {
+  const toggle = document.getElementById("lpStudentBoardToggleBtn");
+  const next = document.getElementById("lpStudentBoardNextBtn");
+  if (toggle && toggle.dataset.bound !== "true") {
+    toggle.dataset.bound = "true";
+    toggle.addEventListener("click", lpToggleStudentBoardView);
+  }
+  if (next && next.dataset.bound !== "true") {
+    next.dataset.bound = "true";
+    next.addEventListener("click", lpNextStudentBoardStudent);
+  }
+  lpUpdateStudentBoardControls();
+})();
 
 // =====================================
 // 🎓 CLASSROOM INVITE SYSTEM
@@ -254102,8 +254671,9 @@ if (node.move) {
 
 } else {
 
-  // Root position = no move to annotate
-  window.lpLiveCurrentTarget = null;
+  // Root position = no move to annotate. Use the shared setter so the
+  // previous admin annotation is cleared locally and on student boards.
+  lpSetLiveAnnotationTarget({ targetId: null, mode: "analysis" });
 
 }
   if (node.move) {
@@ -256774,6 +257344,10 @@ function closeImportPgnModal() {
 document.getElementById(
   "lpLoadImportPgnBtn"
 ).onclick = () => {
+
+  if (isAdmin && lpAdminStudentBoardView.active) {
+    lpExitStudentBoardView(false);
+  }
 
   const rawPgn =
     document.getElementById(
@@ -261473,6 +262047,12 @@ if (move.san) {
 
 // ================= FINAL SAFE FLOW =================
 moveIndex++;
+lpPublishStudentBoardState({
+  active: true,
+  from: move.from,
+  to: move.to,
+  reason: "student-move"
+});
 
 handleCorrectMove(move);}
 function updateScore(userId, delta, sync = false) {
@@ -261687,6 +262267,10 @@ function updatePuzzleCounter() {
   // ================= LOAD ONE PUZZLE =================
 function loadPuzzle(index) {
   if (!puzzles[index]) return;
+  lpSetLiveAnnotationTarget({ targetId: null, mode: "puzzle" });
+  if (isAdmin && lpAdminStudentBoardView.active) {
+    lpExitStudentBoardView(false);
+  }
     // 🔥 NEW
   lpCustomAnalysisPosition = false;
 
@@ -261939,10 +262523,17 @@ function jumpToAnalysisMove(index) {
   }
 
   previewIndex = index + 1;
+
+  const move = solutionMoves[index];
+  if (move) {
+    lpSetLivePuzzleMoveTarget(index, move, previewGame.fen());
+  } else {
+    lpSetLiveAnnotationTarget({ targetId: null, mode: "puzzle" });
+  }
+
   board.position(previewGame.fen());
   lpTriggerEngineUpdate();
 
-  const move = solutionMoves[index];
   if (move) {
     lpSoundEngine.play(move, previewGame);
     highlightLastMove(move.from, move.to, "lpBoard");
@@ -262056,10 +262647,24 @@ function prevPreviewMove() {
   lpSoundEngine.play(solutionMoves[previewIndex - 1], previewGame);
   previewGame.undo();
   previewIndex--;
+
+  // Keep the annotation target aligned with the position being displayed.
+  // At previewIndex 0 there is no preceding move, so this clears the first
+  // move's bubble/reveal instead of leaving it on the starting square.
+  const prevMove = solutionMoves[previewIndex - 1];
+  if (prevMove) {
+    lpSetLivePuzzleMoveTarget(
+      previewIndex - 1,
+      prevMove,
+      previewGame.fen()
+    );
+  } else {
+    lpSetLiveAnnotationTarget({ targetId: null, mode: "puzzle" });
+  }
+
   board.position(previewGame.fen());
   lpTriggerEngineUpdate();
 
-  const prevMove = solutionMoves[previewIndex - 1];
   if (prevMove) {
     highlightLastMove(prevMove.from, prevMove.to, "lpBoard");
     highlightCheckSquare(previewGame, "lpBoard");
@@ -262496,6 +263101,12 @@ if (
 
   // ✅ CORRECT MOVE
   moveIndex++; // 🔥 ONLY THIS (no board.position)
+  lpPublishStudentBoardState({
+    active: true,
+    from: move.from,
+    to: move.to,
+    reason: "student-move"
+  });
     // 🏷️ LIVE ANNOTATION TARGET (isolated — does not affect scoring/moves)
   lpLiveLastMove = {
     moveIndex: moveIndex - 1,
@@ -262668,6 +263279,8 @@ async function handleCorrectMove(move) {
 
   setTimeout(async () => {
 
+  let boardLastMove = move;
+
   if (moveIndex < solutionMoves.length) {
 
     const nextMove =
@@ -262680,6 +263293,7 @@ async function handleCorrectMove(move) {
 
       const autoMove =
         game.move(nextMove);
+      if (autoMove) boardLastMove = autoMove;
 
       board.position(
         game.fen()
@@ -262700,6 +263314,18 @@ async function handleCorrectMove(move) {
 
     const puzzleSolved =
   moveIndex >= solutionMoves.length;
+
+    const nextRaceIndexForView =
+      (playerRaceIndex[currentUserId] == null ? raceStartIndex : playerRaceIndex[currentUserId]) + 1;
+    const raceHasAnotherPuzzle =
+      !isAdmin && isRaceMode && nextRaceIndexForView <= raceEndIndex;
+
+    lpPublishStudentBoardState({
+      active: !puzzleSolved || raceHasAnotherPuzzle,
+      from: boardLastMove.from,
+      to: boardLastMove.to,
+      reason: puzzleSolved ? (raceHasAnotherPuzzle ? "race-puzzle-complete" : "puzzle-complete") : "reply-position"
+    });
 
 if (puzzleSolved) {
 
@@ -262797,6 +263423,8 @@ const nextIndex =
 
  // ✅ FINISHED RACE
 if (nextIndex > raceEndIndex) {
+
+  lpPublishStudentBoardState({ active: false, reason: "race-finished" });
 
   // 🔥 FINAL PROGRESS SYNC TO ADMIN
   supabase.channel("lp-moves-" + roomCode).send({
@@ -262899,6 +263527,10 @@ supabase.channel("lp-moves-" + roomCode).send({
 }
 
     setInitialOrientation();
+    lpPublishStudentBoardState({
+      active: true,
+      reason: "race-next-puzzle"
+    });
 
     // 🔥 RESET TIMER
     clearInterval(timerInterval);
@@ -262918,6 +263550,7 @@ timerInterval = setInterval(async () => {
     clearInterval(timerInterval);
 
     isTimeUp = true;
+    lpPublishStudentBoardState({ active: false, reason: "puzzle-timeout" });
 
     showToast("⏰ Time Up");
     await supabase
@@ -263964,7 +264597,11 @@ async function lpListenForClassroomInvite() {
   // ================= CREATE ROOM =================
 async function createRoom() {
 
-  
+  // Fresh room: never carry a previous room's spectator snapshots forward.
+  lpExitStudentBoardView(false);
+  lpStudentBoardStates = Object.create(null);
+  lpStudentNames = Object.create(null);
+  lpStudentPresence = {};
 
 roomCode = await generateCode();
 
@@ -264029,6 +264666,7 @@ if (createdForBar && isAdmin) {
 }
 
 lpExitedRoom = false;
+lpUpdateStudentBoardControls();
 
 // 🔥 START REALTIME FIRST
 listenRoom();
@@ -264596,6 +265234,8 @@ function updateRoomUI() {
   if (pgnBox) {
     pgnBox.style.display = isAdmin ? "block" : "none";
   }
+
+  lpUpdateStudentBoardControls();
 }
 // ================= RESET SESSION STATE =================
 function resetPuzzleSession() {
@@ -264615,6 +265255,7 @@ solvedPuzzles = {};
   moveIndex = 0;
 
   // 🏷️ RESET LIVE ANNOTATIONS (isolated, additive)
+  lpSetLiveAnnotationTarget({ targetId: null, mode: "live" });
   lpLiveAnnotations = {};
   lpLiveLastMove = null;
 // 🧹 REMOVE LIVE ANNOTATIONS + TEMPORARY REVEAL ANIMATIONS
@@ -264638,6 +265279,9 @@ document
 
   // ================= ASK PUZZLE =================
 async function askPuzzle() {
+if (isAdmin && lpAdminStudentBoardView.active) {
+  lpExitStudentBoardView(false);
+}
 // 🔥 RESET RACE ONLY FOR NORMAL ASK
 // 🔥 FULL SESSION RESET
 resetPuzzleSession();
@@ -264836,12 +265480,20 @@ function listenRoom() {
         }
 
         moveIndex = 0;
+        if (isAdmin && lpAdminStudentBoardView.active) {
+          lpExitStudentBoardView(false);
+        }
         board.position(game.fen());
         lpTriggerEngineUpdate();
         setInitialOrientation();
-        studentMoves = {}; 
+        studentMoves = {};
+
+        if (!isAdmin) {
+          setTimeout(() => lpPublishStudentBoardState({ active: true, reason: "puzzle-start" }), 120);
+        }
 
         // 🏷️ RESET LIVE ANNOTATIONS (isolated, additive)
+        lpSetLiveAnnotationTarget({ targetId: null, mode: "live" });
         lpLiveAnnotations = {};
         lpLiveLastMove = null;
   // 🧹 CLEAR LIVE MARKERS + TEMPORARY REVEAL ANIMATIONS
@@ -264887,6 +265539,7 @@ negativePoint = payload.new.negative_point ?? negativePoint;
   if (timeLeft <= 0 && !isTimeUp) {
     clearInterval(timerInterval);
     isTimeUp = true;
+    lpPublishStudentBoardState({ active: false, reason: "puzzle-timeout" });
 
     // 🔥 NO MOVE PENALTY
 const moves =
@@ -265107,16 +265760,41 @@ if (
       
 
       // =================================================
+      // 👁 ADMIN REQUESTS A FRESH STUDENT BOARD SNAPSHOT
+      // =================================================
+      if (payload.event === "student_board_sync_request") {
+        if (isAdmin) return;
+        lpPublishStudentBoardState({
+          active: !!(solutionMoves.length && moveIndex < solutionMoves.length && !isTimeUp && !isAnalysisMode),
+          reason: "admin-spectator-request"
+        });
+        return;
+      }
+
+      // =================================================
+      // 👁 READ-ONLY STUDENT BOARD STATE (admin only)
+      // =================================================
+      if (payload.event === "student_board_state") {
+        if (!isAdmin) return;
+        lpHandleStudentBoardState(payload.payload || {});
+        return;
+      }
+
+      // =================================================
       // 🟢🔴 STUDENT PRESENCE HEARTBEAT (admin-only, local state)
       // =================================================
       if (payload.event === "student_presence") {
 
       
 
-        const uid = payload.payload?.user_id;
+        const presenceData = payload.payload || {};
+        const uid = presenceData.user_id;
         if (!uid) return;
 
         lpStudentPresence[String(uid)] = Date.now();
+        if (presenceData.username) {
+          lpStudentNames[String(uid)] = String(presenceData.username);
+        }
 
         // instant feedback, no need to wait for the 1s checker tick
   const dot = document.querySelector(
@@ -265128,6 +265806,7 @@ if (dot) {
   dot.style.color = "#4caf50";
 }
 
+        lpUpdateStudentBoardControls();
         return;
       }
 
@@ -267964,6 +268643,7 @@ if (
           );
 
           isTimeUp = true;
+          lpPublishStudentBoardState({ active: false, reason: "puzzle-timeout" });
         }
 
       }, 1000);
@@ -267991,6 +268671,13 @@ requestAnimationFrame(() => {
   console.log(
     "✅ FULL LIVE SYNC COMPLETE"
   );
+
+  if (!isAdmin) {
+    lpPublishStudentBoardState({
+      active: !!(solutionMoves.length && moveIndex < solutionMoves.length && !isTimeUp && !isAnalysisMode),
+      reason: "room-sync-restored"
+    });
+  }
 
   return;
 }
@@ -268803,6 +269490,19 @@ if (
 
     lpPresenceChecker = setInterval(() => {
       lpUpdatePresenceDots();
+
+      if (lpAdminStudentBoardView.active) {
+        const selected = String(lpAdminStudentBoardView.selectedUserId || "");
+        const selectedState = lpStudentBoardStates[selected];
+        if (!lpIsUserOnline(selected) || !selectedState || !selectedState.active) {
+          const alternatives = lpGetActiveStudentBoardIds();
+          if (alternatives.length) {
+            lpSelectStudentBoardStudent(alternatives[0]);
+          } else {
+            lpExitStudentBoardView(true);
+          }
+        }
+      }
     }, 1000);
 
   } else {
@@ -268822,7 +269522,8 @@ const sendPresenceHeartbeat = () => {
     type: "broadcast",
     event: "student_presence",
     payload: {
-      user_id: String(currentUserId)
+      user_id: String(currentUserId),
+      username: currentUsername || "Student"
     }
   });
 
@@ -268841,6 +269542,10 @@ lpPresenceHeartbeat = setInterval(
 
 
 async function loadCurrentPuzzle() {
+  if (isAdmin && lpAdminStudentBoardView.active) {
+    lpExitStudentBoardView(false);
+  }
+
   const { data } = await supabase
     .from("live_puzzle_state")
     .select("*")
@@ -268879,6 +269584,9 @@ renderAnalysisPGN();
   board.position(game.fen());
   lpTriggerEngineUpdate();
   setInitialOrientation();
+  if (!isAdmin) {
+    lpPublishStudentBoardState({ active: true, reason: "current-puzzle-restored" });
+  }
 
 
   // ================= TIMER =================
@@ -268904,6 +269612,7 @@ negativePoint = data.negative_point ?? negativePoint;
   if (timeLeft <= 0) {
     clearInterval(timerInterval);
     isTimeUp = true;
+    lpPublishStudentBoardState({ active: false, reason: "puzzle-timeout" });
 
     // 🔥 NO MOVE PENALTY
 const moves =
@@ -269019,8 +269728,10 @@ async function generateCode() {
   // ================= EXIT CLASSROOM =================
 async function exitLiveClassroom() {
 
-
-
+  // End Class / exit always cancels the spectator view before board teardown.
+  lpExitStudentBoardView(false);
+  lpStudentBoardStates = Object.create(null);
+  lpStudentNames = Object.create(null);
 
 // ADMIN FORCE CLOSE CLASSROOM
 if (isAdmin && roomCode && movesChannel) {
@@ -269050,6 +269761,8 @@ const wasAdmin = isAdmin;
   lpPresenceHeartbeat = null;
   lpPresenceChecker = null;
   lpStudentPresence = {};
+  lpStudentBoardStates = Object.create(null);
+  lpStudentNames = Object.create(null);
 
   // ================= REMOVE REALTIME CHANNEL =================
   try {
@@ -269085,6 +269798,7 @@ updateBoardCoordinates();
   roomCode = null;
 
   isAdmin = false;
+  lpAdminStudentBoardView = { active: false, selectedUserId: null, cycleIndex: -1, snapshot: null };
 
   currentIndex = 0;
 
@@ -269178,6 +269892,7 @@ lpPgnChapterNeedsRebuild = true;
   });
 
   updateBoardCoordinates();
+  lpUpdateStudentBoardControls();
 
   // ================= ROOM INFO =================
   document.getElementById(
@@ -288050,6 +288765,8 @@ if (document.readyState === "loading") {
       setStatus("That continuation is not legal from the current Study position.", "error");
       return;
     }
+
+    clearStudyMoveMarker();
 
     try {
       if (move.flags && (move.flags.includes("k") || move.flags.includes("q"))) playSound("castle");
