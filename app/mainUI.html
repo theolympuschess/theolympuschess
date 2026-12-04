@@ -3844,7 +3844,7 @@ height: 730px;      /* same height as board */
 .study-right {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 0 !important;
  height: 730px;      /* same height as board */
   max-height: 730px;
 }
@@ -42392,6 +42392,14 @@ body.admin-view #lpDrawHelpWrapper {
   transform: translateX(130px);
 }
 
+/* ==========================================
+   STUDY ENGINE — MOVE UP SLIGHTLY
+   ========================================== */
+
+#study-section .study-right > .study-engine-box.sf-lichess {
+  margin-top: -45px !important;
+}
+
 
 </style><style id="olympus-study-lichess-notation">
 /* =====================================================================
@@ -42495,6 +42503,36 @@ body.admin-view #lpDrawHelpWrapper {
   letter-spacing: 0.1px;
 }
 
+/* Per-position engine evaluation, aligned to the right of each move. */
+#study-section #studyNotation .ln-eval {
+  margin-left: auto;
+  padding-left: 7px;
+  flex: 0 0 auto;
+  color: #aeb8cf;
+  font-size: 0.78em;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0;
+  white-space: nowrap;
+}
+
+#study-section #studyNotation .ln-eval.ln-eval-mate {
+  color: #8dd9ff;
+  font-weight: 800;
+}
+
+#study-section #studyNotation .ln-eval.ln-eval-mate.ln-eval-mate-loss {
+  color: #ff9ca8;
+}
+
+#study-section #studyNotation .ln-mv.ln-current .ln-eval {
+  color: #594900;
+}
+
+#study-section #studyNotation .ln-mv.ln-current .ln-eval.ln-eval-mate {
+  color: #8a2020;
+}
+
 #study-section #studyNotation .study-anno-badge {
   margin-left: 3px;
   font-size: 1em;
@@ -42588,6 +42626,46 @@ body.admin-view #lpDrawHelpWrapper {
   font-size: 0.95em;
   font-style: italic;
   font-weight: 400;
+}
+
+/* ---------- engine-generated move review (Study only) ---------- */
+#study-section #studyNotation .ln-auto-review-comment {
+  color: #ffe2a8;
+  background: rgba(255, 190, 75, 0.10);
+  border-left-color: #d9a441;
+  font-style: normal;
+  font-weight: 600;
+}
+
+#study-section #studyNotation .ln-vcomment.ln-auto-review-comment {
+  display: block;
+  width: 100%;
+  margin: 5px 0 6px;
+  padding: 5px 8px;
+  border-left: 2px solid #d9a441;
+  border-radius: 0 5px 5px 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+  font-size: 0.88rem;
+}
+
+#study-section #studyNotation .ln-auto-review-comment.ln-review-blunder {
+  color: #ffc0c8;
+  background: rgba(255, 70, 90, 0.10);
+  border-left-color: #ff596d;
+}
+
+#study-section #studyNotation .ln-auto-review-comment.ln-review-mistake {
+  color: #ffd0a1;
+  background: rgba(255, 145, 55, 0.10);
+  border-left-color: #ff9a45;
+}
+
+#study-section #studyNotation .ln-auto-review-comment.ln-review-brilliant {
+  color: #baf3ca;
+  background: rgba(55, 190, 115, 0.10);
+  border-left-color: #42c77c;
 }
 
 /* ---------- narrow screens ---------- */
@@ -53588,7 +53666,7 @@ title="Voice volume"
       <input id="sfCache" type="checkbox">
       <button id="sfCacheClear" type="button" class="sf-clear" title="Clear saved evaluations">&#128465;</button>
     </div>
-    <div class="sf-set-row sf-chk" title="Automatically mark every move you play with a good / dubious / mistake / blunder sign from the live engine evaluation (you can still change or remove any sign by hand)">
+    <div class="sf-set-row sf-chk" title="Automatically mark Study moves with brilliant, inaccuracy, mistake or blunder signs, plus a best-move comment and short engine variation when available. Good-move signs are intentionally omitted.">
       <label for="sfaStudyChk">Auto annotation</label>
       <input id="sfaStudyChk" type="checkbox">
       <span></span>
@@ -53598,7 +53676,7 @@ title="Voice volume"
 
   <label for="sfNagBubbleChk">Annotation bubble</label>
 
-  <input id="sfNagBubbleChk" type="checkbox" checked>
+  <input id="sfNagBubbleChk" type="checkbox">
 
   <span></span>
 </div>
@@ -153550,7 +153628,7 @@ let importedStudyTitle = "";
 let studyVariationPopupOpen = false;
 
 
-let studyNagBubbleEnabled = true;
+let studyNagBubbleEnabled = false;
 
 let studyBoard = null;
 let studyChess = null;
@@ -154613,6 +154691,13 @@ if (window.autoStartBotCoachReview) {
 
 function buildPGNFromTree(root) {
 
+  function studyTreeCommentText(moveNode) {
+    return [moveNode && moveNode.comment, moveNode && moveNode.autoReviewComment]
+      .filter(value => typeof value === "string" && value.trim())
+      .map(value => value.trim())
+      .join(" ");
+  }
+
   function recurse(node, moveNumber) {
 
     let result = "";
@@ -154636,8 +154721,9 @@ if (main.annotation) {
   if (nag) result += " " + nag;
 }
 
-    if (main.comment) {
-      result += ` {${main.comment}}`;
+    const mainComment = studyTreeCommentText(main);
+    if (mainComment) {
+      result += ` {${mainComment}}`;
     }
 
     result += " ";
@@ -154663,8 +154749,9 @@ if (variation.annotation) {
   if (nag) result += " " + nag;
 }
 
-      if (variation.comment) {
-        result += ` {${variation.comment}}`;
+      const variationComment = studyTreeCommentText(variation);
+      if (variationComment) {
+        result += ` {${variationComment}}`;
       }
 
       result += " ";
@@ -156559,18 +156646,31 @@ const side = isWhiteToMove ? "." : "...";
 children.forEach((child) => {
 
   const btn = document.createElement("button");
-  // 🔥 Build move text with NAG (same as notation)
-let moveText = child.move.san;
 
-if (child.annotation) {
-  const anno = studyAnnotations[child.annotation];
-  if (anno) {
-    moveText += " " + anno.symbol;
+  // Keep SAN and its annotation separate so the NAG uses the same
+  // semantic colour class as the Study notation panel.
+  const sanLabel = document.createElement("span");
+  sanLabel.textContent = child.move.san;
+  btn.appendChild(sanLabel);
+
+  if (child.annotation) {
+    const anno = studyAnnotations[child.annotation];
+    if (anno) {
+      const nagBadge = document.createElement("span");
+      nagBadge.className = "study-anno-badge" + (anno.class ? " " + anno.class : "");
+      nagBadge.textContent = anno.symbol;
+      nagBadge.setAttribute("aria-label", anno.label || "Move annotation");
+      nagBadge.style.marginLeft = "3px";
+      nagBadge.style.fontWeight = "900";
+      nagBadge.style.lineHeight = "1";
+      btn.appendChild(nagBadge);
+    }
   }
-}
 
-btn.textContent = moveText;
-
+  btn.style.display = "inline-flex";
+  btn.style.alignItems = "center";
+  btn.style.justifyContent = "center";
+  btn.style.gap = "3px";
   btn.style.margin = "6px";
   btn.style.padding = "6px 12px";
   btn.style.cursor = "pointer";
@@ -157713,6 +157813,10 @@ function goToStudyTreeNode(node) {
 
   studyCurrentNode = node;
 
+  const notationContainer = document.getElementById("studyNotation");
+  if (notationContainer) notationContainer.__olyManualScrollAt = 0;
+  window.__olyStudyNotationCenterPending = true;
+
   renderStudyNotationTree();
 
   // 🔥 ensure board finished rendering
@@ -158036,7 +158140,27 @@ function renderStudyNotationTree() {
   refreshStudyWikiPanel();
 
   // Keep the scroll position while the list is rebuilt (no jump to top).
-  const previousScroll = container.scrollTop;
+  // A newly selected chapter starts at the top; ordinary notation refreshes
+  // preserve the user's manually selected scroll position.
+  const notationRootChanged = container.__olyNotationRootRef !== studyMoveTreeRoot;
+  const previousScroll = notationRootChanged ? 0 : container.scrollTop;
+  if (notationRootChanged) container.__olyNotationRootRef = studyMoveTreeRoot;
+
+  // Track manual wheel/touch/scrollbar use. This prevents a pending centring
+  // pass from overriding a user's own scroll gesture.
+  if (!container.__olyManualScrollHooks) {
+    container.__olyManualScrollHooks = true;
+    const markManualNotationScroll = () => {
+      container.__olyManualScrollAt = Date.now();
+    };
+    container.addEventListener("wheel", markManualNotationScroll, { passive: true });
+    container.addEventListener("touchstart", markManualNotationScroll, { passive: true });
+    container.addEventListener("touchmove", markManualNotationScroll, { passive: true });
+    container.addEventListener("pointerdown", (event) => {
+      const rect = container.getBoundingClientRect();
+      if (event.clientX >= rect.right - 18) markManualNotationScroll();
+    }, true);
+  }
 
   container.innerHTML = "";
 
@@ -158045,6 +158169,14 @@ function renderStudyNotationTree() {
       '<span style="color:#777">No moves yet</span>';
     return;
   }
+
+  // Restore this chapter's last saved engine-review state immediately.
+  // The engine can replace it later when stronger evaluation data arrives.
+  try {
+    if (typeof OlyAutoAnno !== "undefined" && OlyAutoAnno.restoreStudyReviewCache) {
+      OlyAutoAnno.restoreStudyReviewCache(studyMoveTreeRoot);
+    }
+  } catch (e) {}
 
   // ============================================================
   // 📘 LICHESS-STYLE STUDY NOTATION (fully isolated: every class
@@ -158085,7 +158217,7 @@ function renderStudyNotationTree() {
   }
 
   // One clickable move (used by main line AND variations)
-  function makeMove(node, moveNumber, showNumber) {
+  function makeMove(node, moveNumber, showNumber, showEval = false) {
     const move = node.move;
     const el = document.createElement("span");
     el.className = "ln-mv";
@@ -158104,6 +158236,29 @@ function renderStudyNotationTree() {
 
     const badge = makeBadge(node);
     if (badge) el.appendChild(badge);
+
+    // Mainline-only evaluation: show the cached score for the position
+    // AFTER this move. Variations/side lines intentionally omit this label.
+    let evalInfo = null;
+    if (showEval) {
+      try {
+        if (typeof OlyAutoAnno !== "undefined" && OlyAutoAnno.getDisplayStudyEval) {
+          evalInfo = OlyAutoAnno.getDisplayStudyEval(node.fen);
+        }
+      } catch (e) {}
+    }
+
+    if (showEval && evalInfo && evalInfo.label) {
+      const evalEl = document.createElement("span");
+      evalEl.className = "ln-eval" +
+        (evalInfo.mate ? " ln-eval-mate" : "") +
+        (evalInfo.mateSign < 0 ? " ln-eval-mate-loss" : "");
+      evalEl.textContent = evalInfo.label;
+      evalEl.title = (evalInfo.source || "Engine") +
+        (evalInfo.depth ? " · Depth " + evalInfo.depth : "") +
+        " · Evaluation after this move";
+      el.appendChild(evalEl);
+    }
 
     if (node === studyCurrentNode) el.classList.add("ln-current");
 
@@ -158157,6 +158312,17 @@ function renderStudyNotationTree() {
         if (cur === studyCurrentNode) c.classList.add("ln-current-comment");
         c.textContent = cur.comment;
         line.appendChild(c);
+        needNumber = true;
+      }
+
+      if (cur.autoReviewComment) {
+        const review = document.createElement("span");
+        review.className = "ln-vcomment ln-auto-review-comment";
+        if (cur.autoReviewType) review.classList.add("ln-review-" + cur.autoReviewType);
+        if (cur === studyCurrentNode) review.classList.add("ln-current-comment");
+        review.textContent = cur.autoReviewComment;
+        review.title = cur.autoReviewTitle || "";
+        line.appendChild(review);
         needNumber = true;
       }
 
@@ -158220,7 +158386,7 @@ function renderStudyNotationTree() {
       }
 
       (isWhite ? slotWhite : slotBlack).appendChild(
-        makeMove(child, num, false)
+        makeMove(child, num, false, true)
       );
 
       // Comment directly under the move (full width)
@@ -158234,6 +158400,18 @@ function renderStudyNotationTree() {
         root.appendChild(comment);
       }
 
+      // Engine-generated review comment is kept separate from the user's
+      // editable PGN comment, so existing comments are never overwritten.
+      if (child.autoReviewComment) {
+        const review = document.createElement("div");
+        review.className = "ln-comment ln-auto-review-comment";
+        if (child.autoReviewType) review.classList.add("ln-review-" + child.autoReviewType);
+        if (child === studyCurrentNode) review.classList.add("ln-current-comment");
+        review.textContent = child.autoReviewComment;
+        review.title = child.autoReviewTitle || "";
+        root.appendChild(review);
+      }
+
       // Variations directly under the move
       const alternatives = node.children.slice(1);
       alternatives.forEach((alt) => {
@@ -158241,7 +158419,7 @@ function renderStudyNotationTree() {
       });
 
       // A comment / variation interrupts the row (Lichess behaviour)
-      if (child.comment || alternatives.length) {
+      if (child.comment || child.autoReviewComment || alternatives.length) {
         rowOpen = false;
       }
 
@@ -158252,14 +158430,30 @@ function renderStudyNotationTree() {
 
   renderMainLine(studyMoveTreeRoot, 1);
 
-  // Restore scroll, then keep the highlighted move vertically centred.
+  // Load only evaluations already saved in the local engine cache for this
+  // chapter. This is throttled and does not launch Stockfish or cloud searches.
+  try {
+    if (typeof OlyAutoAnno !== "undefined" && OlyAutoAnno.prefetchStudyTree) {
+      OlyAutoAnno.prefetchStudyTree(studyMoveTreeRoot);
+    }
+  } catch (e) {}
+
+  // Restore the user's scroll position after rebuilding the notation.
   container.scrollTop = previousScroll;
+
+  // Only a real Study navigation action (click / keyboard / replay / trainer)
+  // asks for auto-centering. Engine refreshes and comment redraws do not.
+  const shouldCentreCurrentMove = window.__olyStudyNotationCenterPending === true;
+  window.__olyStudyNotationCenterPending = false;
+  if (!shouldCentreCurrentMove) return;
 
   let centreTries = 0;
 
   function centreCurrentMove() {
 
     if (!document.body.contains(container)) return;
+
+    if (Date.now() - (container.__olyManualScrollAt || 0) < 1200) return;
 
     // Panel hidden (other tab / notation toggled off): retry briefly.
     if (!container.clientHeight) {
@@ -159881,12 +160075,30 @@ if (studyChess.in_check()) {
   playSound("check");
 }
 highlightLastMove(move.from, move.to);
-  // =========================================
-  // 🔥 NEW TREE SYSTEM (IMPORTANT)
-  // =========================================
-  addStudyMoveToTree(move);
-  renderStudyNotationTree();
-  showStudyMoveMarker(studyCurrentNode);
+
+// =========================================
+// 🔥 NEW TREE SYSTEM (IMPORTANT)
+// =========================================
+
+addStudyMoveToTree(move);
+
+// 🎯 AUTO-CENTER THE MOVE JUST PLAYED ON THE BOARD
+const studyNotationContainer =
+  document.getElementById("studyNotation");
+
+// Reset manual-scroll protection because this is
+// an intentional new board move.
+if (studyNotationContainer) {
+  studyNotationContainer.__olyManualScrollAt = 0;
+}
+
+// Request centering for this specific move.
+window.__olyStudyNotationCenterPending = true;
+
+renderStudyNotationTree();
+
+showStudyMoveMarker(studyCurrentNode);
+
 
   // =========================================
   // 🔁 KEEP YOUR EXISTING ARRAY (SAFE)
@@ -163056,16 +163268,27 @@ function studySaveLocalToCache() {
 // Fully isolated: everything lives inside OlyAutoAnno.
 // It only READS the engine state, and writes the same
 // annotation fields the manual annotation palette writes.
-// Same judging rules as the Olympus Game Review engine.
+// Study uses Lichess-style win-chance judgements; Live Classroom keeps its
+// existing shared classifier and cache path unchanged.
 // =====================================================
 const OlyAutoAnno = (function () {
 
   const STORE_KEY = "olyAutoAnnoV1";
-  const cfg = { study: false, lp: false };
+const DEFAULT_VERSION_KEY = "olyAutoAnnoDefaultsV3";
+const cfg = { study: false, lp: false };
   try {
     const s = JSON.parse(localStorage.getItem(STORE_KEY) || "{}");
     if (typeof s.study === "boolean") cfg.study = s.study;
     if (typeof s.lp === "boolean") cfg.lp = s.lp;
+
+    // One-time default migration: enable Study Auto Annotation on the first
+    // load of this version, even for browsers carrying the older OFF default.
+    // Subsequent manual choices are remembered normally.
+if (localStorage.getItem(DEFAULT_VERSION_KEY) !== "1") {
+  cfg.study = false;
+      localStorage.setItem(STORE_KEY, JSON.stringify(cfg));
+      localStorage.setItem(DEFAULT_VERSION_KEY, "1");
+    }
   } catch (e) {}
   function save() { try { localStorage.setItem(STORE_KEY, JSON.stringify(cfg)); } catch (e) {} }
 
@@ -163107,6 +163330,65 @@ const OlyAutoAnno = (function () {
     if (loss >= 0.2) return { j: "mistake", loss };
     if (loss >= 0.1) return { j: "inaccuracy", loss };
     return { j: null, loss };
+  }
+
+  // Study-only judgement copied from Lichess's server-side Advice.scala:
+  // compare winning-chance changes from the mover's point of view. Unlike the
+  // legacy shared classifier above, do not turn a mate score into fake CP.
+  function judgeStudy(prev, next, moverSign) {
+    const prevCp = isNum(prev && prev.cp) ? prev.cp : null;
+    const nextCp = isNum(next && next.cp) ? next.cp : null;
+    const prevMate = isNum(prev && prev.mate) ? prev.mate * moverSign : null;
+    const nextMate = isNum(next && next.mate) ? next.mate * moverSign : null;
+
+    // Lichess MateAdvice: a CP position becomes a forced mate against the mover.
+    // Mate has precedence over CP because tablebase display rows can contain both.
+    if (prevMate === null && prevCp !== null && nextMate !== null && nextMate < 0) {
+      const before = prevCp * moverSign;
+      if (before < -999) return { j: "inaccuracy", loss: null, cpBased: false, usable: true };
+      if (before < -700) return { j: "mistake", loss: null, cpBased: false, usable: true };
+      return { j: "blunder", loss: null, cpBased: false, usable: true };
+    }
+
+    // Lichess MateAdvice: the mover loses a previously forced mate.
+    if (prevMate !== null && prevMate > 0 && nextMate === null && nextCp !== null) {
+      const after = nextCp * moverSign;
+      if (after > 999) return { j: "inaccuracy", loss: null, cpBased: false, usable: true };
+      if (after > 700) return { j: "mistake", loss: null, cpBased: false, usable: true };
+      return { j: "blunder", loss: null, cpBased: false, usable: true };
+    }
+    if (prevMate !== null && prevMate > 0 && nextMate !== null && nextMate < 0) {
+      return { j: "blunder", loss: null, cpBased: false, usable: true };
+    }
+
+    // Mate-delayed / incomplete mate transitions are deliberately not graded.
+    if (prevMate !== null || nextMate !== null || prevCp === null || nextCp === null) {
+      return { j: null, loss: null, cpBased: false, usable: true };
+    }
+
+    // WinChances is [-1, +1], with CP clamped to ±1000 exactly as Lichess.
+    const loss = Math.max(0, wc(prevCp * moverSign) - wc(nextCp * moverSign));
+    if (loss >= 0.30) return { j: "blunder", loss, cpBased: true, usable: true };
+    if (loss >= 0.20) return { j: "mistake", loss, cpBased: true, usable: true };
+    if (loss >= 0.10) return { j: "inaccuracy", loss, cpBased: true, usable: true };
+    return { j: null, loss, cpBased: true, usable: true };
+  }
+
+  function studyWinChancesForScore(ev, moverSign) {
+    if (isNum(ev && ev.mate)) {
+      return wc((ev.mate * moverSign > 0 ? 1000 : -1000));
+    }
+    return wc((isNum(ev && ev.cp) ? ev.cp : 0) * moverSign);
+  }
+
+  // Lichess move accuracy formula. Advice classification above uses the
+  // separate ±1 winning-chance delta thresholds, not this percentage.
+  function studyMoveAccuracy(winChanceLoss) {
+    const winPercentLoss = Math.max(0, Math.min(100, (winChanceLoss || 0) * 50));
+    if (winPercentLoss <= 0) return 100;
+    const raw = 103.1668100711649 * Math.exp(-0.04354415386753951 * winPercentLoss)
+      - 3.166924740191411 + 1; // Lichess uncertainty bonus
+    return Math.max(0, Math.min(100, raw));
   }
 
   // ---------- sacrifice detection (port of the review engine) ----------
@@ -163227,6 +163509,67 @@ const OlyAutoAnno = (function () {
     return null;
   }
 
+  // ---------- exact Lichess-style Study classifier ----------
+  // The engine score records are White POV. The FEN turn selects the mover POV.
+  // Study grades only comparable source pairs and does not guess from shallow
+  // or mixed-source evaluations.
+  function classifyStudy(before, after, beforeFen, afterFen, uci) {
+    if (!before || !after || !before.rows || !after.rows || !before.rows.length || !after.rows.length) return undefined;
+
+    const mover = String(beforeFen || "").split(" ")[1] === "b" ? "b" : "w";
+    const sign = mover === "w" ? 1 : -1;
+    const prev = before.rows[0], next = after.rows[0];
+    const bestUci = String(prev.uci || "").trim().split(/\s+/)[0];
+    const isBest = !!bestUci && bestUci === uci;
+    const advice = judgeStudy(prev, next, sign);
+    if (!advice.usable) return undefined;
+
+    let key = advice.j === "inaccuracy" ? "dubious" : advice.j;
+    const loss = advice.loss;
+
+    // Retain Olympus's existing Brilliant sacrifice heuristic, but only when
+    // both positions have comparable CP scores and the move is essentially best.
+    if (!key && advice.cpBased && loss < 0.03 && (isBest || loss < 0.015)) {
+      try {
+        const bb = parseBoard(beforeFen), ab = parseBoard(afterFen);
+        const from = sqIdx(uci.slice(0, 2)), to = sqIdx(uci.slice(2, 4));
+        const moving = bb[from], captured = bb[to];
+        if (moving && moving.t !== "k") {
+          const risk = materialAtRisk(ab, to, mover);
+          const capVal = captured ? PV[captured.t] : 0;
+          const promoGain = uci.length > 4 ? (PV[uci[4]] || 0) - PV.p : 0;
+          const netLoss = risk - capVal - promoGain;
+          const winAfter = 50 + 50 * studyWinChancesForScore(next, sign);
+          const winBefore = 50 + 50 * studyWinChancesForScore(prev, sign);
+          const mateAfter = isNum(next.mate) && next.mate * sign > 0;
+          const mateBefore = isNum(prev.mate) && prev.mate * sign > 0;
+          if (netLoss >= 250 && (winAfter >= 55 || mateAfter) &&
+              (winBefore < 90 || mateAfter) && !(mateBefore && !mateAfter)) key = "brilliant";
+        }
+      } catch (e) {}
+    }
+
+    // Good is intentionally not a Study auto-annotation category. The caller
+    // also suppresses it defensively to preserve the current Study policy.
+    if (!key && isBest && before.rows.length > 1) {
+      const alt = before.rows[1];
+      if (alt && (isNum(alt.cp) || isNum(alt.mate))) {
+        const gap = studyWinChancesForScore(prev, sign) - studyWinChancesForScore(alt, sign);
+        if (gap >= 0.12) key = "good";
+      }
+    }
+
+    return {
+      key: key || null,
+      loss: advice.loss,
+      beforeScore: prev,
+      afterScore: next,
+      source: before.src || "local",
+      beforeDepth: before.depth || 0,
+      afterDepth: after.depth || 0
+    };
+  }
+
   // ---------- evaluations seen by the live engines ----------
   const seen = new Map();   // fenKey -> { depth, rows }
   const tried = new Set();
@@ -163239,6 +163582,155 @@ const OlyAutoAnno = (function () {
     if (seen.size > MAX_KEEP) seen.delete(seen.keys().next().value);
   }
   const lookup = (fen) => seen.get(fenKey(fen)) || null;
+
+  // Study-only source-aware cache. Keep Cloud, Tablebase and Local evaluations
+  // separately so a judgement never compares unlike engines/evaluation sources.
+  const studySeen = new Map();
+  const studyTried = new Set();
+  function rememberStudy(fen, rec) {
+    if (!fen || !rec || !rec.rows || !rec.rows.length) return false;
+    const k = fenKey(fen);
+    const src = rec.src === "tb" ? "tb" : rec.src === "cloud" ? "cloud" : "local";
+    const bucket = studySeen.get(k) || { fen };
+    const incoming = { depth: Number(rec.depth) || 0, rows: rec.rows, src, fen };
+    const existing = bucket[src];
+    if (existing && !(incoming.depth >= existing.depth ||
+        (incoming.rows.length > existing.rows.length && incoming.depth >= existing.depth - 4))) return false;
+
+    const oldTop = existing && existing.rows && existing.rows[0];
+    const newTop = incoming.rows[0];
+    const displayChanged = !oldTop || !newTop ||
+      oldTop.cp !== newTop.cp || oldTop.mate !== newTop.mate ||
+      oldTop.eval !== newTop.eval || oldTop.uci !== newTop.uci;
+
+    bucket[src] = incoming;
+    studySeen.delete(k);
+    studySeen.set(k, bucket);
+    if (studySeen.size > MAX_KEEP) studySeen.delete(studySeen.keys().next().value);
+    return displayChanged;
+  }
+
+  function lookupStudy(fen) {
+    return studySeen.get(fenKey(fen)) || null;
+  }
+
+  // The notation panel uses the best available source for the position after
+  // a move. Tablebase is exact; cloud is authoritative over local Stockfish.
+  function getDisplayStudyEval(fen) {
+    const bucket = lookupStudy(fen);
+    if (!bucket) return null;
+    let rec = bucket.tb || bucket.cloud || bucket.local || null;
+    // Tablebase results depend on the half-move clock; do not reuse a TB
+    // score from a different 50-move-rule state with the same board position.
+    if (rec && rec.src === "tb" && rec.fen &&
+        typeof sfxTbKey === "function" && sfxTbKey(rec.fen) !== sfxTbKey(fen)) {
+      rec = bucket.cloud || bucket.local || null;
+    }
+    if (!rec || !rec.rows || !rec.rows[0]) return null;
+    const top = rec.rows[0];
+    let label = typeof top.eval === "string" ? top.eval : null;
+    if (!label) {
+      if (isNum(top.mate)) label = "#" + top.mate;
+      else if (isNum(top.cp)) label = studyRowEval(top.cp, null);
+    }
+    if (!label) return null;
+    return {
+      label,
+      mate: isNum(top.mate),
+      mateSign: isNum(top.mate) ? Math.sign(top.mate) : 0,
+      cp: isNum(top.cp) ? top.cp : null,
+      mateIn: isNum(top.mate) ? top.mate : null,
+      source: rec.src,
+      depth: rec.depth || top.depth || 0
+    };
+  }
+
+  const studyFetchPending = new Map();
+  function fetchSavedStudy(fen) {
+    const k = fenKey(fen);
+    if (!fen) return Promise.resolve(false);
+    if (studyFetchPending.has(k)) return studyFetchPending.get(k);
+    if (studyTried.has(k)) return Promise.resolve(false);
+    studyTried.add(k);
+    if (studyTried.size > 4000) studyTried.clear();
+
+    const pending = Promise.all([sfxCacheGet(fen), sfxCacheGet(fen, "tb")])
+      .then((records) => {
+        let changed = false;
+        records.forEach((r) => {
+          if (r && r.rows && r.rows.length) {
+            changed = rememberStudy(fen, {
+              depth: r.depth || 0,
+              rows: r.rows,
+              src: r.src || "local"
+            }) || changed;
+          }
+        });
+        return changed;
+      })
+      .catch(() => false)
+      .finally(() => studyFetchPending.delete(k));
+
+    studyFetchPending.set(k, pending);
+    return pending;
+  }
+
+  // Read saved evaluations for a newly selected chapter in small batches.
+  // This never performs a network request or starts another engine search.
+  let studyPrefetchRoot = null;
+  let studyPrefetchGeneration = 0;
+  function prefetchStudyTree(root) {
+    if (!root || root === studyPrefetchRoot) return;
+    studyPrefetchRoot = root;
+    const generation = ++studyPrefetchGeneration;
+    const fenList = [];
+    const seenFens = new Set();
+    const stack = [root];
+    while (stack.length) {
+      const node = stack.pop();
+      if (!node) continue;
+      if (node.fen && !seenFens.has(fenKey(node.fen))) {
+        seenFens.add(fenKey(node.fen));
+        fenList.push(node.fen);
+        if (fenList.length >= MAX_KEEP) break;
+      }
+      const children = Array.isArray(node.children) ? node.children : [];
+      for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
+    }
+
+    (async () => {
+      let changed = false;
+      const batchSize = 8;
+      for (let i = 0; i < fenList.length; i += batchSize) {
+        if (generation !== studyPrefetchGeneration || root !== studyMoveTreeRoot) return;
+        const batch = fenList.slice(i, i + batchSize);
+        const results = await Promise.all(batch.map(fetchSavedStudy));
+        changed = results.some(Boolean) || changed;
+      }
+      if (changed && generation === studyPrefetchGeneration && root === studyMoveTreeRoot) {
+        requestAnimationFrame(() => {
+          if (generation === studyPrefetchGeneration && root === studyMoveTreeRoot) {
+            try { renderStudyNotationTree(); } catch (e) {}
+          }
+        });
+      }
+    })();
+  }
+  function selectStudyPair(beforeSet, afterSet) {
+    if (!beforeSet || !afterSet) return null;
+    // Prefer the strongest common authority, never mix a Cloud score with a
+    // Local score or a Tablebase score with either of them.
+    for (const src of ["tb", "cloud", "local"]) {
+      const before = beforeSet[src], after = afterSet[src];
+      if (!before || !after || !before.rows || !after.rows || !before.rows[0] || !after.rows[0]) continue;
+      if (src !== "tb") {
+        if (before.depth < 12 || after.depth < 12) continue;
+        if (Math.abs(before.depth - after.depth) > 8) continue;
+      }
+      return { before, after, src };
+    }
+    return null;
+  }
 
   // saved evaluations on this device (the engines' own cache) as a fallback for the position before the move
   function fetchSaved(fen) {
@@ -163253,15 +163745,22 @@ const OlyAutoAnno = (function () {
     } catch (e) {}
   }
 
-  function recFromStore(store, depth, lines) {
+  function recFromStore(store, depth, lines, source) {
     if (!store) return null;
     const rows = [];
     for (let i = 1; i <= Math.max(1, lines | 0); i++) {
       const e = store[String(i)];
       if (!e || !(isNum(e.cp) || isNum(e.mate))) break;
-      rows.push({ uci: e.uci ? String(e.uci).trim() : "", cp: isNum(e.cp) ? e.cp : null, mate: isNum(e.mate) ? e.mate : null });
+      rows.push({
+        uci: e.uci ? String(e.uci).trim() : "",
+        cp: isNum(e.cp) ? e.cp : null,
+        mate: isNum(e.mate) ? e.mate : null,
+        eval: typeof e.eval === "string" ? e.eval : (typeof e.ev === "string" ? e.ev : null),
+        depth: isNum(e._depth) ? e._depth : (depth | 0)
+      });
     }
-    return rows.length ? { depth: depth | 0, rows } : null;
+    const topDepth = rows.length && isNum(rows[0].depth) ? rows[0].depth : (depth | 0);
+    return rows.length ? { depth: topDepth, rows, src: source || "local" } : null;
   }
 
   // Match the engine panels: an actual cloud/TB result is authoritative over local depth.
@@ -163283,49 +163782,494 @@ const OlyAutoAnno = (function () {
   function start() {
     wire("sfaStudyChk", "study");
     wire("sfaLpChk", "lp");
-    setInterval(() => { if (cfg.study || cfg.lp) runTicks(); }, 350);
+    // Study's move-by-move evaluation labels are read-only and remain active
+    // whenever its engine is running, independently of the annotation checkbox.
+    setInterval(() => {
+      const studyEngineRunning =
+        typeof studyEngineEnabled !== "undefined" && !!studyEngineEnabled;
+      if (cfg.study || cfg.lp || studyEngineRunning) runTicks();
+    }, 350);
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);
   else start();
 
   return {
     cfg, fenKey, classify, remember, lookup, fetchSaved, recFromStore, pick,
+    rememberStudy, lookupStudy, fetchSavedStudy, selectStudyPair, classifyStudy,
+    getDisplayStudyEval, prefetchStudyTree,
+    studyMoveAccuracy,
     onTick: (fn) => ticks.push(fn),
     _keys: () => seen.keys(),
     _fenOf: (k) => (seen.get(k) || {}).fen || null
   };
 })();
 
-// ---------------- STUDY: live annotation of the move on the board ----------------
+// ---------------- STUDY: live annotation + read-only engine review ----------------
 (function () {
-  const own = new WeakMap();   // node -> { auto, locked }
+  const own = new WeakMap();   // node -> { auto, locked, reviewVariationRoot, reviewVariationSignature }
+  const REVIEW_PV_PLIES = 8;   // at most four full moves; use the existing PV, never start another search
 
-  function currentRec(fen) {
+  // Persistent client-side snapshot of generated review data. The key is
+  // scoped to a Study/chapter and then to the exact before-position + move +
+  // after-position, so similar moves in unrelated chapters cannot collide.
+  const AUTO_REVIEW_CACHE_KEY = "olyStudyAutoReviewCacheV1";
+  const AUTO_REVIEW_CACHE_LIMIT = 1400;
+  const restoredReviewNodes = new WeakSet();
+  let autoReviewCacheMemo = null;
+
+  function reviewHash(value) {
+    const text = String(value || "");
+    let hash = 2166136261;
+    for (let i = 0; i < text.length; i++) {
+      hash ^= text.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    return (hash >>> 0).toString(36);
+  }
+
+  function readAutoReviewCache() {
+    if (autoReviewCacheMemo) return autoReviewCacheMemo;
+    try {
+      const parsed = JSON.parse(localStorage.getItem(AUTO_REVIEW_CACHE_KEY) || "null");
+      autoReviewCacheMemo = parsed && parsed.version === 1 && parsed.entries
+        ? parsed
+        : { version: 1, entries: {} };
+    } catch (e) {
+      autoReviewCacheMemo = { version: 1, entries: {} };
+    }
+    return autoReviewCacheMemo;
+  }
+
+  function writeAutoReviewCache() {
+    const cache = readAutoReviewCache();
+    let entries = Object.entries(cache.entries || {});
+    if (entries.length > AUTO_REVIEW_CACHE_LIMIT) {
+      entries.sort((a, b) => (a[1].updatedAt || 0) - (b[1].updatedAt || 0));
+      entries = entries.slice(-AUTO_REVIEW_CACHE_LIMIT);
+      cache.entries = Object.fromEntries(entries);
+    }
+    try {
+      localStorage.setItem(AUTO_REVIEW_CACHE_KEY, JSON.stringify(cache));
+    } catch (e) {
+      // Quota-safe retry: retain the newest half of this feature's own cache.
+      try {
+        entries = Object.entries(cache.entries || {});
+        entries.sort((a, b) => (a[1].updatedAt || 0) - (b[1].updatedAt || 0));
+        cache.entries = Object.fromEntries(entries.slice(-Math.max(100, Math.floor(AUTO_REVIEW_CACHE_LIMIT / 2))));
+        localStorage.setItem(AUTO_REVIEW_CACHE_KEY, JSON.stringify(cache));
+      } catch (e2) {}
+    }
+  }
+
+  function studyReviewScope(root) {
+    if (!root) return "no-study";
+    const stateId = typeof studyState !== "undefined" && studyState && studyState.studyId
+      ? "id:" + studyState.studyId
+      : "title:" + (typeof currentStudyTitle !== "undefined" ? (currentStudyTitle || "local") : "local");
+    const chapterIndex = typeof studyState !== "undefined" && studyState
+      ? studyState.currentChapterIndex
+      : null;
+    const chapter = typeof studyState !== "undefined" && studyState && Array.isArray(studyState.chapters)
+      ? studyState.chapters[chapterIndex]
+      : null;
+    const chapterName = chapter && chapter.title
+      ? chapter.title
+      : "chapter:" + (chapterIndex == null ? "local" : chapterIndex);
+
+    // Do not include the current move list in this scope: the mainline may
+    // grow after review data has been cached. Position identity below already
+    // verifies each individual move, while this scope stays stable for the
+    // lifetime of the chapter.
+    return reviewHash([stateId, chapterIndex == null ? "local" : chapterIndex,
+      chapterName, root.fen || ""].join("|"));
+  }
+
+  function reviewNodeIdentity(node) {
+    if (!node || !node.parent || !node.parent.fen || !node.fen || !node.move) return null;
+    const uci = (node.move.from || "") + (node.move.to || "") + (node.move.promotion || "");
+    if (!uci || uci.length < 4) return null;
+    const parentKey = OlyAutoAnno.fenKey(node.parent.fen);
+    const nodeKey = OlyAutoAnno.fenKey(node.fen);
+    return {
+      uci,
+      parentKey,
+      nodeKey,
+      key: reviewHash(parentKey + "|" + uci + "|" + nodeKey)
+    };
+  }
+
+  function persistAutoReviewNode(node, actualUci, annotation) {
+    const identity = reviewNodeIdentity(node);
+    if (!identity || identity.uci !== actualUci) return;
+    const root = typeof studyMoveTreeRoot !== "undefined" ? studyMoveTreeRoot : null;
+    const scope = studyReviewScope(root);
+    const cache = readAutoReviewCache();
+    const key = scope + ":" + identity.key;
+    const entry = {
+      scope,
+      parentKey: identity.parentKey,
+      nodeKey: identity.nodeKey,
+      uci: identity.uci,
+      annotation: annotation || null,
+      comment: node.autoReviewComment || null,
+      type: node.autoReviewType || null,
+      title: node.autoReviewTitle || "",
+      pv: node.autoReviewBestPv || "",
+      updatedAt: Date.now()
+    };
+    if (!entry.annotation && !entry.comment && !entry.pv) {
+      delete cache.entries[key];
+    } else {
+      cache.entries[key] = entry;
+    }
+    writeAutoReviewCache();
+  }
+
+  function deleteCachedAutoReviewNode(node) {
+    const identity = reviewNodeIdentity(node);
+    if (!identity) return;
+    const root = typeof studyMoveTreeRoot !== "undefined" ? studyMoveTreeRoot : null;
+    const cache = readAutoReviewCache();
+    const key = studyReviewScope(root) + ":" + identity.key;
+    if (Object.prototype.hasOwnProperty.call(cache.entries, key)) {
+      delete cache.entries[key];
+      writeAutoReviewCache();
+    }
+  }
+
+  function adoptPersistedEngineVariation(node, pv, st) {
+    const parent = node && node.parent;
+    const tokens = String(pv || "").trim().split(/\s+/)
+      .filter(token => /^[a-h][1-8][a-h][1-8][qrbn]?$/i.test(token))
+      .slice(0, REVIEW_PV_PLIES);
+    if (!parent || !parent.children || !tokens.length) return false;
+
+    // A saved/exported chapter may already contain the exact auto-generated
+    // branch. Reconnect it to the auto-review owner so a later, stronger PV
+    // can replace that untouched generated line instead of duplicating it.
+    for (const branch of parent.children) {
+      if (branch === node) continue;
+      let cursor = branch;
+      const path = [];
+      let matched = true;
+      for (const token of tokens) {
+        if (!cursor || !sameMoveAsUci(cursor.move, token)) {
+          matched = false;
+          break;
+        }
+        path.push(cursor);
+        cursor = cursor.children && cursor.children.length ? cursor.children[0] : null;
+      }
+      if (!matched || path.length !== tokens.length || (cursor && cursor.move)) continue;
+      path.forEach(generated => {
+        generated.autoReviewGenerated = true;
+        generated.autoReviewOwnerId = node.id;
+      });
+      st.reviewVariationRoot = branch;
+      st.reviewVariationSignature = tokens.join(" ");
+      return true;
+    }
+    return false;
+  }
+
+  function restoreStudyReviewCache(root) {
+    if (!root) return false;
+    const scope = studyReviewScope(root);
+    const entries = readAutoReviewCache().entries || {};
+    const stack = [root];
+    let restored = false;
+
+    while (stack.length) {
+      const node = stack.pop();
+      if (!node) continue;
+      if (node.children && node.children.length) {
+        node.children.forEach(child => stack.push(child));
+      }
+      if (!node.move || !node.parent || restoredReviewNodes.has(node)) continue;
+
+      const identity = reviewNodeIdentity(node);
+      if (!identity) continue;
+      const saved = entries[scope + ":" + identity.key];
+      if (!saved || saved.uci !== identity.uci || saved.parentKey !== identity.parentKey || saved.nodeKey !== identity.nodeKey) continue;
+
+      // PGN export may already contain the generated text as a normal PGN
+      // comment. Separate it again so it is rendered once in the Auto Review
+      // block, while preserving any user-authored comment text.
+      if (saved.comment && node.comment && node.comment.includes(saved.comment)) {
+        const remaining = node.comment.replace(saved.comment, " ").replace(/\s+/g, " ").trim();
+        node.comment = remaining || null;
+      }
+
+      node.autoReviewComment = saved.comment || null;
+      node.autoReviewType = saved.type || null;
+      node.autoReviewTitle = saved.title || "";
+      node.autoReviewBestPv = saved.pv || "";
+
+      const currentAnnotation = node.annotation || null;
+      const manualOverride = !!currentAnnotation && currentAnnotation !== (saved.annotation || null);
+      if (!currentAnnotation && saved.annotation) node.annotation = saved.annotation;
+
+      const st = {
+        auto: saved.annotation || null,
+        locked: manualOverride,
+        reviewVariationRoot: null,
+        reviewVariationSignature: ""
+      };
+      own.set(node, st);
+      restoredReviewNodes.add(node);
+
+      if (!manualOverride && saved.pv) {
+        if (!adoptPersistedEngineVariation(node, saved.pv, st)) {
+          appendEngineVariation(node, { rows: [{ uci: saved.pv }] }, identity.uci, st);
+        }
+      }
+      restored = true;
+    }
+    return restored;
+  }
+
+  // The renderer calls this before drawing the move tree, so restored review
+  // comments and engine alternatives are visible on the first chapter paint.
+  OlyAutoAnno.restoreStudyReviewCache = restoreStudyReviewCache;
+
+  function currentRecs(fen) {
     const k = OlyAutoAnno.fenKey(fen);
-    let local = null, cloud = null;
+    const records = [];
+
+    // Keep the local search record even when Cloud/TB is also present. The
+    // classifier will select a matching source pair across the two positions.
     if (studyEngineSearchFen && OlyAutoAnno.fenKey(studyEngineSearchFen) === k) {
-      local = OlyAutoAnno.recFromStore(studyPV, studyLastDepth, studyCfg.lines);
+      const local = OlyAutoAnno.recFromStore(studyPV, studyLastDepth, studyCfg.lines, "local");
+      if (local) records.push(local);
     }
+
     if (studyCloud && studyCloud.fen && OlyAutoAnno.fenKey(studyCloud.fen) === k) {
-      const savedRec = OlyAutoAnno.recFromStore(studyCloud.pv, studyCloud.depth, studyCfg.lines);
-      if (studyCloud.src === "cloud" || studyCloud.src === "tb") cloud = savedRec;
-      else if (!local) local = savedRec; // remembered local cache is only a fallback
+      const source = studyCloud.src === "tb" ? "tb" : studyCloud.src === "cloud" ? "cloud" : "local";
+      const other = OlyAutoAnno.recFromStore(studyCloud.pv, studyCloud.depth, studyCfg.lines, source);
+      if (other) records.push(other);
     }
-    return OlyAutoAnno.pick(local, cloud);
+
+    return records;
+  }
+
+  function sameMoveAsUci(move, uci) {
+    if (!move || !uci || uci.length < 4) return false;
+    return move.from === uci.slice(0, 2) &&
+      move.to === uci.slice(2, 4) &&
+      String(move.promotion || "") === String(uci[4] || "");
+  }
+
+  function isUntouchedAutoLine(branch) {
+    if (!branch || branch.autoReviewGenerated !== true) return false;
+    if (branch.comment || branch.annotation) return false;
+    return (branch.children || []).every(isUntouchedAutoLine);
+  }
+
+  function removeGeneratedLine(node, st) {
+    const branch = st && st.reviewVariationRoot;
+    if (!branch || !node.parent || branch.parent !== node.parent) return false;
+    const siblings = node.parent.children || [];
+    const index = siblings.indexOf(branch);
+    // Never remove a line the user promoted, edited, or extended.
+    if (index <= 0 || !isUntouchedAutoLine(branch)) return false;
+    siblings.splice(index, 1);
+    st.reviewVariationRoot = null;
+    st.reviewVariationSignature = "";
+    return true;
+  }
+
+  function appendEngineVariation(node, before, actualUci, st) {
+    const parent = node.parent;
+    const best = before && before.rows && before.rows[0];
+    const rawLine = best && best.uci ? String(best.uci).trim() : "";
+    const tokens = rawLine.split(/\s+/).filter(token => /^[a-h][1-8][a-h][1-8][qrbn]?$/i.test(token));
+    const firstUci = tokens[0] || "";
+
+    // No valid alternative PV, or the engine's top move is the played move.
+    if (!parent || !parent.fen || !firstUci || firstUci === actualUci) {
+      if (st.reviewVariationRoot) removeGeneratedLine(node, st);
+      return false;
+    }
+
+    const signature = tokens.slice(0, REVIEW_PV_PLIES).join(" ");
+    if (st.reviewVariationRoot && st.reviewVariationSignature === signature) return false;
+
+    // If the previous generated line is still untouched, replace it with the
+    // newer best PV. If a user promoted/edited/continued it, leave it alone.
+    if (st.reviewVariationRoot) {
+      if (!removeGeneratedLine(node, st)) return false;
+    }
+
+    // A hand-authored branch already starts with the engine's best move:
+    // do not duplicate or modify it.
+    const duplicate = (parent.children || []).some(child =>
+      child !== node && sameMoveAsUci(child.move, firstUci)
+    );
+    if (duplicate) {
+      st.reviewVariationSignature = signature;
+      return false;
+    }
+
+    let chess;
+    try { chess = new Chess(parent.fen); } catch (e) { return false; }
+
+    let branchRoot = null;
+    let cursor = null;
+    for (const token of tokens.slice(0, REVIEW_PV_PLIES)) {
+      let move = null;
+      try {
+        move = chess.move({
+          from: token.slice(0, 2),
+          to: token.slice(2, 4),
+          promotion: token[4]
+        });
+      } catch (e) { move = null; }
+      if (!move) break;
+
+      const generated = {
+        id: "oly-auto-review-" + crypto.randomUUID(),
+        move: Object.assign({}, move),
+        parent: cursor || parent,
+        children: [],
+        fen: chess.fen(),
+        comment: null,
+        annotation: null,
+        autoReviewGenerated: true,
+        autoReviewOwnerId: node.id
+      };
+
+      if (!branchRoot) branchRoot = generated;
+      else cursor.children.push(generated);
+      cursor = generated;
+    }
+
+    if (!branchRoot) return false;
+    parent.children.push(branchRoot);
+    st.reviewVariationRoot = branchRoot;
+    st.reviewVariationSignature = signature;
+    return true;
+  }
+
+  function formatStudyReviewEval(ev) {
+    if (ev && typeof ev.mate === "number") return "#" + ev.mate;
+    if (!ev || typeof ev.cp !== "number" || !Number.isFinite(ev.cp)) return "?";
+    const value = (ev.cp / 100).toFixed(2);
+    return ev.cp > 0 ? "+" + value : value;
+  }
+
+  function syncReviewDetails(node, judgement, actualUci, st) {
+    const key = judgement && judgement.key;
+    const allowed = key === "dubious" || key === "mistake" || key === "blunder" || key === "brilliant";
+    if (!allowed) {
+      let changed = false;
+      if (node.autoReviewComment) {
+        node.autoReviewComment = null;
+        node.autoReviewType = null;
+        node.autoReviewTitle = null;
+        changed = true;
+      }
+      node.autoReviewBestPv = "";
+      if (removeGeneratedLine(node, st)) changed = true;
+      deleteCachedAutoReviewNode(node);
+      return changed;
+    }
+
+    const labels = {
+      dubious: "Inaccuracy",
+      mistake: "Mistake",
+      blunder: "Blunder",
+      brilliant: "Brilliant move"
+    };
+
+    const beforeScore = judgement.beforeScore;
+    const afterScore = judgement.afterScore;
+    const evalPrefix = beforeScore && afterScore
+      ? "(" + formatStudyReviewEval(beforeScore) + " → " + formatStudyReviewEval(afterScore) + ") "
+      : "";
+    let comment = evalPrefix + labels[key] + ".";
+    let changed = false;
+
+    // A mate score in the opponent's favour means the move has allowed
+    // forced mate against the player who just moved. Keep the engine's exact
+    // mate distance and the best move from the pre-move position in the note.
+    const moverSign = node.move && node.move.color === "b" ? -1 : 1;
+    const forcedMateAgainstMover =
+      afterScore && typeof afterScore.mate === "number" &&
+      afterScore.mate * moverSign < 0;
+
+    if (forcedMateAgainstMover) {
+      const mateIn = Math.abs(afterScore.mate);
+      comment = "Checkmate is now unavoidable" +
+        (mateIn ? " — mate in " + mateIn : "") + ".";
+    }
+
+    // A brilliant move is the played move itself, so no opposing best-move
+    // branch is needed. Remove only an untouched auto-generated suggestion.
+    if (key === "brilliant" && removeGeneratedLine(node, st)) changed = true;
+
+    node.autoReviewBestPv = "";
+    if (key !== "brilliant") {
+      const best = judgement && judgement.beforeScore ? judgement.beforeScore : null;
+      const rawLine = best && best.uci ? String(best.uci).trim() : "";
+      node.autoReviewBestPv = rawLine;
+      const firstUci = rawLine.split(/\s+/)[0] || "";
+      const firstSan = firstUci && node.parent && node.parent.fen
+        ? studyFirstSan(node.parent.fen, firstUci)
+        : null;
+
+      if (firstSan && firstUci !== actualUci) {
+        comment += " " + studyFig(firstSan) + " was best.";
+      }
+
+      if (rawLine) {
+        changed = appendEngineVariation(node, { rows: [best] }, actualUci, st) || changed;
+      }
+    }
+
+    let title = "Lichess-style engine judgement";
+    if (typeof judgement.loss === "number") {
+      const winPercentLoss = judgement.loss * 50;
+      const accuracy = OlyAutoAnno.studyMoveAccuracy(judgement.loss);
+      title = "Winning-chance loss: " + winPercentLoss.toFixed(1) +
+        " percentage points · Move accuracy: " + accuracy.toFixed(1) +
+        "% · Source: " + judgement.source + " · Depth: " +
+        judgement.beforeDepth + "/" + judgement.afterDepth;
+    } else {
+      title += " · Source: " + judgement.source;
+    }
+
+    if (node.autoReviewComment !== comment || node.autoReviewType !== key || node.autoReviewTitle !== title) {
+      node.autoReviewComment = comment;
+      node.autoReviewType = key;
+      node.autoReviewTitle = title;
+      changed = true;
+    }
+
+    return changed;
   }
 
   OlyAutoAnno.onTick(function () {
-    if (!OlyAutoAnno.cfg.study || !studyEngineEnabled || !studyChess) return;
+    if (!studyEngineEnabled || !studyChess) return;
 
     const fen = studyChess.fen();
-    const rec = currentRec(fen);
-    if (rec) OlyAutoAnno.remember(fen, rec);
+    let evalDisplayChanged = false;
+    currentRecs(fen).forEach((rec) => {
+      evalDisplayChanged = OlyAutoAnno.rememberStudy(fen, rec) || evalDisplayChanged;
+    });
+
+    // Refresh the notation only when the displayed evaluation/PV actually changes.
+    if (evalDisplayChanged && studyMoveTreeRoot) {
+      try { renderStudyNotationTree(); } catch (e) {}
+    }
+
+    // Auto annotation remains independently controlled by its existing checkbox.
+    if (!OlyAutoAnno.cfg.study) return;
 
     const node = studyCurrentNode;
     if (!node || !node.move || !node.parent || !node.fen) return;
     if (OlyAutoAnno.fenKey(node.fen) !== OlyAutoAnno.fenKey(fen)) return;
 
-    // manual control always wins
+    // Manual annotation always wins, exactly as before.
     let st = own.get(node);
     if (st && st.locked) return;
     if (st && node.annotation !== st.auto) { st.locked = true; return; }
@@ -163333,21 +164277,45 @@ const OlyAutoAnno = (function () {
 
     const parentFen = node.parent.fen;
     if (!parentFen) return;
-    const before = OlyAutoAnno.lookup(parentFen);
-    if (!before) { OlyAutoAnno.fetchSaved(parentFen); return; }
-    const after = OlyAutoAnno.lookup(fen);
+    const beforeSet = OlyAutoAnno.lookupStudy(parentFen);
+    const afterSet = OlyAutoAnno.lookupStudy(fen);
+    const pair = OlyAutoAnno.selectStudyPair(beforeSet, afterSet);
+    if (!pair) {
+      OlyAutoAnno.fetchSavedStudy(parentFen);
+      return;
+    }
 
     const m = node.move;
     const uci = (m.from || "") + (m.to || "") + (m.promotion || "");
     if (!m.from || !m.to) return;
 
-    const key = OlyAutoAnno.classify(before, after, parentFen, fen, uci);
-    if (key === undefined) return;
-    if (!st) { st = { auto: null, locked: false }; own.set(node, st); }
-    if (key === (node.annotation || null)) { st.auto = key; return; }
+    const judgement = OlyAutoAnno.classifyStudy(pair.before, pair.after, parentFen, fen, uci);
+    if (judgement === undefined) return;
+
+    let key = judgement.key;
+    // Good-move annotations remain intentionally excluded from Study.
+    if (key === "good") key = null;
+    judgement.key = key;
+
+    if (!st) {
+      st = { auto: null, locked: false, reviewVariationRoot: null, reviewVariationSignature: "" };
+      own.set(node, st);
+    }
+
+    const reviewChanged = syncReviewDetails(node, judgement, uci, st);
+
+    if (key === (node.annotation || null)) {
+      st.auto = key;
+      if (reviewChanged) {
+        persistAutoReviewNode(node, uci, key);
+        try { renderStudyNotationTree(); } catch (e) {}
+      }
+      return;
+    }
 
     node.annotation = key;
     st.auto = key;
+    persistAutoReviewNode(node, uci, key);
     try { renderStudyNotationTree(); } catch (e) {}
     try { if (studyCurrentNode === node) showStudyMoveMarker(node); } catch (e) {}
   });
@@ -163476,6 +164444,9 @@ function parseStudyCloud(fen, data, mpv) {
     pv[String(i + 1)] = {
       line: text,
       first,
+      // Preserve the raw UCI PV for Auto Annotation's best-move comment
+      // and clickable side-variation builder. Display output stays unchanged.
+      uci: String(p.moves).trim(),
       cp: isMate ? null : p.cp,
       mate: isMate ? p.mate : null,
       eval: studyRowEval(p.cp, isMate ? p.mate : null)
