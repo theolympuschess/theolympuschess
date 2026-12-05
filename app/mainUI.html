@@ -259427,6 +259427,94 @@ function refreshLivePuzzleFilterUI() {
   lpTriggerEngineUpdate();
 
 }
+// =====================================================
+// 🧹 LIVE CLASSROOM — CLEAR ADMIN ANNOTATION ON BOARD CLICK
+// Admin-local cleanup + the existing student broadcast event.
+// Preserves the current move target and all board/game state.
+// =====================================================
+function lpClearAdminLiveAnnotationFromBoardClick(boardEl) {
+
+  if (!isAdmin || !boardEl) return;
+
+  const visibleMarker = boardEl.querySelector(
+    ".lp-live-anno-marker[data-target-id], .olympus-anno-reveal[data-target-id]"
+  );
+
+  const currentTarget = window.lpLiveCurrentTarget;
+  const targetId =
+    visibleMarker?.dataset.targetId ||
+    currentTarget?.targetId ||
+    null;
+
+  const hasVisibleAnnotation = !!boardEl.querySelector(
+    ".lp-live-anno-marker, .olympus-anno-reveal"
+  );
+
+  const hasStoredAnnotation = !!(
+    targetId &&
+    window.lpLiveAnnotations &&
+    window.lpLiveAnnotations[targetId]
+  );
+
+  if (!hasVisibleAnnotation && !hasStoredAnnotation) return;
+
+  // Remove the annotation from this target without changing the current target.
+  if (targetId && window.lpLiveAnnotations) {
+    delete window.lpLiveAnnotations[targetId];
+
+    // Prevent the engine auto-annotation loop from immediately restoring
+    // the mark the admin has just cleared on this same position.
+    if (typeof lpAutoOwn !== "undefined") {
+      lpAutoOwn[targetId] = lpAutoOwn[targetId] || {
+        auto: null,
+        locked: false
+      };
+      lpAutoOwn[targetId].locked = true;
+    }
+  }
+
+  // Cancel only the Live Classroom board's reveal animation, then remove
+  // its marker/reveal nodes. No Study or other board is touched.
+  if (typeof window.cancelOlympusAnnotationReveal === "function") {
+    window.cancelOlympusAnnotationReveal(boardEl);
+  }
+  boardEl
+    .querySelectorAll(".lp-live-anno-marker, .olympus-anno-reveal")
+    .forEach(el => el.remove());
+
+  // Keep the Live Classroom annotation controls visually in sync.
+  document
+    .querySelectorAll(
+      "#lpLiveAnnoToolbar .lp-live-anno-toolbar-btn.active, #studyAnnoGrid .study-anno-item.active"
+    )
+    .forEach(el => el.classList.remove("active"));
+
+  // Reuse the existing annotation event so every connected student clears
+  // the same target. Omitting move data preserves their current target state.
+  const channel = window.movesChannel;
+  if (targetId && channel) {
+    try {
+      const sendResult = channel.send({
+        type: "broadcast",
+        event: "live_move_annotation",
+        payload: {
+          targetId,
+          annotation: null,
+          nag: null
+        }
+      });
+      if (sendResult && typeof sendResult.catch === "function") {
+        sendResult.catch(error =>
+          console.warn("Live Classroom annotation clear broadcast failed:", error)
+        );
+      }
+    } catch (error) {
+      console.warn("Live Classroom annotation clear broadcast failed:", error);
+    }
+  }
+}
+
+
 // ================= BOARD =================
 function initBoard() {
 
@@ -259444,6 +259532,31 @@ function initBoard() {
 
     pieceTheme: resolveLivePuzzlePieceTheme
   });
+
+  // Admin click on any Live Classroom square clears both local and student
+  // annotation bubbles. Capture phase makes the cleanup immediate, without
+  // cancelling the chessboard's normal click/drag handlers.
+  const liveBoardElement = document.getElementById("lpBoard");
+  if (
+    liveBoardElement &&
+    liveBoardElement.dataset.lpAdminAnnoClickClearBound !== "1"
+  ) {
+    liveBoardElement.dataset.lpAdminAnnoClickClearBound = "1";
+
+    liveBoardElement.addEventListener("pointerdown", (event) => {
+      if (!isAdmin || event.button !== 0) return;
+
+      const clickedElement = event.target instanceof Element
+        ? event.target
+        : event.target?.parentElement;
+      const clickedSquare = clickedElement?.closest("[data-square]");
+
+      if (!clickedSquare || !liveBoardElement.contains(clickedSquare)) return;
+
+      lpClearAdminLiveAnnotationFromBoardClick(liveBoardElement);
+    }, true);
+  }
+
   updateBoardCoordinates();
   initLivePuzzleBoardColors();
 
