@@ -29839,6 +29839,86 @@ body.student-view #lpStudentsContainer {
 }
 
 /* =========================================================
+   ✖ CANCEL ACTIVE PUZZLE — LIVE CLASSROOM ONLY
+   Same compact height as the neighboring room controls.
+========================================================= */
+#livePuzzle-section .lp-controls #lpCancelPuzzleBtn {
+  position: relative;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  min-height: 0;
+  padding: 6px 12px;
+  box-sizing: border-box;
+  white-space: nowrap;
+  font-size: 14px;
+  font-weight: 700;
+  line-height: normal;
+  color: #fff7ed !important;
+  background: linear-gradient(135deg, #7c2d12 0%, #9a3412 55%, #c2410c 100%) !important;
+  border: 1px solid rgba(251, 146, 60, .48) !important;
+  border-radius: 8px !important;
+  box-shadow:
+    0 3px 8px rgba(0, 0, 0, .22),
+    0 0 8px rgba(249, 115, 22, .14) !important;
+  cursor: pointer;
+  transition:
+    transform .16s ease,
+    box-shadow .20s ease,
+    border-color .20s ease,
+    filter .20s ease !important;
+}
+
+#livePuzzle-section .lp-controls #lpCancelPuzzleBtn::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: linear-gradient(110deg, transparent 25%, rgba(255,255,255,.16) 48%, transparent 70%);
+  transform: translateX(-130%);
+  transition: transform .55s ease;
+  pointer-events: none;
+}
+
+#livePuzzle-section .lp-controls #lpCancelPuzzleBtn:hover {
+  filter: brightness(1.15);
+  border-color: rgba(254, 215, 170, .78) !important;
+  box-shadow:
+    0 5px 12px rgba(0, 0, 0, .24),
+    0 0 14px rgba(249, 115, 22, .28) !important;
+  transform: translateY(-1px);
+}
+
+#livePuzzle-section .lp-controls #lpCancelPuzzleBtn:hover::before {
+  transform: translateX(130%);
+}
+
+#livePuzzle-section .lp-controls #lpCancelPuzzleBtn:active {
+  transform: scale(.97);
+}
+
+/* Keep the first admin control row compact and visually even. */
+#livePuzzle-section .lp-controls {
+  column-gap: 7px;
+}
+
+#livePuzzle-section .lp-controls > #lpCreateRoomBtn,
+#livePuzzle-section .lp-controls > #lpStockfishToggleBtn,
+#livePuzzle-section .lp-controls > #lpToggleAskCoachBtn,
+#livePuzzle-section .lp-controls > #lpExitRoomBtn,
+#livePuzzle-section .lp-controls > #lpCancelPuzzleBtn,
+#livePuzzle-section .lp-controls > .lp-piece-filter-wrapper #lpPieceFilterMainBtn {
+  height: 32px;
+  min-height: 32px;
+  padding: 6px 8px !important;
+  box-sizing: border-box;
+  font-size: 13px !important;
+  line-height: 1.1;
+  white-space: nowrap;
+}
+
+/* =========================================================
    ➕ CREATE CLASS — DEEP TEAL
    ========================================================= */
 
@@ -55012,6 +55092,15 @@ data-role="admin-only">
 
 </button>
        <button id="lpExitRoomBtn" data-role="admin-only"> End Class</button>
+       <button
+         id="lpCancelPuzzleBtn"
+         type="button"
+         data-role="admin-only"
+         title="Cancel the active puzzle or race for everyone"
+         style="display:none;"
+       >
+         ✖ Cancel
+       </button>
         
         
         <!-- ===================================== -->
@@ -253127,6 +253216,11 @@ let timeLimit = 0;
 let timeLeft = 0;
 let timerInterval = null;
 let isTimeUp = false;
+// Live Classroom cancellation guard: invalidates delayed moves/timer callbacks.
+// No puzzle is active until the first puzzle/race/analysis is explicitly shared.
+let lpPuzzleCancelled = true;
+let lpPuzzleSessionToken = 0;
+let lpCancelInProgress = false;
 let currentUserId = null;
 let currentUsername = "";
 let studentMoves = {}; 
@@ -256477,6 +256571,8 @@ async function applyLiveClassFenPosition(
   // =====================================================
 
   lpCustomAnalysisPosition = true;
+  lpPuzzleCancelled = false;
+  lpPuzzleSessionToken++;
 
   isAnalysisMode = true;
 
@@ -257954,6 +258050,9 @@ document.addEventListener("keydown", (e) => {
   await askPuzzle();
 };
     document.getElementById("lpAskRaceBtn").onclick = askRace;
+    document.getElementById("lpCancelPuzzleBtn")?.addEventListener("click", () => {
+      lpCancelCurrentPuzzle();
+    });
     // 🔥 ADMIN PANEL TOGGLE
 document.getElementById("lpAdminToggle").onclick = () => {
 
@@ -261670,6 +261769,8 @@ function lpShowPromotion(from, to) {
 
 async function lpCompletePromotion(piece) {
 
+if (lpPuzzleCancelled || !lpPendingPromotion && !analysisPromotionData) return;
+
 // =====================================================
 // 🛠 CUSTOM FEN PROMOTION → EXISTING ANALYSIS TREE
 // =====================================================
@@ -262980,6 +263081,9 @@ function toggleAnalysisMode() {
   }
 
   // ================= TURN ON =================
+  // An explicit Analysis action starts a fresh, editable analysis session.
+  lpPuzzleCancelled = false;
+  lpPuzzleSessionToken++;
   loadCurrentPuzzleAnalysis();
 
   btn.classList.add("active");
@@ -263089,6 +263193,7 @@ if (allowStudentAnalysisView) {
 
 function onDragStart(source, piece) {
 
+  if (lpPuzzleCancelled || !solutionMoves.length) return false;
   if (lpSfThreatMode) return false; // Show Threats is a read-only visual mode
   if (isTimeUp) return false;
   if (!roomCode || isAdmin) return false;
@@ -263109,10 +263214,13 @@ function onDragStart(source, piece) {
 
 async function onDrop(source, target) {
 
+  if (lpPuzzleCancelled || !solutionMoves.length) return "snapback";
+  const moveSessionToken = lpPuzzleSessionToken;
   if (lpSfThreatMode) return "snapback"; // Never accept moves while threat analysis is displayed
   if (isTimeUp) return "snapback";
 
   const expectedMove = solutionMoves[moveIndex];
+  if (!expectedMove) return "snapback";
 
   const move = game.move({
     from: source,
@@ -263193,6 +263301,15 @@ if (
     });
   }
 
+  if (lpPuzzleCancelled || moveSessionToken !== lpPuzzleSessionToken) {
+    await supabase
+      .from("live_puzzle_attempts")
+      .update({ correct: false, solved_at: null, time_taken: null, wrong_count: 0 })
+      .eq("room_code", roomCode)
+      .eq("user_id", currentUserId);
+    return "snapback";
+  }
+
   return "snapback";
 }
 
@@ -263264,7 +263381,7 @@ updateScore(currentUserId, pointPerMove);
   });
 }
 
- handleCorrectMove(move);
+ handleCorrectMove(move, moveSessionToken);
 }
 async function raiseHand() {
 
@@ -263368,13 +263485,13 @@ if (playSound) {
   }, 3500);
 }
 
-async function handleCorrectMove(move) {
+async function handleCorrectMove(move, sessionToken = lpPuzzleSessionToken) {
 
-  if (isTimeUp) return;
-
-
+  if (lpPuzzleCancelled || sessionToken !== lpPuzzleSessionToken || isTimeUp) return;
 
   setTimeout(async () => {
+
+  if (lpPuzzleCancelled || sessionToken !== lpPuzzleSessionToken) return;
 
   let boardLastMove = move;
 
@@ -263451,6 +263568,16 @@ const timeTaken =
   })
   .eq("room_code", roomCode)
  .eq("user_id", currentUserId);
+
+      if (lpPuzzleCancelled || sessionToken !== lpPuzzleSessionToken) {
+        await supabase
+          .from("live_puzzle_attempts")
+          .update({ correct: false, solved_at: null, time_taken: null, wrong_count: 0 })
+          .eq("room_code", roomCode)
+          .eq("user_id", currentUserId);
+        return;
+      }
+
         // 🔥 FORCE REALTIME TRIGGER (IMPORTANT)
 
 
@@ -263557,6 +263684,13 @@ if (!isAdmin) {
   // 🔥 LOAD NEXT PUZZLE FOR THIS STUDENT ONLY
  setTimeout(async () => {
 
+    if (lpPuzzleCancelled || sessionToken !== lpPuzzleSessionToken) return;
+
+    // A race puzzle is a fresh puzzle session; invalidate any remaining work from the solved one.
+    lpPuzzleSessionToken++;
+    lpPuzzleCancelled = false;
+    const nextRacePuzzleToken = lpPuzzleSessionToken;
+
     const nextPGN = puzzles[nextIndex];
 
     if (!nextPGN) return;
@@ -263590,6 +263724,8 @@ await supabase
   })
   .eq("room_code", roomCode)
   .eq("user_id", currentUserId);
+
+if (lpPuzzleCancelled || nextRacePuzzleToken !== lpPuzzleSessionToken) return;
 
 // 🔥 FORCE WAITING UI IMMEDIATELY
 loadStudents();
@@ -263638,6 +263774,12 @@ supabase.channel("lp-moves-" + roomCode).send({
     updateTimerUI();
 timerInterval = setInterval(async () => {
 
+  if (lpPuzzleCancelled || nextRacePuzzleToken !== lpPuzzleSessionToken) {
+    clearInterval(timerInterval);
+    timerInterval = null;
+    return;
+  }
+
   timeLeft--;
 
   updateTimerUI();
@@ -263678,6 +263820,13 @@ loadStudents();
 }
 
 function updateTimerUI() {
+  // No time control = no timer bar. This also keeps cancelled sessions
+  // visually empty when a student reconnects and receives a room sync.
+  if (!(timeLimit > 0)) {
+    document.getElementById("lpTimer")?.remove();
+    return;
+  }
+
   let el = document.getElementById("lpTimer");
 
   if (!el) {
@@ -264764,6 +264913,7 @@ if (createdForBar && isAdmin) {
 
 lpExitedRoom = false;
 lpUpdateStudentBoardControls();
+lpUpdateCancelPuzzleButton();
 
 // 🔥 START REALTIME FIRST
 listenRoom();
@@ -265333,7 +265483,207 @@ function updateRoomUI() {
   }
 
   lpUpdateStudentBoardControls();
+  lpUpdateCancelPuzzleButton();
 }
+
+function lpUpdateCancelPuzzleButton() {
+  const button = document.getElementById("lpCancelPuzzleBtn");
+  if (!button) return;
+
+  const visible = !!(isAdmin && roomCode && !lpExitedRoom);
+  button.style.display = visible ? "inline-flex" : "none";
+  button.disabled = !visible || lpCancelInProgress;
+  button.setAttribute("aria-hidden", visible ? "false" : "true");
+  button.setAttribute("aria-busy", lpCancelInProgress ? "true" : "false");
+}
+
+// Apply the same clean, non-scoring cancellation state on the admin and every student.
+function lpApplyPuzzleCancellationState() {
+  lpPuzzleCancelled = true;
+  lpPuzzleSessionToken++;
+
+  clearInterval(timerInterval);
+  timerInterval = null;
+  isTimeUp = false;
+  timeLimit = 0;
+  timeLeft = 0;
+  startTime = null;
+
+  // Invalidate the active puzzle/race only. Keep accumulated playerScores and point settings.
+  solutionMoves = [];
+  moveIndex = 0;
+  studentMoves = {};
+  solvedPuzzles = {};
+  playerRaceIndex = {};
+  isRaceMode = false;
+  raceStartIndex = 0;
+  raceEndIndex = 0;
+  totalRacePuzzles = 0;
+  previewIndex = 0;
+
+  isAnalysisMode = false;
+  allowStudentAnalysisView = false;
+  liveAnalysisFenKey = null;
+  analysisMoves = [];
+  analysisIndex = 0;
+  analysisTree = null;
+  analysisNodeMap = {};
+  analysisCurrentId = null;
+  analysisBaseFen = null;
+  analysisNodeCounter = 0;
+  analysisPopoverOpen = false;
+  analysisPromotionData = null;
+  lpPendingPromotion = null;
+  lpCustomAnalysisPosition = false;
+  document.getElementById("lpPromotionModal")?.classList.add("hidden");
+  if (typeof lpCloseAnalysisBranchPopover === "function") {
+    lpCloseAnalysisBranchPopover();
+  }
+
+  // Leave the student spectator view before resetting the shared Live Classroom board.
+  if (isAdmin && lpAdminStudentBoardView?.active) {
+    lpExitStudentBoardView(false);
+  }
+
+  try { game.reset(); } catch (_) {}
+  try { previewGame.reset(); } catch (_) {}
+  try { analysisGame.reset(); } catch (_) {}
+  try { studentAnalysisGame.reset(); } catch (_) {}
+
+  if (board && typeof board.position === "function") {
+    try {
+      board.position("start", false);
+      if (typeof board.orientation === "function") board.orientation("white");
+    } catch (error) {
+      console.warn("Live Classroom cancel: board reset failed", error);
+    }
+  }
+
+  // Clear only the Live Classroom puzzle timer and puzzle notation/status.
+  document.getElementById("lpTimer")?.remove();
+  const puzzleInfo = document.getElementById("lpPuzzleInfo");
+  if (puzzleInfo) puzzleInfo.textContent = "";
+  const pgnBox = document.getElementById("lpPgnBox");
+  if (pgnBox) {
+    // Clear the cancelled puzzle's moves, but keep the notation panel
+    // available to the admin for the next analysis/current position.
+    pgnBox.innerHTML = "";
+    pgnBox.style.display = isAdmin ? "block" : "none";
+  }
+
+  const analysisButton = document.getElementById("lpLoadAnalysisBtn");
+  if (analysisButton) {
+    analysisButton.classList.remove("active");
+    analysisButton.textContent = "Analysis OFF";
+  }
+  const shareButton = document.getElementById("lpAnalysisShareBtn");
+  if (shareButton) {
+    shareButton.classList.remove("active");
+    shareButton.textContent = "Students OFF";
+  }
+  const topShareButton = document.getElementById("lpShareAnalysisBtn");
+  if (topShareButton) topShareButton.classList.remove("active");
+
+  // Clear temporary move/annotation visuals without touching scores or other classroom tools.
+  if (typeof lpSetLiveAnnotationTarget === "function") {
+    lpSetLiveAnnotationTarget({ targetId: null, mode: "live" });
+  }
+  if (typeof lpClearLiveAnnotationVisuals === "function") {
+    lpClearLiveAnnotationVisuals();
+  }
+  lpLiveAnnotations = {};
+  lpLiveLastMove = null;
+
+  if (typeof clearLastMoveHighlight === "function") {
+    clearLastMoveHighlight("lpBoard");
+  }
+  if (typeof updateBoardCoordinates === "function") updateBoardCoordinates();
+  if (typeof lpTriggerEngineUpdate === "function") lpTriggerEngineUpdate();
+
+  // Students publish an inactive snapshot so the admin spectator view cannot retain a stale board.
+  if (!isAdmin && typeof lpPublishStudentBoardState === "function") {
+    lpPublishStudentBoardState({ active: false, reason: "puzzle-cancelled" });
+  }
+
+  lpUpdateStudentBoardControls();
+  lpUpdateCancelPuzzleButton();
+}
+
+async function lpCancelCurrentPuzzle() {
+  if (!isAdmin || !roomCode || lpExitedRoom || lpCancelInProgress) return;
+
+  lpCancelInProgress = true;
+  lpUpdateCancelPuzzleButton();
+
+  const cancelledRoomCode = String(roomCode);
+  const cancelPayload = {
+    roomCode: cancelledRoomCode,
+    adminId: currentUserId || null,
+    cancelledAt: Date.now()
+  };
+
+  try {
+    // Lock the admin board immediately, then notify all students on the existing room channel.
+    lpApplyPuzzleCancellationState();
+
+    try {
+      if (movesChannel) {
+        await movesChannel.send({
+          type: "broadcast",
+          event: "puzzle_cancelled",
+          payload: cancelPayload
+        });
+      } else {
+        await supabase.channel("lp-moves-" + cancelledRoomCode).send({
+          type: "broadcast",
+          event: "puzzle_cancelled",
+          payload: cancelPayload
+        });
+      }
+    } catch (error) {
+      console.error("Live Classroom cancellation broadcast failed:", error);
+    }
+
+    // Return all active attempts to the same Waiting state used before a puzzle starts.
+    // correct:false + no time_taken is rendered as Waiting, not Failed. Points are not stored here.
+    const { error: attemptsError } = await supabase
+      .from("live_puzzle_attempts")
+      .update({
+        correct: false,
+        solved_at: null,
+        time_taken: null,
+        wrong_count: 0
+      })
+      .eq("room_code", cancelledRoomCode);
+
+    if (attemptsError) {
+      console.error("Live Classroom cancellation: attempt reset failed:", attemptsError);
+    }
+
+    // Delete the active PGN so reconnecting students cannot restore the cancelled puzzle.
+    const { error: stateError } = await supabase
+      .from("live_puzzle_state")
+      .delete()
+      .eq("room_code", cancelledRoomCode);
+
+    if (stateError) {
+      console.error("Live Classroom cancellation: puzzle state delete failed:", stateError);
+    }
+
+    if (isAdmin && String(roomCode || "") === cancelledRoomCode && !lpExitedRoom) {
+      await loadStudents();
+    }
+
+    showToast("Current puzzle cancelled. Scores have been preserved.");
+  } catch (error) {
+    console.error("Live Classroom cancellation failed:", error);
+    showToast("Puzzle cancellation started, but server cleanup needs checking.");
+  } finally {
+    lpCancelInProgress = false;
+    lpUpdateCancelPuzzleButton();
+  }
+}
+
 // ================= RESET SESSION STATE =================
 function resetPuzzleSession() {
 
@@ -265389,6 +265739,10 @@ resetPuzzleSession();
     return;
   }
 
+  // Starting a new puzzle supersedes any previous cancellation/session callbacks.
+  lpPuzzleCancelled = false;
+  const askPuzzleToken = ++lpPuzzleSessionToken;
+
   // 🔥 TIMER INPUT
 // 🔥 TIMER + POINT SYSTEM INPUT (FINAL)
 let timeLimitValue = parseInt(document.getElementById("lpTimeInput")?.value) || 60;
@@ -265408,6 +265762,7 @@ negativePoint = negInput ? -Math.abs(negInput) : 0;
       wrong_count: 0
     })
     .eq("room_code", roomCode);
+    if (lpPuzzleCancelled || askPuzzleToken !== lpPuzzleSessionToken) return;
     studentMoves = {}; 
 
   // 🔥 SAVE PUZZLE
@@ -265428,8 +265783,15 @@ const { error } = await supabase
 
   console.log("ASK ERROR:", error);
 
+  if (lpPuzzleCancelled || askPuzzleToken !== lpPuzzleSessionToken) {
+    // If cancellation raced with the upsert, remove any late row it may have created.
+    await supabase.from("live_puzzle_state").delete().eq("room_code", roomCode);
+    return;
+  }
+
   // 🔥 🔥 🔥 CRITICAL FIX (YOU REMOVED THIS)
-  await loadCurrentPuzzle();
+  await loadCurrentPuzzle(askPuzzleToken);
+  if (lpPuzzleCancelled || askPuzzleToken !== lpPuzzleSessionToken) return;
   // 🔥 BROADCAST POINT SETTINGS TO ALL
 supabase.channel("lp-moves-" + roomCode).send({
   type: "broadcast",
@@ -265478,6 +265840,8 @@ async function askRace() {
   }
 
   // ✅ ENABLE RACE MODE
+ lpPuzzleCancelled = false;
+ const askRaceToken = ++lpPuzzleSessionToken;
  isRaceMode = true;
 
 raceStartIndex = from - 1;
@@ -265535,6 +265899,7 @@ if (currentUserId) {
  
 
   // 🔥 START FIRST PUZZLE
+  if (lpPuzzleCancelled || askRaceToken !== lpPuzzleSessionToken) return;
   await askPuzzle();
   // 🏁 ADMIN CONFIRMATION
 showJoinBanner(
@@ -265560,6 +265925,10 @@ function listenRoom() {
       if (lpExitedRoom) return;
 
       if (payload.new && payload.new.pgn) {
+        // A newly persisted PGN starts a fresh puzzle after any previous cancellation.
+        lpPuzzleCancelled = false;
+        if (!isAdmin) lpPuzzleSessionToken++;
+        const activePuzzleToken = lpPuzzleSessionToken;
 
         game.reset();
 
@@ -265629,6 +265998,12 @@ negativePoint = payload.new.negative_point ?? negativePoint;
           startTime = Date.now(); // ✅ RESET TIME PER PUZZLE
 
           timerInterval = setInterval(async () => {
+  if (lpPuzzleCancelled || activePuzzleToken !== lpPuzzleSessionToken) {
+    clearInterval(timerInterval);
+    timerInterval = null;
+    return;
+  }
+
   timeLeft--;
 
   updateTimerUI();
@@ -265686,6 +266061,16 @@ loadStudents();
       .eq("room_code", roomCode)
       .eq("user_id", currentUserId);
 
+    // If cancellation happened while the timeout write was in flight, restore Waiting.
+    if (lpPuzzleCancelled || activePuzzleToken !== lpPuzzleSessionToken) {
+      await supabase
+        .from("live_puzzle_attempts")
+        .update({ correct: false, solved_at: null, time_taken: null, wrong_count: 0 })
+        .eq("room_code", roomCode)
+        .eq("user_id", currentUserId);
+      return;
+    }
+
     loadStudents(); // 🔥 refresh UI
 
      console.log("Time Up");
@@ -265730,6 +266115,14 @@ if (movesChannel) {
     .on("broadcast", { event: "*" }, async (payload) => {
      // 🔥 EXITED = IGNORE EVERYTHING
     if (lpExitedRoom) return;
+
+    // ✖ ADMIN CANCELLED THE CURRENT PUZZLE/RACE — apply on every connected client.
+    if (payload.event === "puzzle_cancelled") {
+      const cancelData = payload.payload || {};
+      if (cancelData.roomCode && String(cancelData.roomCode) !== String(roomCode)) return;
+      lpApplyPuzzleCancellationState();
+      return;
+    }
 
           // =================================================
       // 🏷️ LIVE MOVE ANNOTATION (isolated — reuses Study engine)
@@ -267960,6 +268353,8 @@ if (
   const data = payload.payload;
   if (!data || !data.fen) return;
 
+  lpPuzzleCancelled = false;
+  lpPuzzleSessionToken++;
   allowStudentAnalysisView = true;
   showJoinBanner("🌐 Analyis Sharing Started", false);
 
@@ -268501,6 +268896,7 @@ lpDrawingsByFen,
   puzzleStartTime,
 
   timeLeft,
+  puzzleCancelled: !!lpPuzzleCancelled,
   pointPerMove,
 negativePoint,
 
@@ -268529,6 +268925,15 @@ if (
   if (isAdmin) return;
 
   const data = payload.payload;
+
+  // The admin's snapshot is authoritative: an empty/cancelled session must
+  // never reconstruct a puzzle from the retained puzzle-library array.
+  lpPuzzleCancelled = data.puzzleCancelled === true;
+  if (lpPuzzleCancelled) {
+    // Apply the full empty-state UI for students who joined/reconnected after cancellation.
+    lpApplyPuzzleCancellationState();
+  }
+  const roomSyncToken = ++lpPuzzleSessionToken;
 
   // ================= CORE =================
   currentIndex =
@@ -268606,10 +269011,10 @@ refreshLivePuzzleFilterUI();
     data.lpLiveLastMove || null;
 
   timeLimit =
-    data.timeLimit || 0;
+    lpPuzzleCancelled ? 0 : (data.timeLimit || 0);
 
   timeLeft =
-    data.timeLeft || 0;
+    lpPuzzleCancelled ? 0 : (data.timeLeft || 0);
     puzzleStartTime =
   data.puzzleStartTime || Date.now();
     pointPerMove =
@@ -268623,7 +269028,7 @@ negativePoint =
 game.reset();
 
 const currentPGN =
-  puzzles[currentIndex];
+  lpPuzzleCancelled ? null : puzzles[currentIndex];
 
 if (currentPGN) {
 
@@ -268669,6 +269074,11 @@ if (currentPGN) {
 
   }
 
+} else if (lpPuzzleCancelled) {
+  solutionMoves = [];
+  moveIndex = 0;
+  game.reset();
+  startTime = null;
 }
 
 // ================= BOARD =================
@@ -268715,12 +269125,12 @@ if (
 
   updateTimerUI();
 
-  if (timeLeft > 0) {
+  if (timeLeft > 0 && !lpPuzzleCancelled) {
 
     timerInterval =
       setInterval(() => {
 
-        if (lpExitedRoom) {
+        if (lpExitedRoom || lpPuzzleCancelled || roomSyncToken !== lpPuzzleSessionToken) {
 
           clearInterval(
             timerInterval
@@ -268963,6 +269373,10 @@ if (
     payload.payload || {};
 
   if (!data.fen) return;
+
+  // A valid admin-shared analysis position starts a new editable analysis session.
+  lpPuzzleCancelled = false;
+  lpPuzzleSessionToken++;
 
   // ============================================
   // SHARED ANALYSIS IS ACTIVE
@@ -269261,6 +269675,11 @@ raceEndIndex = payload.payload.end ?? 0;
 totalRacePuzzles =
   payload.payload.total ?? 0;
 
+        if (isRaceMode) {
+          lpPuzzleCancelled = false;
+          lpPuzzleSessionToken++;
+        }
+
         console.log("RACE MODE:", isRaceMode);
 
           // 🏁 STUDENT — COACH STARTED RACE
@@ -269295,6 +269714,8 @@ if (payload.event === "reset_race_progress") {
   }
  // ================= RACE PROGRESS =================
 if (payload.event === "race_progress") {
+
+  if (lpPuzzleCancelled) return;
 
   const uid =
     payload.payload.user_id;
@@ -269638,7 +270059,7 @@ lpPresenceHeartbeat = setInterval(
 
 
 
-async function loadCurrentPuzzle() {
+async function loadCurrentPuzzle(expectedSessionToken = null) {
   if (isAdmin && lpAdminStudentBoardView.active) {
     lpExitStudentBoardView(false);
   }
@@ -269652,13 +270073,28 @@ async function loadCurrentPuzzle() {
   console.log("LOADED STATE:", data);
   console.log("PGN:", data?.pgn);
 
+  if (
+    expectedSessionToken !== null &&
+    (lpPuzzleCancelled || expectedSessionToken !== lpPuzzleSessionToken)
+  ) return;
+
   if (!data || !data.pgn) {
     console.log("No puzzle yet for this room");
+    if (isAdmin && expectedSessionToken === null) {
+      lpApplyPuzzleCancellationState();
+    }
     return;
   }
   // ✅ SHOW PGN FOR ADMIN
+  const activePgnBox = document.getElementById("lpPgnBox");
+  if (activePgnBox) activePgnBox.style.display = isAdmin ? "block" : "none";
 // ✅ SHOW ONLY MOVES (ADMIN)
 renderAnalysisPGN();
+
+  // A valid persisted PGN is a new active puzzle state.
+  lpPuzzleCancelled = false;
+  if (expectedSessionToken === null) lpPuzzleSessionToken++;
+  const activePuzzleToken = lpPuzzleSessionToken;
 
   // ================= LOAD PUZZLE =================
   game.reset();
@@ -269702,6 +270138,12 @@ negativePoint = data.negative_point ?? negativePoint;
     startTime = Date.now(); // ✅ RESET TIME PER PUZZLE
 
     timerInterval = setInterval(async () => {
+  if (lpPuzzleCancelled || activePuzzleToken !== lpPuzzleSessionToken) {
+    clearInterval(timerInterval);
+    timerInterval = null;
+    return;
+  }
+
   timeLeft--;
 
   updateTimerUI();
@@ -269758,6 +270200,16 @@ loadStudents();
       })
       .eq("room_code", roomCode)
       .eq("user_id", currentUserId);
+
+    // If cancellation happened while the timeout write was in flight, restore Waiting.
+    if (lpPuzzleCancelled || activePuzzleToken !== lpPuzzleSessionToken) {
+      await supabase
+        .from("live_puzzle_attempts")
+        .update({ correct: false, solved_at: null, time_taken: null, wrong_count: 0 })
+        .eq("room_code", roomCode)
+        .eq("user_id", currentUserId);
+      return;
+    }
 
     loadStudents(); // 🔥 refresh UI
 
@@ -269893,6 +270345,9 @@ updateBoardCoordinates();
 
   // ================= RESET CORE =================
   roomCode = null;
+  lpPuzzleCancelled = true;
+  lpPuzzleSessionToken++;
+  lpUpdateCancelPuzzleButton();
 
   isAdmin = false;
   lpAdminStudentBoardView = { active: false, selectedUserId: null, cycleIndex: -1, snapshot: null };
