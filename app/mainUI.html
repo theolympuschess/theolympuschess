@@ -42807,6 +42807,12 @@ body.admin-view #lpDrawHelpWrapper {
   border-left-color: #ff9a45;
 }
 
+#study-section #studyNotation .ln-auto-review-comment.ln-review-good {
+  color: #d9f5b2;
+  background: rgba(125, 190, 75, 0.10);
+  border-left-color: #8bc34a;
+}
+
 #study-section #studyNotation .ln-auto-review-comment.ln-review-brilliant {
   color: #baf3ca;
   background: rgba(55, 190, 115, 0.10);
@@ -53819,7 +53825,7 @@ title="Voice volume"
       <input id="sfCache" type="checkbox">
       <button id="sfCacheClear" type="button" class="sf-clear" title="Clear saved evaluations">&#128465;</button>
     </div>
-    <div class="sf-set-row sf-chk" title="Automatically mark Study moves with brilliant, inaccuracy, mistake or blunder signs, plus a best-move comment and short engine variation when available. Good-move signs are intentionally omitted.">
+    <div class="sf-set-row sf-chk" title="Automatically mark selected Study moves with Good, Brilliant, Inaccuracy, Mistake or Blunder signs, plus a best-move comment and short engine variation when available.">
       <label for="sfaStudyChk">Auto annotation</label>
       <input id="sfaStudyChk" type="checkbox">
       <span></span>
@@ -53832,6 +53838,17 @@ title="Voice volume"
   <input id="sfNagBubbleChk" type="checkbox">
 
   <span></span>
+</div>
+<div class="sf-set-row sf-chk"
+     title="When enabled, Study annotation bubbles fade after the selected time while the position stays unchanged; a new position clears the old bubble immediately">
+  <label for="studyAnnoFadeEnabled">Timed bubble removal</label>
+  <input id="studyAnnoFadeEnabled" type="checkbox">
+  <span></span>
+</div>
+<div class="sf-set-row">
+  <label for="studyAnnoFadeSeconds">Fade after</label>
+  <input id="studyAnnoFadeSeconds" type="range" min="3" max="20" step="1" value="5">
+  <span id="studyAnnoFadeSecondsVal" class="sf-val">5s</span>
 </div>
     <div class="sf-set-row sf-chk" title="Show Lichess-style Chess Opening Theory WikiBook information for the current Study move sequence">
       <label for="sfWiki">Wikipedia opening</label>
@@ -55244,6 +55261,8 @@ data-role="admin-only">
     <div class="lpx-set-row lpx-chk" title="Exact results for positions with 7 pieces or fewer (Lichess tablebase)"><label for="lpSfTablebase">Cloud endgame tablebase</label><input id="lpSfTablebase" type="checkbox"><span></span></div>
     <div class="lpx-set-row lpx-chk" title="Remember evaluations on this device so revisited positions load instantly"><label for="lpSfCache">Remember evaluations on this device</label><input id="lpSfCache" type="checkbox"><button id="lpSfCacheClear" type="button" class="lpx-clear" title="Clear saved evaluations">&#128465;</button></div>
     <div class="lpx-set-row lpx-chk" title="Automatically mark every move with a good / dubious / mistake / blunder sign from the live engine evaluation (you can still change or remove any sign by hand)"><label for="sfaLpChk">Auto annotation</label><input id="sfaLpChk" type="checkbox"><span></span></div>
+    <div class="lpx-set-row lpx-chk" title="When enabled, Live Classroom annotation bubbles fade after the selected time while the position stays unchanged; a new position clears the old bubble immediately"><label for="lpAnnoFadeEnabled">Timed bubble removal</label><input id="lpAnnoFadeEnabled" type="checkbox"><span></span></div>
+    <div class="lpx-set-row"><label for="lpAnnoFadeSeconds">Fade after</label><input id="lpAnnoFadeSeconds" type="range" min="3" max="20" step="1" value="5"><span id="lpAnnoFadeSecondsVal" class="lpx-val">5s</span></div>
     <div class="lpx-set-row lpx-chk" title="Show Lichess-style Chess Opening Theory WikiBook information for the current Live Classroom move sequence"><label for="lpSfWiki">Wikipedia opening</label><input id="lpSfWiki" type="checkbox"><span></span></div>
   </div>
 
@@ -159084,12 +159103,296 @@ let studyPieceFilterMode = "all";
 })();
 
 
+/* =====================================================
+   ⏱️ OLYMPUS ANNOTATION AUTO-FADE — ISOLATED CONTROLLER
+   Separate Study / Live Classroom preferences.
+   It only schedules/removes rendered marker DOM nodes; it does not
+   classify annotations, change moves, or alter engine state.
+===================================================== */
+window.OlympusAnnotationFade = (function () {
+  "use strict";
+
+  const STORAGE_KEY = "olympusAnnotationFadeSettingsV1";
+  const REVEAL_DURATION_MS = 1500; // Existing shared reveal duration.
+  const FADE_DURATION_MS = 650;
+  const settings = {
+    study: { enabled: false, seconds: 5 },
+    live:  { enabled: false, seconds: 5 }
+  };
+  const tracked = {
+    study: new Map(),
+    live: new Map()
+  };
+  const controls = {};
+
+  function clampSeconds(value) {
+    const n = Number(value);
+    return Number.isFinite(n) ? Math.max(3, Math.min(20, Math.round(n))) : 5;
+  }
+
+  function loadSettings() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
+      ["study", "live"].forEach(mode => {
+        const row = saved && saved[mode];
+        if (!row || typeof row !== "object") return;
+        if (typeof row.enabled === "boolean") settings[mode].enabled = row.enabled;
+        if (row.seconds != null) settings[mode].seconds = clampSeconds(row.seconds);
+      });
+    } catch (_) {}
+  }
+
+  function persistSettings() {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
+    } catch (_) {}
+  }
+
+  function validMode(mode) {
+    return mode === "study" || mode === "live";
+  }
+
+  function isEnabled(mode) {
+    return validMode(mode) && settings[mode].enabled === true;
+  }
+
+  function get(mode) {
+    if (!validMode(mode)) return null;
+    return { enabled: !!settings[mode].enabled, seconds: settings[mode].seconds };
+  }
+
+  function revealDurationMs() {
+    try {
+      return window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches
+        ? 0
+        : REVEAL_DURATION_MS;
+    } catch (_) {
+      return REVEAL_DURATION_MS;
+    }
+  }
+
+  function cancelMarker(mode, marker, restoreOpacity = true) {
+    const bucket = tracked[mode];
+    const state = bucket && bucket.get(marker);
+    if (!state) return;
+    if (state.timer) clearTimeout(state.timer);
+    if (state.fade) {
+      try { state.fade.onfinish = null; state.fade.cancel(); } catch (_) {}
+    }
+    if (restoreOpacity && marker && marker.isConnected) marker.style.opacity = "";
+    bucket.delete(marker);
+  }
+
+  function cancelMode(mode) {
+    if (!validMode(mode)) return;
+    const bucket = tracked[mode];
+    Array.from(bucket.keys()).forEach(marker => cancelMarker(mode, marker, true));
+  }
+
+  function clearExpiredLiveTarget(marker) {
+    const targetId = marker && marker.dataset ? marker.dataset.targetId : null;
+    if (!targetId || !window.lpLiveAnnotations) return;
+
+    // A newer bubble for the same target may have replaced this one while
+    // its fade animation was finishing. Never let an old callback erase it.
+    const currentGeneration = window.lpLiveAnnotationFadeGeneration
+      ? Number(window.lpLiveAnnotationFadeGeneration[targetId]) || 0
+      : 0;
+    const markerGeneration = Number(marker.dataset.fadeGeneration) || 0;
+    if (markerGeneration && currentGeneration !== markerGeneration) return;
+
+    const newerMarkerExists = Array.from(
+      document.querySelectorAll("#lpBoard .lp-live-anno-marker")
+    ).some(el => el !== marker && el.dataset.targetId === targetId);
+    if (newerMarkerExists) return;
+
+    if (window.lpLiveAnnotations[targetId] === marker.dataset.annotation) {
+      delete window.lpLiveAnnotations[targetId];
+    }
+  }
+
+  function finishFade(mode, marker, state) {
+    const bucket = tracked[mode];
+    if (!bucket || bucket.get(marker) !== state) return;
+    if (marker && marker.isConnected) marker.remove();
+    bucket.delete(marker);
+    if (typeof state.onExpire === "function") {
+      try { state.onExpire(); } catch (error) {
+        console.warn("Annotation fade expiry cleanup failed:", error);
+      }
+    }
+  }
+
+  function schedule(mode, marker, extraRevealMs = null, onExpire = null) {
+    if (!validMode(mode) || !marker || !settings[mode].enabled) return;
+    if (!marker.isConnected) return;
+
+    cancelMarker(mode, marker, true);
+
+    const liveTargetExpiry = mode === "live"
+      ? () => clearExpiredLiveTarget(marker)
+      : null;
+    const state = {
+      timer: null,
+      fade: null,
+      onExpire: typeof onExpire === "function" ? onExpire : liveTargetExpiry
+    };
+    const bucket = tracked[mode];
+    bucket.set(marker, state);
+
+    const revealMs = extraRevealMs == null ? revealDurationMs() : Math.max(0, Number(extraRevealMs) || 0);
+    const delay = settings[mode].seconds * 1000 + revealMs;
+
+    state.timer = setTimeout(() => {
+      state.timer = null;
+      if (bucket.get(marker) !== state) return;
+      if (!marker.isConnected) {
+        bucket.delete(marker);
+        return;
+      }
+
+      const finish = () => finishFade(mode, marker, state);
+      if (typeof marker.animate === "function") {
+        try {
+          state.fade = marker.animate(
+            [
+              { opacity: getComputedStyle(marker).opacity || "1" },
+              { opacity: 0 }
+            ],
+            { duration: FADE_DURATION_MS, easing: "ease-out", fill: "forwards" }
+          );
+          state.fade.onfinish = finish;
+          state.fade.oncancel = () => {
+            // Cancellation is handled by cancelMarker; do not remove a newer marker.
+          };
+        } catch (_) {
+          marker.style.transition = `opacity ${FADE_DURATION_MS}ms ease-out`;
+          marker.style.opacity = "0";
+          state.timer = setTimeout(finish, FADE_DURATION_MS + 40);
+        }
+      } else {
+        marker.style.transition = `opacity ${FADE_DURATION_MS}ms ease-out`;
+        marker.style.opacity = "0";
+        state.timer = setTimeout(finish, FADE_DURATION_MS + 40);
+      }
+    }, delay);
+  }
+
+  function markerSelector(mode) {
+    return mode === "study" ? ".study-move-marker" : ".lp-live-anno-marker";
+  }
+
+  function rescheduleVisible(mode) {
+    const boardId = mode === "study" ? "studyBoard" : "lpBoard";
+    const root = document.getElementById(boardId);
+    if (!root) return;
+    root.querySelectorAll(markerSelector(mode)).forEach(marker => schedule(mode, marker, 0));
+  }
+
+  function syncControls(mode) {
+    const c = controls[mode];
+    if (!c) return;
+    c.enabled.checked = !!settings[mode].enabled;
+    c.seconds.value = String(settings[mode].seconds);
+    c.output.textContent = settings[mode].seconds + "s";
+  }
+
+  function update(mode, patch) {
+    if (!validMode(mode) || !patch) return;
+    if (typeof patch.enabled === "boolean") settings[mode].enabled = patch.enabled;
+    if (patch.seconds != null) settings[mode].seconds = clampSeconds(patch.seconds);
+    persistSettings();
+    syncControls(mode);
+    if (settings[mode].enabled) rescheduleVisible(mode);
+    else cancelMode(mode);
+  }
+
+  function broadcastLiveSettings() {
+    if (typeof isAdmin === "undefined" || !isAdmin) return;
+    const channel = window.movesChannel;
+    if (!channel || typeof channel.send !== "function") return;
+    try {
+      const result = channel.send({
+        type: "broadcast",
+        event: "annotation_fade_settings",
+        payload: {
+          enabled: !!settings.live.enabled,
+          seconds: settings.live.seconds,
+          roomCode: typeof roomCode !== "undefined" ? roomCode : null
+        }
+      });
+      if (result && typeof result.catch === "function") {
+        result.catch(error => console.warn("Annotation fade settings sync failed:", error));
+      }
+    } catch (error) {
+      console.warn("Annotation fade settings sync failed:", error);
+    }
+  }
+
+  function applyRemote(mode, remote) {
+    if (!validMode(mode) || !remote || typeof remote !== "object") return;
+    const patch = {};
+    if (typeof remote.enabled === "boolean") patch.enabled = remote.enabled;
+    if (remote.seconds != null) patch.seconds = remote.seconds;
+    update(mode, patch);
+  }
+
+  function bindControls(mode, enabledId, secondsId, outputId) {
+    const enabled = document.getElementById(enabledId);
+    const seconds = document.getElementById(secondsId);
+    const output = document.getElementById(outputId);
+    if (!enabled || !seconds || !output) return;
+
+    controls[mode] = { enabled, seconds, output };
+    syncControls(mode);
+
+    if (enabled.dataset.olympusFadeBound !== "1") {
+      enabled.dataset.olympusFadeBound = "1";
+      enabled.addEventListener("change", () => {
+        update(mode, { enabled: enabled.checked });
+        if (mode === "live") broadcastLiveSettings();
+      });
+    }
+
+    if (seconds.dataset.olympusFadeBound !== "1") {
+      seconds.dataset.olympusFadeBound = "1";
+      seconds.addEventListener("input", () => {
+        update(mode, { seconds: seconds.value });
+      });
+      seconds.addEventListener("change", () => {
+        if (mode === "live") broadcastLiveSettings();
+      });
+    }
+  }
+
+  function initControls() {
+    bindControls("study", "studyAnnoFadeEnabled", "studyAnnoFadeSeconds", "studyAnnoFadeSecondsVal");
+    bindControls("live", "lpAnnoFadeEnabled", "lpAnnoFadeSeconds", "lpAnnoFadeSecondsVal");
+  }
+
+  loadSettings();
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", initControls, { once: true });
+  } else {
+    initControls();
+  }
+
+  return {
+    isEnabled,
+    get,
+    schedule,
+    revealDurationMs,
+    applyRemote,
+    broadcastLiveSettings
+  };
+})();
+
 
 let studyMoveMarkerEl = null;
 let studyMoveMarkerRenderTimer = null;
 let studyMoveMarkerRenderToken = 0;
 
-function clearStudyMoveMarker() {
+function clearStudyMoveMarker(force = false) {
 
   // Invalidate any delayed marker render from the previous position.
   studyMoveMarkerRenderToken++;
@@ -159098,6 +159401,10 @@ function clearStudyMoveMarker() {
     clearTimeout(studyMoveMarkerRenderTimer);
     studyMoveMarkerRenderTimer = null;
   }
+
+  // Position changes always clear the previous marker immediately.
+  // The timed-fade controller only governs an unchanged displayed position.
+  // Keep the force argument for compatibility with existing call sites.
 
   const studyBoardElement = document.getElementById("studyBoard");
 
@@ -159217,6 +159524,14 @@ function showStudyMoveMarker(node) {
 
     studyMoveMarkerEl = marker;
 
+    if (window.OlympusAnnotationFade) {
+      window.OlympusAnnotationFade.schedule(
+        "study",
+        marker,
+        window.OlympusAnnotationFade.revealDurationMs()
+      );
+    }
+
   }, 120);
 
 }
@@ -159247,7 +159562,7 @@ document.addEventListener("DOMContentLoaded", () => {
     // Apply the existing bubble behaviour
     if (!studyNagBubbleEnabled) {
 
-      clearStudyMoveMarker();
+      clearStudyMoveMarker(true);
 
     } else if (studyCurrentNode) {
 
@@ -163687,67 +164002,228 @@ if (localStorage.getItem(DEFAULT_VERSION_KEY) !== "1") {
     return null;
   }
 
-  // ---------- exact Lichess-style Study classifier ----------
-  // The engine score records are White POV. The FEN turn selects the mover POV.
-  // Study grades only comparable source pairs and does not guess from shallow
-  // or mixed-source evaluations.
-  function classifyStudy(before, after, beforeFen, afterFen, uci) {
-    if (!before || !after || !before.rows || !after.rows || !before.rows.length || !after.rows.length) return undefined;
+// =====================================================
+// STUDY CLASSIFIER
+// Existing Lichess-style negative judgements
+// + Olympus Good and Brilliant extensions
+// =====================================================
 
-    const mover = String(beforeFen || "").split(" ")[1] === "b" ? "b" : "w";
-    const sign = mover === "w" ? 1 : -1;
-    const prev = before.rows[0], next = after.rows[0];
-    const bestUci = String(prev.uci || "").trim().split(/\s+/)[0];
-    const isBest = !!bestUci && bestUci === uci;
-    const advice = judgeStudy(prev, next, sign);
-    if (!advice.usable) return undefined;
+// Tunable thresholds for "Good" (win-chance scale is -1..+1)
+const GOOD_MIN_GAP        = 0.16;  // best vs 2nd-best must differ by at least this (~10% win prob)
+const GOOD_MIN_GAP_THIRD  = 0.12;  // 3rd-best (if present) must also be clearly worse than best
+const GOOD_MAX_WIN_BEFORE = 0.80;  // already crushing -> not an "only move"
+const GOOD_MIN_WIN_BEFORE = -0.60; // already lost -> not a meaningful "only move"
+const GOOD_MAX_DROP_AFTER = 0.05;  // played move must hold the evaluation
 
-    let key = advice.j === "inaccuracy" ? "dubious" : advice.j;
-    const loss = advice.loss;
+function classifyStudy(before, after, beforeFen, afterFen, uci) {
 
-    // Retain Olympus's existing Brilliant sacrifice heuristic, but only when
-    // both positions have comparable CP scores and the move is essentially best.
-    if (!key && advice.cpBased && loss < 0.03 && (isBest || loss < 0.015)) {
-      try {
-        const bb = parseBoard(beforeFen), ab = parseBoard(afterFen);
-        const from = sqIdx(uci.slice(0, 2)), to = sqIdx(uci.slice(2, 4));
-        const moving = bb[from], captured = bb[to];
-        if (moving && moving.t !== "k") {
-          const risk = materialAtRisk(ab, to, mover);
-          const capVal = captured ? PV[captured.t] : 0;
-          const promoGain = uci.length > 4 ? (PV[uci[4]] || 0) - PV.p : 0;
-          const netLoss = risk - capVal - promoGain;
-          const winAfter = 50 + 50 * studyWinChancesForScore(next, sign);
-          const winBefore = 50 + 50 * studyWinChancesForScore(prev, sign);
-          const mateAfter = isNum(next.mate) && next.mate * sign > 0;
-          const mateBefore = isNum(prev.mate) && prev.mate * sign > 0;
-          if (netLoss >= 250 && (winAfter >= 55 || mateAfter) &&
-              (winBefore < 90 || mateAfter) && !(mateBefore && !mateAfter)) key = "brilliant";
+  if (
+    !before ||
+    !after ||
+    !before.rows ||
+    !after.rows ||
+    !before.rows.length ||
+    !after.rows.length ||
+    !uci
+  ) return undefined;
+
+  const mover =
+    String(beforeFen || "").split(" ")[1] === "b" ? "b" : "w";
+
+  const sign = mover === "w" ? 1 : -1;
+
+  const prev = before.rows[0];
+  const next = after.rows[0];
+
+  const playedUci =
+    String(uci).trim().split(/\s+/)[0];
+
+  const bestUci =
+    String(prev.uci || "").trim().split(/\s+/)[0];
+
+  const hasBestMove = !!bestUci;
+  const isBest = hasBestMove && bestUci === playedUci;
+
+  // Engine ranking: 0 = best, 1 = second-best, 2 = third-best.
+  const moveRank = before.rows.findIndex(row =>
+    String(row && row.uci || "").trim().split(/\s+/)[0] === playedUci
+  );
+
+  const inTopThree = moveRank >= 0 && moveRank < 3;
+
+  // Existing Lichess-style judgement — unchanged.
+  const advice = judgeStudy(prev, next, sign);
+
+  if (!advice.usable) return undefined;
+
+  let key =
+    advice.j === "inaccuracy" ? "dubious" : advice.j;
+
+  // Existing mover-perspective loss calculation — unchanged.
+  const loss = isBest
+    ? 0
+    : (
+        isNum(advice.loss)
+          ? Math.max(0, advice.loss)
+          : null
+      );
+
+
+  // =====================================================
+  // BRILLIANT — RELAXED SACRIFICE RECOGNITION
+  // =====================================================
+
+  const mateAfterForMover =
+    isNum(next.mate) && next.mate * sign > 0;
+
+  if (
+    !key &&
+    hasBestMove &&
+    inTopThree &&
+    (advice.cpBased || mateAfterForMover) &&
+    (
+      isBest ||
+      (loss !== null && loss <= 0.08) ||
+      mateAfterForMover
+    )
+  ) {
+
+    try {
+
+      const bb = parseBoard(beforeFen);
+      const ab = parseBoard(afterFen);
+
+      const from = sqIdx(playedUci.slice(0, 2));
+      const to = sqIdx(playedUci.slice(2, 4));
+
+      const moving = bb[from];
+      const captured = bb[to];
+
+      if (moving && moving.t !== "k") {
+
+        const risk =
+          materialAtRisk(ab, to, mover);
+
+        const capVal =
+          captured ? PV[captured.t] : 0;
+
+        const promoGain =
+          playedUci.length > 4
+            ? (PV[playedUci[4]] || 0) - PV.p
+            : 0;
+
+        const netLoss =
+          risk - capVal - promoGain;
+
+        const winAfter =
+          50 + 50 * studyWinChancesForScore(next, sign);
+
+        const winBefore =
+          50 + 50 * studyWinChancesForScore(prev, sign);
+
+        const mateAfter =
+          mateAfterForMover;
+
+        const mateBefore =
+          isNum(prev.mate) && prev.mate * sign > 0;
+
+        // Sound piece sacrifice with sufficient compensation.
+        if (
+          netLoss >= 250 &&
+          (winAfter >= 48 || mateAfter) &&
+          (winBefore < 97 || mateAfter) &&
+          !(mateBefore && !mateAfter)
+        ) {
+
+          key = "brilliant";
+
         }
-      } catch (e) {}
-    }
 
-    // Good is intentionally not a Study auto-annotation category. The caller
-    // also suppresses it defensively to preserve the current Study policy.
-    if (!key && isBest && before.rows.length > 1) {
-      const alt = before.rows[1];
-      if (alt && (isNum(alt.cp) || isNum(alt.mate))) {
-        const gap = studyWinChancesForScore(prev, sign) - studyWinChancesForScore(alt, sign);
-        if (gap >= 0.12) key = "good";
       }
-    }
 
-    return {
-      key: key || null,
-      loss: advice.loss,
-      beforeScore: prev,
-      afterScore: next,
-      source: before.src || "local",
-      beforeDepth: before.depth || 0,
-      afterDepth: after.depth || 0
-    };
+    } catch (e) {}
+
   }
 
+
+  // =====================================================
+  // GOOD — GENUINE "ONLY MOVE" (best move, alternatives clearly worse)
+  // =====================================================
+
+  if (
+    !key &&
+    isBest &&
+    hasBestMove &&
+    before.rows.length > 1
+  ) {
+
+    const second = before.rows[1];
+    const third  = before.rows[2];
+
+    const hasScore = r => r && (isNum(r.cp) || isNum(r.mate));
+
+    if (hasScore(second)) {
+
+      const wcBest   = studyWinChancesForScore(prev, sign);
+      const wcSecond = studyWinChancesForScore(second, sign);
+      const wcThird  = hasScore(third)
+        ? studyWinChancesForScore(third, sign)
+        : null;
+      const wcAfter  = studyWinChancesForScore(next, sign);
+
+      const gap2 = wcBest - wcSecond;
+      const gap3 = wcThird === null ? Infinity : wcBest - wcThird;
+
+      // Played move must keep the evaluation (no drop after the move).
+      const holds = wcAfter >= wcBest - GOOD_MAX_DROP_AFTER;
+
+      // Position is still "live": neither already crushing nor already lost.
+      const liveEval =
+        wcBest <= GOOD_MAX_WIN_BEFORE &&
+        wcBest >= GOOD_MIN_WIN_BEFORE;
+
+      // Forced-mate only move: best mates, the alternative does not.
+      const mateOnlyMove =
+        isNum(prev.mate) && prev.mate * sign > 0 &&
+        !(isNum(second.mate) && second.mate * sign > 0);
+
+      // Alternatives are clearly worse (2nd and 3rd), i.e. a real only-move.
+      const onlyMove =
+        gap2 >= GOOD_MIN_GAP &&
+        gap3 >= GOOD_MIN_GAP_THIRD;
+
+      if (
+        holds &&
+        (
+          (advice.cpBased && liveEval && onlyMove) ||
+          mateOnlyMove
+        )
+      ) {
+
+        key = "good";
+
+      }
+
+    }
+
+  }
+
+
+  // =====================================================
+  // RETURN — EXISTING DATA STRUCTURE
+  // =====================================================
+
+  return {
+    key: key || null,
+    loss: loss,
+    beforeScore: prev,
+    afterScore: next,
+    source: before.src || "local",
+    beforeDepth: before.depth || 0,
+    afterDepth: after.depth || 0
+  };
+
+}
   // ---------- evaluations seen by the live engines ----------
   const seen = new Map();   // fenKey -> { depth, rows }
   const tried = new Set();
@@ -164337,7 +164813,7 @@ if (localStorage.getItem(DEFAULT_VERSION_KEY) !== "1") {
 
   function syncReviewDetails(node, judgement, actualUci, st) {
     const key = judgement && judgement.key;
-    const allowed = key === "dubious" || key === "mistake" || key === "blunder" || key === "brilliant";
+    const allowed = key === "good" || key === "dubious" || key === "mistake" || key === "blunder" || key === "brilliant";
     if (!allowed) {
       let changed = false;
       if (node.autoReviewComment) {
@@ -164353,6 +164829,7 @@ if (localStorage.getItem(DEFAULT_VERSION_KEY) !== "1") {
     }
 
     const labels = {
+      good: "Good move",
       dubious: "Inaccuracy",
       mistake: "Mistake",
       blunder: "Blunder",
@@ -164404,11 +164881,13 @@ if (localStorage.getItem(DEFAULT_VERSION_KEY) !== "1") {
       }
     }
 
-    let title = "Lichess-style engine judgement";
+    let title = (key === "good" || key === "brilliant")
+      ? "Chess.com-inspired classification"
+      : "Lichess-style engine judgement";
     if (typeof judgement.loss === "number") {
       const winPercentLoss = judgement.loss * 50;
       const accuracy = OlyAutoAnno.studyMoveAccuracy(judgement.loss);
-      title = "Winning-chance loss: " + winPercentLoss.toFixed(1) +
+      title += " · Winning-chance loss: " + winPercentLoss.toFixed(1) +
         " percentage points · Move accuracy: " + accuracy.toFixed(1) +
         "% · Source: " + judgement.source + " · Depth: " +
         judgement.beforeDepth + "/" + judgement.afterDepth;
@@ -164470,10 +164949,9 @@ if (localStorage.getItem(DEFAULT_VERSION_KEY) !== "1") {
     const judgement = OlyAutoAnno.classifyStudy(pair.before, pair.after, parentFen, fen, uci);
     if (judgement === undefined) return;
 
-    let key = judgement.key;
-    // Good-move annotations remain intentionally excluded from Study.
-    if (key === "good") key = null;
-    judgement.key = key;
+    // Good and Brilliant are now first-class Study auto-annotations. The
+    // classifier applies their thresholds; do not suppress either key here.
+    const key = judgement.key;
 
     if (!st) {
       st = { auto: null, locked: false, reviewVariationRoot: null, reviewVariationSignature: "" };
@@ -239623,7 +240101,10 @@ window.lpLiveAnnotationTargets = {};
 const LivePuzzle = (() => {
 // Clear only the Live Classroom board's persistent annotation marker and
 // cancel the shared reveal animation before the displayed move changes.
-function lpClearLiveAnnotationVisuals() {
+function lpClearLiveAnnotationVisuals(force = false) {
+  // A new displayed position always removes the previous bubble immediately.
+  // The timer controls visibility only while this position remains unchanged.
+  // Keep the force argument for compatibility with existing call sites.
   const liveBoard = document.getElementById("lpBoard");
 
   if (
@@ -239660,20 +240141,29 @@ function lpSetLiveAnnotationTarget({
     window.lpLiveCurrentTarget;
 
   const nextTargetId = targetId || null;
-  const targetChanged =
-    (previousTarget?.targetId || null) !== nextTargetId;
+  const sameDisplayedPosition = !!(
+    previousTarget &&
+    previousTarget.targetId === nextTargetId &&
+    (previousTarget.mode || "live") === mode &&
+    (previousTarget.moveIndex ?? null) === (moveIndex ?? null) &&
+    (previousTarget.from || null) === (from || null) &&
+    (previousTarget.to || null) === (to || null) &&
+    (previousTarget.fen || null) === (fen || null)
+  );
+  const positionChanged = !nextTargetId || !sameDisplayedPosition;
 
-  // A navigation change must clear the old bubble even if the new
-  // position is the starting/root position and has no move annotation.
-  if (targetChanged || !nextTargetId) {
-    lpClearLiveAnnotationVisuals();
+  // Manual moves, back/forward navigation, PGN/FEN loads and other target
+  // changes all clear the old bubble immediately, regardless of timer state.
+  // Repeated updates for the exact same position do not restart its timer.
+  if (positionChanged) {
+    lpClearLiveAnnotationVisuals(true);
   }
 
   if (
     isAdmin &&
     previousTarget &&
     previousTarget.targetId &&
-    previousTarget.targetId !== nextTargetId
+    positionChanged
   ) {
 
     // ------------------------------------------
@@ -239693,9 +240183,8 @@ function lpSetLiveAnnotationTarget({
 
 
     // ------------------------------------------
-    // Broadcast annotation removal
-    // through the SAME live annotation event
-    // used by the floating annotation modal.
+    // Broadcast the old-position removal through the existing live annotation
+    // event so every connected student clears the previous bubble immediately.
     // ------------------------------------------
 
     if (window.movesChannel) {
@@ -258747,9 +259236,17 @@ window.renderLiveMoveAnnotation = function(target) {
   const targetId =
     target.targetId;
 
+  const annotation =
+    window.lpLiveAnnotations[
+      targetId
+    ];
+
+  // A removed annotation must disappear immediately, even when timed fade
+  // is enabled. The timer applies only while the annotation remains current.
 
   // ==========================================
   // REMOVE EXISTING BUBBLE FOR THIS TARGET
+  // (normal mode, or replacing it with a new annotation)
   // ==========================================
 
   document
@@ -258768,17 +259265,6 @@ window.renderLiveMoveAnnotation = function(target) {
       }
 
     });
-
-
-  // ==========================================
-  // GET ANNOTATION
-  // ==========================================
-
-  const annotation =
-    window.lpLiveAnnotations[
-      targetId
-    ];
-
 
   // Nothing attached to this move.
   if (!annotation) {
@@ -258837,6 +259323,18 @@ window.renderLiveMoveAnnotation = function(target) {
 
   marker.dataset.targetId =
     targetId;
+
+  marker.dataset.annotation =
+    annotation;
+
+  // Monotonic per-target version prevents a stale fade callback from
+  // deleting a newer annotation that happens to use the same target/type.
+  window.lpLiveAnnotationFadeGeneration =
+    window.lpLiveAnnotationFadeGeneration || Object.create(null);
+  const fadeGeneration =
+    (Number(window.lpLiveAnnotationFadeGeneration[targetId]) || 0) + 1;
+  window.lpLiveAnnotationFadeGeneration[targetId] = fadeGeneration;
+  marker.dataset.fadeGeneration = String(fadeGeneration);
 
 
   marker.textContent =
@@ -258956,6 +259454,13 @@ window.renderLiveMoveAnnotation = function(target) {
     targetId
   );
 
+  if (window.OlympusAnnotationFade) {
+    window.OlympusAnnotationFade.schedule(
+      "live",
+      marker,
+      window.OlympusAnnotationFade.revealDurationMs()
+    );
+  }
 
 };
 
@@ -258977,15 +259482,19 @@ function reapplyAllLiveAnnotations() {
 
   // ==========================================
   // 🧹 CLEAR OLD LIVE ANNOTATION BUBBLES
+  // A board refresh/position change must not leave a marker from the prior
+  // position behind. The current target is re-rendered below if annotated.
   // ==========================================
 
-  document
-    .querySelectorAll(
-      ".lp-live-anno-marker, .olympus-anno-reveal"
-    )
-    .forEach(
-      el => el.remove()
-    );
+  const liveBoardForReapply = document.getElementById("lpBoard");
+  if (liveBoardForReapply) {
+    if (typeof window.cancelOlympusAnnotationReveal === "function") {
+      window.cancelOlympusAnnotationReveal(liveBoardForReapply);
+    }
+    liveBoardForReapply
+      .querySelectorAll(".lp-live-anno-marker, .olympus-anno-reveal")
+      .forEach(el => el.remove());
+  }
 
 
   // ==========================================
@@ -259435,6 +259944,13 @@ function refreshLivePuzzleFilterUI() {
 function lpClearAdminLiveAnnotationFromBoardClick(boardEl) {
 
   if (!isAdmin || !boardEl) return;
+
+  // A plain board click is not itself a position change. Keep the bubble
+  // under its selected timer; an actual move changes the target and clears it.
+  if (
+    window.OlympusAnnotationFade &&
+    window.OlympusAnnotationFade.isEnabled("live")
+  ) return;
 
   const visibleMarker = boardEl.querySelector(
     ".lp-live-anno-marker[data-target-id], .olympus-anno-reveal[data-target-id]"
@@ -266237,6 +266753,17 @@ if (movesChannel) {
       return;
     }
 
+    // Admin's Live annotation fade preference is shared with connected students.
+    if (payload.event === "annotation_fade_settings") {
+      if (isAdmin) return;
+      const fadeData = payload.payload || {};
+      if (fadeData.roomCode && String(fadeData.roomCode) !== String(roomCode)) return;
+      if (window.OlympusAnnotationFade) {
+        window.OlympusAnnotationFade.applyRemote("live", fadeData);
+      }
+      return;
+    }
+
           // =================================================
       // 🏷️ LIVE MOVE ANNOTATION (isolated — reuses Study engine)
       // =================================================
@@ -266263,6 +266790,16 @@ if (
     return;
   }
 
+  // If a broadcast belongs to a different displayed move, clear any marker
+  // still attached to the previous position before processing the new target.
+  const receiverCurrentTargetId =
+    window.lpLiveCurrentTarget?.targetId || null;
+  if (receiverCurrentTargetId !== targetId) {
+    lpClearLiveAnnotationVisuals(true);
+  }
+
+  // Null updates remove the old target's bubble immediately on every client.
+  // Its scheduled fade callback is harmless because the marker is detached.
 
   // ==========================================
   // 🎯 STORE / REMOVE ANNOTATION
@@ -269019,7 +269556,11 @@ lpPieceFilterMode,
 
 lpLiveAnnotations,
 
-lpLiveLastMove
+lpLiveLastMove,
+
+annotationFadeSettings: window.OlympusAnnotationFade
+  ? window.OlympusAnnotationFade.get("live")
+  : { enabled: false, seconds: 5 }
 }
 
   });
@@ -269038,6 +269579,11 @@ if (
   if (isAdmin) return;
 
   const data = payload.payload;
+
+  // Restore the admin-selected Live annotation timeout before rebuilding bubbles.
+  if (window.OlympusAnnotationFade && data.annotationFadeSettings) {
+    window.OlympusAnnotationFade.applyRemote("live", data.annotationFadeSettings);
+  }
 
   // The admin's snapshot is authoritative: an empty/cancelled session must
   // never reconstruct a puzzle from the retained puzzle-library array.
