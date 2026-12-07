@@ -153347,7 +153347,6 @@ function importStudyMultiplePgn(raw) {
     return false;
   }
 
-
   // -----------------------------------------
   // MULTIPLE GAMES
   // -----------------------------------------
@@ -153360,66 +153359,83 @@ function importStudyMultiplePgn(raw) {
     studyState.chapterTrees = {};
   }
 
-
   games.forEach((pgn, gameIndex) => {
+
+    // ========================================
+    // 🏷️ EXTRACT PGN HEADERS
+    // ========================================
+
+    const chapterMatch =
+      pgn.match(/\[ChapterName\s+"([^"]+)"\]/i);
+
+    const eventMatch =
+      pgn.match(/\[Event\s+"([^"]+)"\]/i);
+
+    const whiteMatch =
+      pgn.match(/\[White\s+"([^"]+)"\]/i);
+
+    const blackMatch =
+      pgn.match(/\[Black\s+"([^"]+)"\]/i);
+
+    const resultMatch =
+      pgn.match(/\[Result\s+"(1-0|0-1|1\/2-1\/2|\*)"\]/i);
+
+    const gameResult =
+      resultMatch && resultMatch[1] !== "*"
+        ? resultMatch[1]
+        : "";
 
     // ========================================
     // 🏷️ GET CHAPTER TITLE
     // Priority:
-    // ChapterName → Event → White vs Black
+    // ChapterName → White vs Black + Result
+    // → Event → Chapter number
     // ========================================
-
-    const chapterMatch =
-      pgn.match(/\[ChapterName\s+"([^"]+)"\]/);
-
-    const eventMatch =
-      pgn.match(/\[Event\s+"([^"]+)"\]/);
-
-    const whiteMatch =
-      pgn.match(/\[White\s+"([^"]+)"\]/);
-
-    const blackMatch =
-      pgn.match(/\[Black\s+"([^"]+)"\]/);
-
 
     let title = "";
 
+    // 1️⃣ Explicit ChapterName
+    if (
+      chapterMatch?.[1]?.trim() &&
+      chapterMatch[1].trim() !== "?"
+    ) {
 
-    // 1️⃣ Olympus/Lichess chapter name
-    if (chapterMatch?.[1]) {
-
-      title = chapterMatch[1].trim();
+      title =
+  chapterMatch[1].trim() +
+  (gameResult ? ` • ${gameResult}` : "");
 
     }
 
-    // 2️⃣ Normal PGN Event
+    // 2️⃣ Player names + game result
     else if (
-      eventMatch?.[1] &&
-      eventMatch[1] !== "?"
+      whiteMatch?.[1]?.trim() &&
+      blackMatch?.[1]?.trim() &&
+      whiteMatch[1].trim() !== "?" &&
+      blackMatch[1].trim() !== "?"
+    ) {
+
+      title =
+        `${whiteMatch[1].trim()} vs ${blackMatch[1].trim()}` +
+        (gameResult ? ` • ${gameResult}` : "");
+
+    }
+
+    // 3️⃣ Event name fallback
+    else if (
+      eventMatch?.[1]?.trim() &&
+      eventMatch[1].trim() !== "?"
     ) {
 
       title = eventMatch[1].trim();
 
     }
 
-    // 3️⃣ White vs Black
-    else if (
-      whiteMatch?.[1] &&
-      blackMatch?.[1]
-    ) {
-
-      title =
-        `${whiteMatch[1].trim()} vs ${blackMatch[1].trim()}`;
-
-    }
-
-    // 4️⃣ Fallback
+    // 4️⃣ Final fallback
     else {
 
       title = `Chapter ${studyState.chapters.length + 1}`;
 
     }
-
 
     // ========================================
     // 📘 CREATE CHAPTER
@@ -153432,9 +153448,8 @@ function importStudyMultiplePgn(raw) {
       pgn: pgn.trim()
     });
 
-
     // ========================================
-    // 🌳 BUILD THIS CHAPTER TREE NOW
+    // 🌳 BUILD THIS CHAPTER TREE
     // ========================================
 
     const fen = extractFenFromPgn(pgn);
@@ -153444,7 +153459,6 @@ function importStudyMultiplePgn(raw) {
     studyState.chapterTrees[newIndex] =
       studyMoveTreeRoot;
 
-
     console.log(
       `📚 Imported chapter ${gameIndex + 1}:`,
       title
@@ -153452,24 +153466,22 @@ function importStudyMultiplePgn(raw) {
 
   });
 
-
   // ========================================
   // 🔄 REFRESH CHAPTER LIST
   // ========================================
 
   renderStudyChapters();
 
-
   console.log(
     `✅ ${games.length} PGN games imported as chapters`
   );
-
 
   // TRUE = multi-game import was handled here
   return true;
 }
 // ========================================
 // 📥 STUDY PGN IMPORT — PASTE / FILE DROP
+// Updates chapter title from PGN headers.
 // ========================================
 function importStudyPgn(raw) {
 
@@ -153479,43 +153491,169 @@ function importStudyPgn(raw) {
 
   const cleanPgn = raw.trim();
 
-  // 🔥 Extract FEN if exists
-  const fenMatch = cleanPgn.match(/\[FEN\s+"([^"]+)"\]/);
+  // ========================================
+  // 🏷️ EXTRACT PGN HEADERS
+  // ========================================
+
+  const chapterMatch =
+    cleanPgn.match(/\[ChapterName\s+"([^"]+)"\]/i);
+
+  const eventMatch =
+    cleanPgn.match(/\[Event\s+"([^"]+)"\]/i);
+
+  const whiteMatch =
+    cleanPgn.match(/\[White\s+"([^"]+)"\]/i);
+
+  const blackMatch =
+    cleanPgn.match(/\[Black\s+"([^"]+)"\]/i);
+
+  const resultMatch =
+    cleanPgn.match(/\[Result\s+"(1-0|0-1|1\/2-1\/2|\*)"\]/i);
+
+  const gameResult =
+    resultMatch && resultMatch[1] !== "*"
+      ? resultMatch[1]
+      : "";
+
+  let importedTitle = ch.title;
+
+  // ========================================
+  // 🏷️ EXTRACT CHAPTER TITLE
+  // Priority: ChapterName → Players + Result → Event
+  // ========================================
+
+  // 1. Explicit ChapterName (preserved unchanged)
+  if (
+    chapterMatch &&
+    chapterMatch[1].trim() &&
+    chapterMatch[1].trim() !== "?"
+  ) {
+
+    importedTitle =
+  chapterMatch[1].trim() +
+  (gameResult ? ` • ${gameResult}` : "");
+
+  }
+
+  // 2. Player names + game result
+  else if (
+    whiteMatch &&
+    blackMatch &&
+    whiteMatch[1].trim() &&
+    blackMatch[1].trim() &&
+    whiteMatch[1].trim() !== "?" &&
+    blackMatch[1].trim() !== "?"
+  ) {
+
+    importedTitle =
+      `${whiteMatch[1].trim()} vs ${blackMatch[1].trim()}` +
+      (gameResult ? ` • ${gameResult}` : "");
+
+  }
+
+  // 3. Event name — fallback
+  else if (
+    eventMatch &&
+    eventMatch[1].trim() &&
+    eventMatch[1].trim() !== "?"
+  ) {
+
+    importedTitle = eventMatch[1].trim();
+
+  }
+
+  // ========================================
+  // 📝 UPDATE EXISTING CHAPTER TITLE
+  // ========================================
+
+  ch.title = importedTitle;
+
+  studyState.chapters[idx].title =
+    importedTitle;
+
+  div.textContent =
+    `${idx + 1}. ${importedTitle}`;
+
+  // Update current chapter selection.
+  studyState.currentChapterIndex = idx;
+
+  // Update Study heading immediately.
+  const studyTitleElement =
+    document.getElementById("studyTitle");
+
+  if (studyTitleElement) {
+
+    studyTitleElement.textContent =
+      `${currentStudyTitle} • ${studyState.chapters.length} Chapters • ${importedTitle}`;
+
+  }
+
+  // ========================================
+  // 🔥 EXTRACT FEN IF EXISTS
+  // ========================================
+
+  const fenMatch =
+    cleanPgn.match(/\[FEN\s+"([^"]+)"\]/i);
+
   const fen = fenMatch ? fenMatch[1] : null;
 
   if (!studyState.chapterTrees) {
     studyState.chapterTrees = {};
   }
 
-  // 🔥 Build full tree from PGN
+  // ========================================
+  // 🌳 BUILD FULL TREE FROM PGN
+  // ========================================
+
   buildStudyTreeFromPgn(cleanPgn, fen);
 
-  // 🔥 Store tree in memory
-  studyState.chapterTrees[idx] = studyMoveTreeRoot;
+  // Store tree in memory.
+  studyState.chapterTrees[idx] =
+    studyMoveTreeRoot;
 
-  studyMoveTreeRoot = studyState.chapterTrees[idx];
-  studyCurrentNode = studyMoveTreeRoot;
+  studyMoveTreeRoot =
+    studyState.chapterTrees[idx];
 
-  // 🔥 Load correct start position
+  studyCurrentNode =
+    studyMoveTreeRoot;
+
+  // ========================================
+  // ♟️ LOAD CORRECT START POSITION
+  // ========================================
+
   if (fen) {
     studyChess.load(fen);
   } else {
     studyChess.reset();
   }
 
-  studyBoard.position(studyChess.fen(), false);
+  studyBoard.position(
+    studyChess.fen(),
+    false
+  );
 
-  // 🧠 ENGINE HOOK
+  // ========================================
+  // 🧠 EXISTING ENGINE HOOK
+  // ========================================
+
   if (studyEngineEnabled) {
     analyzeStudyPosition();
   }
 
-  // 🔥 Save raw PGN to chapter
-  studyState.chapters[idx].pgn = cleanPgn;
+  // ========================================
+  // 💾 SAVE RAW PGN
+  // ========================================
+
+  studyState.chapters[idx].pgn =
+    cleanPgn;
 
   renderStudyNotationTree();
 
-  console.log("📥 PGN imported into chapter:", ch.title);
+  console.log(
+    "📥 PGN imported into chapter:",
+    importedTitle
+  );
+
 }
 
 // =====================================================
