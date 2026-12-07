@@ -55404,31 +55404,59 @@ data-role="admin-only">
     margin-top:10px;
   ">
 
-    <div style="position:relative;">
+    <!-- =====================================================
+         ISOLATED 70/30 LIBRARY PICKER ROW
+         Existing puzzle search/select IDs remain unchanged.
+         ===================================================== -->
+    <div id="lpLibrarySplitLayout">
 
-      <input 
-        id="lpSearchInput" 
-        placeholder="🔍 Search puzzles..." 
-        style="margin-bottom:8px; width:100%;"
-      />
+      <div id="lpPuzzleLibraryColumn">
+        <div style="position:relative;">
 
-      <div id="lpSearchResults" style="
-        display:none;
-        position:absolute;
-        background:#1c2035;
-        border:1px solid rgba(255,255,255,0.1);
-        border-radius:8px;
-        width:100%;
-        max-height:200px;
-        overflow-y:auto;
-        z-index:999;
-      "></div>
+          <input
+            id="lpSearchInput"
+            placeholder="🔍 Search puzzles..."
+            style="margin-bottom:8px; width:100%;"
+          />
+
+          <div id="lpSearchResults" style="
+            display:none;
+            position:absolute;
+            background:#1c2035;
+            border:1px solid rgba(255,255,255,0.1);
+            border-radius:8px;
+            width:100%;
+            max-height:200px;
+            overflow-y:auto;
+            z-index:999;
+          "></div>
+
+        </div>
+
+        <select id="lpPuzzleSelect">
+          <option value="">-- Select Puzzle Library --</option>
+        </select>
+      </div>
+
+      <div id="lpClassGalleryControls" aria-label="Classroom image gallery" style="display:none;">
+        <div id="lpClassGallerySearchWrap">
+          <input
+            id="lpClassGallerySearchInput"
+            type="search"
+            autocomplete="off"
+            placeholder="🔍 Search images..."
+            aria-label="Search classroom gallery images"
+            aria-autocomplete="list"
+            aria-controls="lpClassGallerySuggestions"
+          />
+          <div id="lpClassGallerySuggestions" role="listbox" aria-label="Matching classroom images" style="display:none;"></div>
+        </div>
+        <select id="lpClassGallerySelect" aria-label="Select an image to present">
+          <option value="">-- Select Recent Image --</option>
+        </select>
+      </div>
 
     </div>
-
-    <select id="lpPuzzleSelect">
-      <option value="">-- Select Puzzle Library --</option>
-    </select>
 
     <button id="lpLoadPuzzlesBtn">📤 Load</button>
     <button id="lpOpenPgnChapterBrowserBtn" type="button" class="lp-pgn-chapter-reopen-btn">📚</button>
@@ -217104,6 +217132,27 @@ document.addEventListener("DOMContentLoaded", () => {
 /* GALLERY SYSTEM */
 /* ========================= */
 
+// A tiny signal only: the classroom clients fetch the gallery list once after
+// an actual upload/delete/visibility change. No timer or repeated polling.
+window.olympusBroadcastGalleryCatalogChange = function () {
+  if (window.olympusGalleryRole !== "admin") return;
+  const channel = window.movesChannel;
+  if (!channel) return;
+
+  try {
+    const result = channel.send({
+      type: "broadcast",
+      event: "class_gallery_catalog_refresh",
+      payload: { changedAt: Date.now() }
+    });
+    if (result && typeof result.catch === "function") {
+      result.catch(error => console.warn("Gallery refresh broadcast failed:", error));
+    }
+  } catch (error) {
+    console.warn("Gallery refresh broadcast failed:", error);
+  }
+};
+
 async function initGallery() {
 
   const uploadInput = document.getElementById("galleryUpload");
@@ -217127,6 +217176,9 @@ async function initGallery() {
       isAdmin = true;
     }
   }
+
+  // Read-only role hint used only by the classroom catalogue refresh bridge.
+  window.olympusGalleryRole = isAdmin ? "admin" : "student";
 
   // ❌ Hide upload for students
   if (!isAdmin) {
@@ -217176,6 +217228,7 @@ async function initGallery() {
 
       uploadInput.value = "";
       await loadGallery();
+      window.olympusBroadcastGalleryCatalogChange?.();
     });
   }
 
@@ -217210,12 +217263,19 @@ async function initGallery() {
         id: row.id,
         name: row.display_name,
         src: publicUrl.publicUrl,
-        is_visible: row.is_visible
+        is_visible: row.is_visible,
+        created_at: row.created_at || null
       };
     });
 
     renderGallery();
+
+    // Notify the classroom picker after the shared cache is fully updated.
+    window.dispatchEvent(new CustomEvent("olympus:gallery-updated"));
   }
+
+  // Reused by connected classroom clients after a catalogue-change signal.
+  window.olympusRefreshGalleryData = loadGallery;
 
   function renderGallery() {
 
@@ -217289,7 +217349,8 @@ window.softDelete = async function(id) {
     .update({ is_deleted: true })
     .eq("id", id);
 
-  initGallery();
+  await initGallery();
+  window.olympusBroadcastGalleryCatalogChange?.();
 };
 
 window.toggleVisibility = async function(id, currentState) {
@@ -217299,7 +217360,8 @@ window.toggleVisibility = async function(id, currentState) {
     .update({ is_visible: !currentState })
     .eq("id", id);
 
-  initGallery();
+  await initGallery();
+  window.olympusBroadcastGalleryCatalogChange?.();
 };
 
 /* ========================= */
@@ -251208,8 +251270,409 @@ let lpPuzzleSessionToken = 0;
 let lpCancelInProgress = false;
 let currentUserId = null;
 let currentUsername = "";
-let studentMoves = {}; 
-let movesChannel = null; 
+let studentMoves = {};
+let movesChannel = null;
+
+// =====================================================
+// 🖼️ LIVE CLASSROOM GALLERY PRESENTATION (isolated layer)
+// Uses the already-loaded galleryImages cache and this room's movesChannel.
+// Only compact image metadata is broadcast; image files stay in Supabase Storage.
+// =====================================================
+let lpClassGalleryChannelReady = false;
+let lpClassGalleryPresentationState = {
+  open: false,
+  roomCode: null,
+  imageId: null,
+  name: "",
+  src: "",
+  zoom: 1,
+  index: 0,
+  total: 0
+};
+
+function lpClassGalleryAvailableImages() {
+  if (!Array.isArray(galleryImages)) return [];
+  return galleryImages.filter(image =>
+    image &&
+    image.id != null &&
+    image.src &&
+    image.is_visible !== false
+  );
+}
+
+function lpRefreshClassGalleryPicker() {
+  const controls = document.getElementById("lpClassGalleryControls");
+  const search = document.getElementById("lpClassGallerySearchInput");
+  const select = document.getElementById("lpClassGallerySelect");
+  const suggestions = document.getElementById("lpClassGallerySuggestions");
+  if (!controls || !search || !select) return;
+
+  controls.style.display =
+    isAdmin && roomCode && movesChannel && lpClassGalleryChannelReady
+      ? "block"
+      : "none";
+
+  // Role is established when a classroom is joined, not necessarily at page load.
+  document.querySelectorAll("[data-lp-cgp-admin]").forEach(element => {
+    element.style.display = isAdmin
+      ? (element.id === "lpClassGalleryPresentationControls" ? "flex" : "inline-flex")
+      : "none";
+  });
+
+  const presentationOverlay = document.getElementById("lpClassGalleryPresentation");
+  if (presentationOverlay) {
+    presentationOverlay.classList.toggle("lp-cgp-admin", Boolean(isAdmin));
+  }
+
+  if (!isAdmin) return;
+
+  const term = String(search.value || "").trim().toLowerCase();
+  const previousValue = select.value;
+  const images = lpClassGalleryAvailableImages();
+  const filtered = term
+    ? images.filter(image => String(image.name || "").toLowerCase().includes(term))
+    : images;
+
+  // Keep the native dropdown complete and searchable, preserving newest-first order.
+  select.innerHTML = "";
+  const placeholder = document.createElement("option");
+  placeholder.value = "";
+  placeholder.textContent = filtered.length
+    ? "-- Select Recent Image --"
+    : (images.length ? "No matching images" : "No visible images yet");
+  select.appendChild(placeholder);
+
+  filtered.forEach(image => {
+    const option = document.createElement("option");
+    option.value = String(image.id);
+    option.textContent = String(image.name || "Untitled image");
+    select.appendChild(option);
+  });
+
+  if (previousValue && filtered.some(image => String(image.id) === previousValue)) {
+    select.value = previousValue;
+  }
+
+  // Instant in-memory suggestions appear as the teacher types; no network query.
+  if (suggestions) {
+    suggestions.innerHTML = "";
+    if (!term) {
+      suggestions.style.display = "none";
+      search.setAttribute("aria-expanded", "false");
+    } else if (!filtered.length) {
+      const empty = document.createElement("div");
+      empty.className = "lp-cgp-no-match";
+      empty.textContent = "No matching images";
+      suggestions.appendChild(empty);
+      suggestions.style.display = "block";
+      search.setAttribute("aria-expanded", "true");
+    } else {
+      filtered.slice(0, 12).forEach(image => {
+        const option = document.createElement("button");
+        option.type = "button";
+        option.setAttribute("role", "option");
+        option.textContent = String(image.name || "Untitled image");
+        option.title = String(image.name || "Untitled image");
+        option.addEventListener("mousedown", event => event.preventDefault());
+        option.addEventListener("click", () => {
+          search.value = String(image.name || "");
+          select.value = String(image.id);
+          suggestions.style.display = "none";
+          search.setAttribute("aria-expanded", "false");
+          lpPresentClassGalleryImage(image.id);
+        });
+        suggestions.appendChild(option);
+      });
+      suggestions.style.display = "block";
+      search.setAttribute("aria-expanded", "true");
+    }
+  }
+}
+
+function lpApplyClassGalleryPresentation(data = {}) {
+  const overlay = document.getElementById("lpClassGalleryPresentation");
+  const image = document.getElementById("lpClassGalleryPresentationImage");
+  const title = document.getElementById("lpClassGalleryPresentationTitle");
+  const status = document.getElementById("lpClassGalleryPresentationStatus");
+  const zoomLabel = document.getElementById("lpClassGalleryZoomLabel");
+  const previousBtn = document.getElementById("lpClassGalleryPrevBtn");
+  const nextBtn = document.getElementById("lpClassGalleryNextBtn");
+  if (!overlay || !image) return;
+
+  if (!data.open || !data.src) {
+    lpClassGalleryPresentationState = {
+      open: false,
+      roomCode: roomCode || null,
+      imageId: null,
+      name: "",
+      src: "",
+      zoom: 1,
+      index: 0,
+      total: 0
+    };
+    overlay.style.display = "none";
+    overlay.setAttribute("aria-hidden", "true");
+    image.removeAttribute("src");
+    image.style.transform = "scale(1)";
+    if (title) title.textContent = "Classroom Image";
+    if (status) status.textContent = "Live classroom presentation";
+    if (zoomLabel) zoomLabel.textContent = "100%";
+    return;
+  }
+
+  const zoom = Math.min(4, Math.max(1, Number(data.zoom) || 1));
+  lpClassGalleryPresentationState = {
+    open: true,
+    roomCode: data.roomCode || roomCode || null,
+    imageId: data.imageId == null ? null : String(data.imageId),
+    name: String(data.name || "Classroom image"),
+    src: String(data.src),
+    zoom,
+    index: Math.max(0, Number(data.index) || 0),
+    total: Math.max(0, Number(data.total) || 0)
+  };
+
+  overlay.style.display = "flex";
+  overlay.setAttribute("aria-hidden", "false");
+  if (image.getAttribute("src") !== lpClassGalleryPresentationState.src) {
+    image.src = lpClassGalleryPresentationState.src;
+  }
+  image.alt = lpClassGalleryPresentationState.name;
+  // Explicitly size the shared image to the presentation stage on every client.
+  image.style.display = "block";
+  image.style.width = "100%";
+  image.style.height = "100%";
+  image.style.maxWidth = "100%";
+  image.style.maxHeight = "100%";
+  image.style.objectFit = "contain";
+  image.style.objectPosition = "center center";
+  image.style.transform = `scale(${zoom})`;
+  if (title) title.textContent = lpClassGalleryPresentationState.name;
+  if (status) {
+    const count = lpClassGalleryPresentationState.total;
+    status.textContent = count > 1
+      ? `Image ${lpClassGalleryPresentationState.index + 1} of ${count}`
+      : "Live classroom presentation";
+  }
+  if (zoomLabel) zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
+  if (previousBtn) previousBtn.disabled = lpClassGalleryPresentationState.total < 2;
+  if (nextBtn) nextBtn.disabled = lpClassGalleryPresentationState.total < 2;
+}
+
+function lpBroadcastClassGalleryPresentation() {
+  if (!isAdmin || !roomCode || !movesChannel || !lpClassGalleryChannelReady) return;
+
+  const state = {
+    ...lpClassGalleryPresentationState,
+    roomCode: String(roomCode)
+  };
+
+  try {
+    const result = movesChannel.send({
+      type: "broadcast",
+      event: "class_gallery_presentation",
+      payload: state
+    });
+    if (result && typeof result.catch === "function") {
+      result.catch(error => console.warn("Class gallery presentation broadcast failed:", error));
+    }
+  } catch (error) {
+    console.warn("Class gallery presentation broadcast failed:", error);
+  }
+}
+
+function lpPresentClassGalleryImage(imageId) {
+  if (!isAdmin || !roomCode || !movesChannel || !lpClassGalleryChannelReady) return;
+
+  const images = lpClassGalleryAvailableImages();
+  const image = images.find(item => String(item.id) === String(imageId));
+  if (!image) {
+    showToast("That image is no longer available in the classroom gallery.");
+    lpRefreshClassGalleryPicker();
+    return;
+  }
+
+  const index = images.findIndex(item => String(item.id) === String(image.id));
+  lpApplyClassGalleryPresentation({
+    open: true,
+    roomCode: String(roomCode),
+    imageId: String(image.id),
+    name: image.name || "Classroom image",
+    src: image.src,
+    zoom: 1,
+    index,
+    total: images.length
+  });
+  lpBroadcastClassGalleryPresentation();
+}
+
+function lpStepClassGalleryImage(direction) {
+  if (!isAdmin || !lpClassGalleryPresentationState.open) return;
+  const images = lpClassGalleryAvailableImages();
+  if (images.length < 2) return;
+
+  let index = images.findIndex(item =>
+    String(item.id) === String(lpClassGalleryPresentationState.imageId)
+  );
+  if (index < 0) index = 0;
+  index = (index + direction + images.length) % images.length;
+  const image = images[index];
+
+  const picker = document.getElementById("lpClassGallerySelect");
+  if (picker && Array.from(picker.options).some(option => option.value === String(image.id))) {
+    picker.value = String(image.id);
+  }
+
+  lpApplyClassGalleryPresentation({
+    open: true,
+    roomCode: String(roomCode),
+    imageId: String(image.id),
+    name: image.name || "Classroom image",
+    src: image.src,
+    zoom: 1,
+    index,
+    total: images.length
+  });
+  lpBroadcastClassGalleryPresentation();
+}
+
+function lpAdjustClassGalleryZoom(delta) {
+  if (!isAdmin || !lpClassGalleryPresentationState.open) return;
+  const current = Number(lpClassGalleryPresentationState.zoom) || 1;
+  const zoom = Math.min(4, Math.max(1, Math.round((current + delta) * 100) / 100));
+  lpClassGalleryPresentationState.zoom = zoom;
+  lpApplyClassGalleryPresentation(lpClassGalleryPresentationState);
+  lpBroadcastClassGalleryPresentation();
+}
+
+function lpCloseClassGalleryPresentation() {
+  if (!isAdmin) return;
+  lpApplyClassGalleryPresentation({ open: false, roomCode: roomCode || null });
+  lpBroadcastClassGalleryPresentation();
+}
+
+function lpHandleClassGalleryUpdated() {
+  lpRefreshClassGalleryPicker();
+  if (!lpClassGalleryPresentationState.open) return;
+
+  const images = lpClassGalleryAvailableImages();
+  const currentIndex = images.findIndex(image =>
+    String(image.id) === String(lpClassGalleryPresentationState.imageId)
+  );
+  if (currentIndex < 0) {
+    if (isAdmin) lpCloseClassGalleryPresentation();
+    else lpApplyClassGalleryPresentation({ open: false, roomCode: roomCode || null });
+    return;
+  }
+
+  const currentImage = images[currentIndex];
+  lpApplyClassGalleryPresentation({
+    ...lpClassGalleryPresentationState,
+    name: currentImage.name || lpClassGalleryPresentationState.name,
+    src: currentImage.src || lpClassGalleryPresentationState.src,
+    index: currentIndex,
+    total: images.length
+  });
+  if (isAdmin) lpBroadcastClassGalleryPresentation();
+}
+
+function lpInitClassGalleryControls() {
+  // Move the fullscreen presentation out of classroom/grid containers.
+  // This prevents transformed or narrow ancestors from shrinking it on student screens.
+  const presentationOverlay = document.getElementById("lpClassGalleryPresentation");
+  if (presentationOverlay && presentationOverlay.parentElement !== document.body) {
+    document.body.appendChild(presentationOverlay);
+  }
+
+  const search = document.getElementById("lpClassGallerySearchInput");
+  const select = document.getElementById("lpClassGallerySelect");
+  const previousBtn = document.getElementById("lpClassGalleryPrevBtn");
+  const nextBtn = document.getElementById("lpClassGalleryNextBtn");
+  const closeBtn = document.getElementById("lpClassGalleryCloseBtn");
+  const zoomInBtn = document.getElementById("lpClassGalleryZoomInBtn");
+  const zoomOutBtn = document.getElementById("lpClassGalleryZoomOutBtn");
+  const zoomResetBtn = document.getElementById("lpClassGalleryZoomResetBtn");
+  if (!search || !select) return;
+
+  if (search.dataset.lpBound !== "1") {
+    search.dataset.lpBound = "1";
+    search.addEventListener("input", lpRefreshClassGalleryPicker);
+    search.addEventListener("focus", () => {
+      if (search.value.trim()) lpRefreshClassGalleryPicker();
+    });
+    search.addEventListener("keydown", event => {
+      if (event.key === "Escape") {
+        const suggestions = document.getElementById("lpClassGallerySuggestions");
+        if (suggestions) suggestions.style.display = "none";
+        search.setAttribute("aria-expanded", "false");
+      } else if (event.key === "Enter") {
+        const firstSuggestion = document.querySelector("#lpClassGallerySuggestions button[role='option']");
+        if (firstSuggestion) {
+          event.preventDefault();
+          firstSuggestion.click();
+        }
+      }
+    });
+    document.addEventListener("pointerdown", event => {
+      const wrap = document.getElementById("lpClassGallerySearchWrap");
+      const suggestions = document.getElementById("lpClassGallerySuggestions");
+      if (wrap && suggestions && !wrap.contains(event.target)) {
+        suggestions.style.display = "none";
+        search.setAttribute("aria-expanded", "false");
+      }
+    });
+    select.addEventListener("change", () => {
+      if (select.value) lpPresentClassGalleryImage(select.value);
+    });
+    previousBtn?.addEventListener("click", () => lpStepClassGalleryImage(-1));
+    nextBtn?.addEventListener("click", () => lpStepClassGalleryImage(1));
+    closeBtn?.addEventListener("click", lpCloseClassGalleryPresentation);
+    zoomInBtn?.addEventListener("click", () => lpAdjustClassGalleryZoom(0.2));
+    zoomOutBtn?.addEventListener("click", () => lpAdjustClassGalleryZoom(-0.2));
+    zoomResetBtn?.addEventListener("click", () => {
+      if (!isAdmin || !lpClassGalleryPresentationState.open) return;
+      lpClassGalleryPresentationState.zoom = 1;
+      lpApplyClassGalleryPresentation(lpClassGalleryPresentationState);
+      lpBroadcastClassGalleryPresentation();
+    });
+
+    document.addEventListener("keydown", event => {
+      if (!lpClassGalleryPresentationState.open || !isAdmin) return;
+      if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        lpStepClassGalleryImage(-1);
+      } else if (event.key === "ArrowRight") {
+        event.preventDefault();
+        lpStepClassGalleryImage(1);
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        lpCloseClassGalleryPresentation();
+      } else if (event.key === "+" || event.key === "=") {
+        event.preventDefault();
+        lpAdjustClassGalleryZoom(0.2);
+      } else if (event.key === "-") {
+        event.preventDefault();
+        lpAdjustClassGalleryZoom(-0.2);
+      }
+    });
+
+    window.addEventListener("olympus:gallery-updated", lpHandleClassGalleryUpdated);
+  }
+
+  document.querySelectorAll("[data-lp-cgp-admin]").forEach(element => {
+    element.style.display = isAdmin
+      ? (element.id === "lpClassGalleryPresentationControls" ? "flex" : "inline-flex")
+      : "none";
+  });
+  lpRefreshClassGalleryPicker();
+}
+
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", lpInitClassGalleryControls, { once: true });
+} else {
+  lpInitClassGalleryControls();
+}
+
 // =====================================================
 // 📝 WHITEBOARD STATE
 // =====================================================
@@ -264241,10 +264704,38 @@ await loadStudents();
 if (movesChannel) {
   supabase.removeChannel(movesChannel);
 }
+  lpClassGalleryChannelReady = false;
   window.movesChannel = movesChannel = supabase.channel("lp-moves-" + roomCode)
     .on("broadcast", { event: "*" }, async (payload) => {
      // 🔥 EXITED = IGNORE EVERYTHING
     if (lpExitedRoom) return;
+
+    // =====================================================
+    // 🖼️ LIVE CLASSROOM GALLERY — same room broadcast channel
+    // =====================================================
+    if (payload.event === "class_gallery_presentation") {
+      const presentation = payload.payload || {};
+      if (presentation.roomCode && String(presentation.roomCode) !== String(roomCode)) return;
+      lpApplyClassGalleryPresentation(presentation);
+      return;
+    }
+
+    if (payload.event === "class_gallery_sync_request") {
+      if (isAdmin) lpBroadcastClassGalleryPresentation();
+      return;
+    }
+
+    if (payload.event === "class_gallery_catalog_refresh") {
+      // Refresh only after an actual gallery edit signal. No polling is used.
+      if (!isAdmin && typeof window.olympusRefreshGalleryData === "function") {
+        try {
+          await window.olympusRefreshGalleryData();
+        } catch (error) {
+          console.warn("Class gallery refresh failed:", error);
+        }
+      }
+      return;
+    }
 
     // ✖ ADMIN CANCELLED THE CURRENT PUZZLE/RACE — apply on every connected client.
     if (payload.event === "puzzle_cancelled") {
@@ -268157,7 +268648,37 @@ if (
       }
 
     })
-    .subscribe();
+    .subscribe((status) => {
+      if (status !== "SUBSCRIBED" || lpExitedRoom || !roomCode) return;
+
+      lpClassGalleryChannelReady = true;
+      lpRefreshClassGalleryPicker();
+
+      // Refresh the gallery catalogue once when a room connection is established.
+      // Students then request the current slide so reconnecting clients catch up.
+      const refreshPromise =
+        typeof window.olympusRefreshGalleryData === "function"
+          ? window.olympusRefreshGalleryData()
+          : Promise.resolve();
+
+      Promise.resolve(refreshPromise)
+        .catch(error => console.warn("Initial classroom gallery refresh failed:", error))
+        .finally(() => {
+          if (lpExitedRoom || !movesChannel || !roomCode) return;
+          if (isAdmin) {
+            lpBroadcastClassGalleryPresentation();
+          } else {
+            movesChannel.send({
+              type: "broadcast",
+              event: "class_gallery_sync_request",
+              payload: {
+                roomCode: String(roomCode),
+                userId: currentUserId || null
+              }
+            });
+          }
+        });
+    });
 
   // 🟢🔴 PRESENCE — start the right side, clearing any previous interval
   clearInterval(lpPresenceHeartbeat);
@@ -268438,6 +268959,13 @@ async function generateCode() {
   // ================= EXIT CLASSROOM =================
 async function exitLiveClassroom() {
 
+  // Close the isolated gallery layer locally on every client leaving the room.
+  if (isAdmin && roomCode && movesChannel && lpClassGalleryChannelReady && lpClassGalleryPresentationState.open) {
+    lpCloseClassGalleryPresentation();
+  }
+  lpApplyClassGalleryPresentation({ open: false, roomCode: roomCode || null });
+  lpClassGalleryChannelReady = false;
+
   // End Class / exit always cancels the spectator view before board teardown.
   lpExitStudentBoardView(false);
   lpStudentBoardStates = Object.create(null);
@@ -268511,6 +269039,8 @@ updateBoardCoordinates();
   lpUpdateCancelPuzzleButton();
 
   isAdmin = false;
+  lpClassGalleryChannelReady = false;
+  lpRefreshClassGalleryPicker();
   lpAdminStudentBoardView = { active: false, selectedUserId: null, cycleIndex: -1, snapshot: null };
 
   currentIndex = 0;
@@ -288807,6 +289337,352 @@ state.dom.notationWrap.classList.toggle(
   </div>
 
 </div>
+
+<!-- =========================================================
+     LIVE CLASSROOM — SHARED GALLERY PRESENTATION
+     Separate from the personal Gallery Viewer. The teacher's
+     slide/zoom/close actions are broadcast to all room clients.
+     ========================================================= -->
+<div id="lpClassGalleryPresentation" role="dialog" aria-modal="true" aria-hidden="true" aria-label="Live classroom image presentation">
+  <div class="lp-cgp-shell">
+    <div class="lp-cgp-header">
+      <div class="lp-cgp-title-wrap">
+        <span class="lp-cgp-live-dot"></span>
+        <span id="lpClassGalleryPresentationTitle">Classroom Image</span>
+      </div>
+      <button id="lpClassGalleryCloseBtn" type="button" data-lp-cgp-admin style="display:none;" aria-label="Close presentation">✕ Close</button>
+    </div>
+
+    <div class="lp-cgp-view-row">
+      <button id="lpClassGalleryPrevBtn" class="lp-cgp-nav" type="button" data-lp-cgp-admin style="display:none;" aria-label="Previous image">❮</button>
+      <div class="lp-cgp-image-stage">
+        <img id="lpClassGalleryPresentationImage" alt="Shared classroom diagram" draggable="false">
+      </div>
+      <button id="lpClassGalleryNextBtn" class="lp-cgp-nav" type="button" data-lp-cgp-admin style="display:none;" aria-label="Next image">❯</button>
+    </div>
+
+    <div class="lp-cgp-footer">
+      <span id="lpClassGalleryPresentationStatus">Live classroom presentation</span>
+      <div id="lpClassGalleryPresentationControls" data-lp-cgp-admin style="display:none;">
+        <button id="lpClassGalleryZoomOutBtn" type="button" aria-label="Zoom out">−</button>
+        <span id="lpClassGalleryZoomLabel">100%</span>
+        <button id="lpClassGalleryZoomInBtn" type="button" aria-label="Zoom in">＋</button>
+        <button id="lpClassGalleryZoomResetBtn" type="button" aria-label="Reset zoom">↺</button>
+      </div>
+      <span class="lp-cgp-student-note">👁 Shared live with the class</span>
+    </div>
+  </div>
+</div>
+
+<style id="lpClassGalleryScopedStyles">
+  /* All styles below are isolated to the Live Classroom gallery feature. */
+  #lpLibrarySplitLayout {
+    display: grid;
+    grid-template-columns: minmax(0, 7fr) minmax(0, 3fr);
+    gap: 10px;
+    width: 100%;
+    align-items: start;
+    margin: 0 0 10px;
+  }
+  #lpPuzzleLibraryColumn,
+  #lpClassGalleryControls {
+    min-width: 0;
+    width: 100%;
+  }
+  #lpPuzzleLibraryColumn #lpSearchInput,
+  #lpPuzzleLibraryColumn #lpPuzzleSelect,
+  #lpClassGalleryControls #lpClassGallerySearchInput,
+  #lpClassGalleryControls #lpClassGallerySelect {
+    display: block;
+    width: 100% !important;
+    min-width: 0;
+    height: 36px !important;
+    min-height: 36px !important;
+    max-height: 36px !important;
+    padding: 7px 10px !important;
+    margin: 0 0 8px !important;
+    box-sizing: border-box !important;
+    border-radius: 8px !important;
+    font-size: 12px !important;
+    line-height: 20px !important;
+  }
+  #lpClassGalleryControls {
+    display: block;
+    padding: 0 !important;
+    border: 0 !important;
+    border-radius: 0 !important;
+    background: transparent !important;
+    box-shadow: none !important;
+  }
+  #lpClassGallerySearchWrap {
+    position: relative;
+    width: 100%;
+    min-width: 0;
+  }
+  #lpClassGalleryControls #lpClassGallerySearchInput {
+    margin-bottom: 8px !important;
+  }
+  #lpClassGalleryControls #lpClassGallerySelect {
+    margin-bottom: 8px !important;
+  }
+  #lpClassGallerySuggestions {
+    position: absolute;
+    top: calc(100% - 8px);
+    left: 0;
+    right: 0;
+    z-index: 2147482000;
+    max-height: min(240px, 42vh);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 4px;
+    border: 1px solid rgba(255,215,0,.28);
+    border-radius: 8px;
+    background: #171b31;
+    box-shadow: 0 12px 30px rgba(0,0,0,.48);
+  }
+  #lpClassGallerySuggestions button {
+    display: block;
+    width: 100%;
+    min-height: 32px;
+    padding: 7px 9px;
+    margin: 0;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    color: #f7f8ff;
+    text-align: left;
+    font: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  #lpClassGallerySuggestions button:hover,
+  #lpClassGallerySuggestions button:focus-visible {
+    outline: none;
+    background: rgba(255,215,0,.15);
+    color: #ffe36b;
+  }
+  #lpClassGallerySuggestions .lp-cgp-no-match {
+    padding: 8px 9px;
+    color: rgba(235,240,255,.7);
+    font-size: 12px;
+  }
+
+  /* Full-viewport presentation is portalled directly under body at runtime,
+     so transformed/overflow-hidden classroom panels cannot constrain students. */
+  #lpClassGalleryPresentation {
+    display: none;
+    position: fixed !important;
+    inset: 0 !important;
+    left: 0 !important;
+    top: 0 !important;
+    right: 0 !important;
+    bottom: 0 !important;
+    width: 100vw !important;
+    height: 100vh !important;
+    height: 100dvh !important;
+    max-width: none !important;
+    max-height: none !important;
+    z-index: 2147483000 !important;
+    align-items: center;
+    justify-content: center;
+    padding: clamp(10px, 2.4vw, 30px);
+    overflow: hidden;
+    isolation: isolate;
+    transform: none !important;
+    background: rgba(3,6,15,.96);
+    -webkit-backdrop-filter: blur(10px);
+    backdrop-filter: blur(10px);
+    box-sizing: border-box;
+  }
+  #lpClassGalleryPresentation .lp-cgp-shell {
+    width: min(1500px, calc(100vw - 48px));
+    height: min(96vh, 1100px);
+    height: min(96dvh, 1100px);
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    color: #f8fafc;
+    font-family: inherit;
+    box-sizing: border-box;
+  }
+  #lpClassGalleryPresentation .lp-cgp-header,
+  #lpClassGalleryPresentation .lp-cgp-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex: 0 0 auto;
+    min-width: 0;
+  }
+  #lpClassGalleryPresentation .lp-cgp-header {
+    min-height: 42px;
+    padding: 4px 8px 10px;
+    border-bottom: 1px solid rgba(255,215,0,.25);
+  }
+  #lpClassGalleryPresentation .lp-cgp-title-wrap {
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 800;
+    font-size: clamp(14px, 2vw, 21px);
+  }
+  #lpClassGalleryPresentationTitle {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  #lpClassGalleryPresentation .lp-cgp-live-dot {
+    width: 9px;
+    height: 9px;
+    flex: 0 0 9px;
+    border-radius: 50%;
+    background: #32e88a;
+    box-shadow: 0 0 12px rgba(50,232,138,.8);
+  }
+  #lpClassGalleryPresentation button {
+    border: 1px solid rgba(255,255,255,.15);
+    border-radius: 9px;
+    background: rgba(29,39,67,.94);
+    color: #fff;
+    font: inherit;
+    font-weight: 800;
+    cursor: pointer;
+    transition: background .14s ease, transform .14s ease;
+  }
+  #lpClassGalleryPresentation button:hover:not(:disabled) {
+    background: rgba(53,69,111,.98);
+    transform: translateY(-1px);
+  }
+  #lpClassGalleryPresentation button:disabled {
+    opacity: .35;
+    cursor: not-allowed;
+  }
+  #lpClassGalleryCloseBtn {
+    padding: 8px 12px;
+    background: rgba(177,35,54,.94) !important;
+    border-color: rgba(255,110,125,.55) !important;
+    white-space: nowrap;
+  }
+  #lpClassGalleryPresentation .lp-cgp-view-row {
+    display: grid;
+    grid-template-columns: 48px minmax(0,1fr) 48px;
+    gap: 12px;
+    align-items: center;
+    flex: 1 1 0;
+    width: 100%;
+    min-width: 0;
+    min-height: 0;
+  }
+  /* Student navigation buttons are hidden, so let the image stage span the row. */
+  #lpClassGalleryPresentation:not(.lp-cgp-admin) .lp-cgp-view-row {
+    grid-template-columns: minmax(0,1fr);
+  }
+  #lpClassGalleryPresentation .lp-cgp-image-stage {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    height: 100%;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+    border-radius: 12px;
+    background: rgba(255,255,255,.025);
+    border: 1px solid rgba(255,255,255,.07);
+    box-sizing: border-box;
+  }
+  #lpClassGalleryPresentationImage {
+    display: block !important;
+    width: 100% !important;
+    height: 100% !important;
+    max-width: 100% !important;
+    max-height: 100% !important;
+    object-fit: contain !important;
+    object-position: center center !important;
+    margin: auto !important;
+    transform: scale(1);
+    transform-origin: center center;
+    transition: transform .12s ease-out;
+    user-select: none;
+    -webkit-user-drag: none;
+    pointer-events: none;
+  }
+  #lpClassGalleryPresentation .lp-cgp-nav {
+    width: 44px;
+    height: 58px;
+    font-size: 22px;
+    background: rgba(255,215,0,.13);
+    border-color: rgba(255,215,0,.3);
+    color: #ffe36b;
+  }
+  #lpClassGalleryPresentation .lp-cgp-footer {
+    min-height: 42px;
+    padding: 8px 10px;
+    border-top: 1px solid rgba(255,255,255,.09);
+    color: rgba(235,240,255,.8);
+    font-size: 12px;
+  }
+  #lpClassGalleryPresentationControls {
+    display: none;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+  }
+  #lpClassGalleryPresentationControls button {
+    width: 36px;
+    height: 34px;
+    font-size: 18px;
+  }
+  #lpClassGalleryZoomLabel {
+    min-width: 48px;
+    text-align: center;
+    color: #ffe36b;
+    font-weight: 800;
+    font-variant-numeric: tabular-nums;
+  }
+  #lpClassGalleryPresentation .lp-cgp-student-note {
+    color: rgba(190,205,230,.62);
+    white-space: nowrap;
+  }
+  @media (max-width: 760px) {
+    #lpLibrarySplitLayout {
+      grid-template-columns: minmax(0,1fr);
+      gap: 6px;
+    }
+    #lpClassGalleryPresentation {
+      padding: 8px;
+    }
+    #lpClassGalleryPresentation .lp-cgp-shell {
+      width: 100%;
+      height: 98vh;
+      height: 98dvh;
+      gap: 7px;
+    }
+    #lpClassGalleryPresentation .lp-cgp-view-row {
+      grid-template-columns: 34px minmax(0,1fr) 34px;
+      gap: 5px;
+    }
+    #lpClassGalleryPresentation .lp-cgp-nav {
+      width: 32px;
+      height: 48px;
+      font-size: 17px;
+    }
+    #lpClassGalleryPresentation .lp-cgp-footer {
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 8px 14px;
+      font-size: 11px;
+    }
+  }
+</style>
 
 <!-- ============================= -->
 <!-- ADMIN VISUAL REACTION PANEL -->
