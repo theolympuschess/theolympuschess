@@ -55531,41 +55531,28 @@ data-role="admin-only">
   style="width:120px;"
 >
 
-<button
-id="lpAskQuizBtn"
-class="lp-admin-btn"
->
-
-🧩 Ask Quiz
-
-</button>
-
-
-
-<button
-  id="lpAskVisionBtn"
-  type="button"
-  data-role="admin-only"
-  class="lp-admin-btn"
->
-  ✨ Ask Vision
-</button>
-
-<button
-  id="lpAskSafeBtn"
-  type="button"
-  data-role="admin-only"
->
-  🛡️ Ask Safe
-</button>
-
-<button
-  id="lpAskSquareBtn"
-  type="button"
-  data-role="admin-only"
->
-  🎯 Ask Square
-</button>
+<div id="lpAskSquareUploadRow" aria-label="Classroom question and image controls">
+  <button id="lpAskQuizBtn" class="lp-admin-btn" type="button">🧩 Ask Quiz</button>
+  <button id="lpAskVisionBtn" type="button" data-role="admin-only" class="lp-admin-btn">✨ Ask Vision</button>
+  <button id="lpAskSafeBtn" type="button" data-role="admin-only">🛡️ Ask Safe</button>
+  <button id="lpAskSquareBtn" type="button" data-role="admin-only">🎯 Ask Square</button>
+  <button
+    id="lpClassGalleryUploadBtn"
+    type="button"
+    data-role="admin-only"
+    title="Upload and immediately present one temporary image to this classroom"
+    aria-label="Upload classroom image"
+    disabled
+  >📤 Upload</button>
+  <input
+    id="lpClassGalleryUploadInput"
+    type="file"
+    accept="image/*"
+    hidden
+    tabindex="-1"
+    aria-label="Choose an image to present to the classroom"
+  />
+</div>
 
 
 
@@ -152214,8 +152201,25 @@ const gameResult = resultMatch
   ? resultMatch[1]
   : null;
 
+// ⭐ ADD RESULT ONLY ONCE
 if (gameResult && gameResult !== "*") {
-  chapterTitle += ` • ${gameResult}`;
+
+  // Remove any previously appended result.
+  chapterTitle = String(chapterTitle || "").trim();
+
+  const resultSuffix =
+    /\s*[•·]\s*(1-0|0-1|1\/2-1\/2)\s*$/i;
+
+  while (resultSuffix.test(chapterTitle)) {
+    chapterTitle = chapterTitle
+      .replace(resultSuffix, "")
+      .trim();
+  }
+
+  // Append the actual PGN result exactly once.
+  chapterTitle =
+    `${chapterTitle} • ${gameResult}`;
+
 }
 
   // ⭐ BOT REVIEW OVERRIDE
@@ -152506,20 +152510,90 @@ window.saveCurrentChapterToSupabase = async function() {
       tree = studyMoveTreeRoot;
     }
 
-    const chapterMoves = buildPGNFromTree(tree);
+// ============================================
+// ♟️ PRESERVE ORIGINAL PLAYER & RATING DATA
+// ============================================
 
-    let fenHeader = "";
+const chapterMoves = buildPGNFromTree(tree);
+
+// Original imported PGN headers.
+const sourcePgn = String(ch.pgn || "");
+
+// Read existing PGN headers.
+function readStudyHeader(tag) {
+
+  const match = sourcePgn.match(
+    new RegExp("\\[" + tag + "\\s+\"([^\"]*)\"\\]", "i")
+  );
+
+  return match ? match[1].trim() : "";
+}
+
+// Standardize header values.
+function createStudyHeader(tag, value) {
+
+  const cleanValue = String(value || "")
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, '\\"')
+    .replace(/[\r\n]/g, " ")
+    .trim();
+
+  if (!cleanValue || cleanValue === "?") {
+    return "";
+  }
+
+  return `[${tag} "${cleanValue}"]`;
+}
+
+// Player details.
+const whiteName = readStudyHeader("White");
+const blackName = readStudyHeader("Black");
+
+// Ratings.
+const whiteRating =
+  readStudyHeader("WhiteElo") ||
+  readStudyHeader("WhiteRating");
+
+const blackRating =
+  readStudyHeader("BlackElo") ||
+  readStudyHeader("BlackRating");
+
+// Game result.
+const savedResult = readStudyHeader("Result");
+
+// Build preserved headers.
+const preservedPlayerHeaders = [
+
+  createStudyHeader("White", whiteName),
+
+  createStudyHeader("Black", blackName),
+
+  createStudyHeader("WhiteElo", whiteRating),
+
+  createStudyHeader("BlackElo", blackRating),
+
+  createStudyHeader("Result", savedResult)
+
+].filter(Boolean).join("\n");
+
+// ============================================
+// ♟️ PRESERVE CUSTOM STARTING POSITION
+// ============================================
+
+let fenHeader = "";
 
 if (tree.fen && tree.fen !== new Chess().fen()) {
+
   fenHeader =
 `[FEN "${tree.fen}"]
 [SetUp "1"]
 `;
-}
 
+}
     combinedPgn +=
 `[Event "Study: ${safeStudyTitle}"]
 [ChapterName "${ch.title}"]
+${preservedPlayerHeaders}
 [Source "Olympus Study"]
 [Variant "From Position"]
 ${fenHeader}
@@ -153047,7 +153121,117 @@ if (token.startsWith("$")) {
 
 
 
+// =====================================================
+// ♟️ STUDY CHAPTER — PGN PLAYER & RATING EXTRACTOR
+// Reads ratings directly from PGN headers.
+// Supports standard Elo tags and Rating aliases.
+// =====================================================
 
+function updateStudyChapterLabel(element, chapter, index) {
+
+  if (!element || !chapter) return;
+
+  const pgn = String(chapter.pgn || "");
+
+  // Read an individual PGN header.
+  function getTag(tag) {
+
+    const match = pgn.match(
+      new RegExp("\\[" + tag + "\\s+\"([^\"]*)\"\\]", "i")
+    );
+
+    return match ? match[1].trim() : "";
+  }
+
+  // Ignore missing or unrated values.
+  function cleanRating(value) {
+
+    const rating = String(value || "").trim();
+
+    if (
+      !rating ||
+      /^(?:\?|0|-|na|n\/a|unknown)$/i.test(rating)
+    ) {
+      return "";
+    }
+
+    return rating;
+  }
+
+  // Player names.
+  const white = getTag("White");
+  const black = getTag("Black");
+
+  // Official PGN Elo headers.
+  const whiteElo = cleanRating(
+    getTag("WhiteElo") || getTag("WhiteRating")
+  );
+
+  const blackElo = cleanRating(
+    getTag("BlackElo") || getTag("BlackRating")
+  );
+
+  // Clear previous rendering.
+  element.replaceChildren();
+
+  // =====================================
+  // CHAPTER TITLE
+  // =====================================
+
+  const titleLine = document.createElement("span");
+
+  titleLine.className = "study-chapter-title";
+
+  titleLine.textContent =
+    `${index + 1}. ${chapter.title || "Untitled Chapter"}`;
+
+  titleLine.style.display = "block";
+
+  element.appendChild(titleLine);
+
+  // =====================================
+  // PLAYER RATINGS
+  // =====================================
+
+  if (whiteElo || blackElo) {
+
+    const ratingLine = document.createElement("span");
+
+    ratingLine.className = "study-chapter-ratings";
+
+    const ratingParts = [];
+
+    if (whiteElo) {
+
+      ratingParts.push(
+        `♔ ${white || "White"}: ${whiteElo}`
+      );
+
+    }
+
+    if (blackElo) {
+
+      ratingParts.push(
+        `♚ ${black || "Black"}: ${blackElo}`
+      );
+
+    }
+
+    ratingLine.textContent = ratingParts.join("  •  ");
+
+    // Compact secondary information.
+    ratingLine.style.display = "block";
+    ratingLine.style.marginTop = "4px";
+    ratingLine.style.fontSize = "12px";
+    ratingLine.style.fontWeight = "500";
+    ratingLine.style.lineHeight = "1.5";
+    ratingLine.style.color = "#aeb4c7";
+    ratingLine.style.whiteSpace = "normal";
+
+    element.appendChild(ratingLine);
+  }
+
+}
 
 // ===============================
 // 📘 STUDY COMMENT MODAL ENGINE
@@ -153153,9 +153337,13 @@ const chapterWrapper = document.createElement("div");
 chapterWrapper.className = "study-chapter-wrapper";
 
 // 🔹 Title row
+// 🔹 Title row
 const div = document.createElement("div");
+
 div.className = "study-chapter";
-div.textContent = `${idx + 1}. ${ch.title}`;
+
+// ♟️ Render chapter title + player ratings.
+updateStudyChapterLabel(div, ch, idx);
 
 // 🖱 Right-click to rename chapter
 div.addEventListener("contextmenu", (e) => {
@@ -153702,10 +153890,21 @@ function importStudyPgn(raw) {
   // 💾 SAVE RAW PGN
   // ========================================
 
-  studyState.chapters[idx].pgn =
-    cleanPgn;
+// ========================================
+// 💾 SAVE RAW PGN
+// ========================================
 
-  renderStudyNotationTree();
+studyState.chapters[idx].pgn = cleanPgn;
+
+// ♟️ REFRESH CHAPTER TITLE + PLAYER RATINGS
+updateStudyChapterLabel(
+  div,
+  studyState.chapters[idx],
+  idx
+);
+
+// Existing notation rendering.
+renderStudyNotationTree();
 
   console.log(
     "📥 PGN imported into chapter:",
@@ -251387,6 +251586,9 @@ let movesChannel = null;
 // Only compact image metadata is broadcast; image files stay in Supabase Storage.
 // =====================================================
 let lpClassGalleryChannelReady = false;
+let lpClassGalleryTemporaryStoragePath = null;
+let lpClassGalleryPanDrag = null;
+let lpClassGalleryLastPanBroadcastAt = 0;
 let lpClassGalleryPresentationState = {
   open: false,
   roomCode: null,
@@ -251394,6 +251596,9 @@ let lpClassGalleryPresentationState = {
   name: "",
   src: "",
   zoom: 1,
+  panX: 0,
+  panY: 0,
+  temporary: false,
   index: 0,
   total: 0
 };
@@ -251407,6 +251612,77 @@ function lpClassGalleryAvailableImages() {
     image.src
   );
 }
+
+function lpClassGalleryPanLimit(zoom, axis) {
+  const stage = document.querySelector("#lpClassGalleryPresentation .lp-cgp-image-stage");
+  const image = document.getElementById("lpClassGalleryPresentationImage");
+  const stageWidth = stage?.clientWidth || 0;
+  const stageHeight = stage?.clientHeight || 0;
+  const imageWidth = image?.naturalWidth || 0;
+  const imageHeight = image?.naturalHeight || 0;
+  const scale = Math.max(1, Number(zoom) || 1);
+
+  if (!stageWidth || !stageHeight || !imageWidth || !imageHeight) {
+    return Math.max(0, (scale - 1) / 2);
+  }
+
+  // Clamp to the actual image bounds, not the empty letterbox area.
+  const fitScale = Math.min(stageWidth / imageWidth, stageHeight / imageHeight);
+  const renderedSize = axis === "x" ? imageWidth * fitScale : imageHeight * fitScale;
+  const viewportSize = axis === "x" ? stageWidth : stageHeight;
+  // Store offsets as a fraction of the stage dimension so each client can
+  // render the same relative pan using its own responsive stage size.
+  return Math.max(0, (renderedSize * scale - viewportSize) / 2 / viewportSize);
+}
+
+function lpClassGalleryClampPan(value, zoom, axis) {
+  if ((Number(zoom) || 1) <= 1) return 0;
+  // Pan state is normalized to the available travel range, so every client
+  // sees the same relative image region even when stage sizes differ.
+  return Math.max(-1, Math.min(1, Number(value) || 0));
+}
+
+function lpApplyClassGalleryPanTransform() {
+  const overlay = document.getElementById("lpClassGalleryPresentation");
+  const image = document.getElementById("lpClassGalleryPresentationImage");
+  const stage = overlay?.querySelector(".lp-cgp-image-stage");
+  const zoom = Number(lpClassGalleryPresentationState.zoom) || 1;
+  if (image) {
+    const stageWidth = stage?.clientWidth || 0;
+    const stageHeight = stage?.clientHeight || 0;
+    const maxPanX = lpClassGalleryPanLimit(zoom, "x") * stageWidth;
+    const maxPanY = lpClassGalleryPanLimit(zoom, "y") * stageHeight;
+    const panXPx = (lpClassGalleryPresentationState.panX || 0) * maxPanX;
+    const panYPx = (lpClassGalleryPresentationState.panY || 0) * maxPanY;
+    image.style.transform = `translate3d(${panXPx}px, ${panYPx}px, 0) scale(${zoom})`;
+  }
+  if (stage) {
+    stage.classList.toggle("lp-cgp-can-pan", Boolean(isAdmin && lpClassGalleryPresentationState.open && zoom > 1));
+    stage.classList.toggle("lp-cgp-dragging", Boolean(lpClassGalleryPanDrag));
+  }
+  const zoomLabel = document.getElementById("lpClassGalleryZoomLabel");
+  if (zoomLabel) zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
+}
+
+function lpScheduleClassGalleryTemporaryCleanup(path) {
+  if (!path || !supabase?.storage) return;
+  // Give connected clients time to finish loading the outgoing image URL.
+  window.setTimeout(async () => {
+    try {
+      const { error } = await supabase.storage.from("gallery").remove([path]);
+      if (error) console.warn("Temporary classroom image cleanup failed:", error);
+    } catch (error) {
+      console.warn("Temporary classroom image cleanup failed:", error);
+    }
+  }, 15000);
+}
+
+function lpReleaseClassGalleryTemporaryImage() {
+  const oldPath = lpClassGalleryTemporaryStoragePath;
+  lpClassGalleryTemporaryStoragePath = null;
+  if (oldPath) lpScheduleClassGalleryTemporaryCleanup(oldPath);
+}
+
 function lpRefreshClassGalleryPicker() {
   const controls = document.getElementById("lpClassGalleryControls");
   const search = document.getElementById("lpClassGallerySearchInput");
@@ -251414,10 +251690,10 @@ function lpRefreshClassGalleryPicker() {
   const suggestions = document.getElementById("lpClassGallerySuggestions");
   if (!controls || !search || !select) return;
 
-  controls.style.display =
-    isAdmin && roomCode && movesChannel && lpClassGalleryChannelReady
-      ? "block"
-      : "none";
+  const classroomReady = Boolean(isAdmin && roomCode && movesChannel && lpClassGalleryChannelReady);
+  controls.style.display = classroomReady ? "block" : "none";
+  const uploadButton = document.getElementById("lpClassGalleryUploadBtn");
+  if (uploadButton) uploadButton.disabled = !classroomReady;
 
   // Role is established when a classroom is joined, not necessarily at page load.
   document.querySelectorAll("[data-lp-cgp-admin]").forEach(element => {
@@ -251514,9 +251790,13 @@ function lpApplyClassGalleryPresentation(data = {}) {
       name: "",
       src: "",
       zoom: 1,
+      panX: 0,
+      panY: 0,
+      temporary: false,
       index: 0,
       total: 0
     };
+    lpClassGalleryPanDrag = null;
     overlay.style.display = "none";
     overlay.setAttribute("aria-hidden", "true");
     image.removeAttribute("src");
@@ -251528,6 +251808,8 @@ function lpApplyClassGalleryPresentation(data = {}) {
   }
 
   const zoom = Math.min(4, Math.max(1, Number(data.zoom) || 1));
+  const panX = zoom > 1 ? lpClassGalleryClampPan(data.panX, zoom, "x") : 0;
+  const panY = zoom > 1 ? lpClassGalleryClampPan(data.panY, zoom, "y") : 0;
   lpClassGalleryPresentationState = {
     open: true,
     roomCode: data.roomCode || roomCode || null,
@@ -251535,6 +251817,9 @@ function lpApplyClassGalleryPresentation(data = {}) {
     name: String(data.name || "Classroom image"),
     src: String(data.src),
     zoom,
+    panX,
+    panY,
+    temporary: Boolean(data.temporary),
     index: Math.max(0, Number(data.index) || 0),
     total: Math.max(0, Number(data.total) || 0)
   };
@@ -251553,7 +251838,7 @@ function lpApplyClassGalleryPresentation(data = {}) {
   image.style.maxHeight = "100%";
   image.style.objectFit = "contain";
   image.style.objectPosition = "center center";
-  image.style.transform = `scale(${zoom})`;
+  lpApplyClassGalleryPanTransform();
   if (title) title.textContent = lpClassGalleryPresentationState.name;
   if (status) {
     const count = lpClassGalleryPresentationState.total;
@@ -251588,6 +251873,188 @@ function lpBroadcastClassGalleryPresentation() {
   }
 }
 
+// =====================================================
+// 🖼️ LIVE CLASSROOM — RELIABLE PAN POSITION BROADCAST
+// Uses the SAME movesChannel, but a lightweight event.
+// Serializes sends so the latest drag position is not lost.
+// =====================================================
+
+let lpClassGalleryPanBroadcastInFlight = false;
+let lpClassGalleryPanBroadcastPending = false;
+
+async function lpBroadcastClassGalleryPan() {
+
+  if (
+    !isAdmin ||
+    !roomCode ||
+    !movesChannel ||
+    !lpClassGalleryChannelReady ||
+    !lpClassGalleryPresentationState.open
+  ) return;
+
+  // Preserve the latest position if another send is running.
+  if (lpClassGalleryPanBroadcastInFlight) {
+    lpClassGalleryPanBroadcastPending = true;
+    return;
+  }
+
+  lpClassGalleryPanBroadcastInFlight = true;
+
+  try {
+
+    do {
+
+      lpClassGalleryPanBroadcastPending = false;
+
+      const channel = movesChannel;
+
+      const panPayload = {
+        roomCode: String(roomCode),
+
+        imageId: lpClassGalleryPresentationState.imageId == null
+          ? null
+          : String(lpClassGalleryPresentationState.imageId),
+
+        zoom: Number(lpClassGalleryPresentationState.zoom) || 1,
+
+        panX: Number(lpClassGalleryPresentationState.panX) || 0,
+
+        panY: Number(lpClassGalleryPresentationState.panY) || 0
+      };
+
+      if (!channel) break;
+
+      const status = await channel.send({
+        type: "broadcast",
+        event: "class_gallery_pan",
+        payload: panPayload
+      });
+
+      if (status !== "ok") {
+        console.warn(
+          "Classroom pan broadcast status:",
+          status
+        );
+      }
+
+    } while (
+      lpClassGalleryPanBroadcastPending &&
+      isAdmin &&
+      roomCode &&
+      movesChannel &&
+      lpClassGalleryChannelReady &&
+      lpClassGalleryPresentationState.open
+    );
+
+  } catch (error) {
+
+    console.warn(
+      "Classroom pan synchronization failed:",
+      error
+    );
+
+  } finally {
+
+    lpClassGalleryPanBroadcastInFlight = false;
+
+  }
+
+}
+
+async function lpUploadClassGalleryTemporaryImage(file) {
+  if (!isAdmin || !roomCode || !movesChannel || !lpClassGalleryChannelReady) {
+    showToast("Join an active classroom before uploading an image.");
+    return;
+  }
+  if (!file || !String(file.type || "").startsWith("image/")) {
+    showToast("Please choose a valid image file.");
+    return;
+  }
+  if (file.size > 20 * 1024 * 1024) {
+    showToast("Please choose an image smaller than 20 MB for faster classroom sharing.");
+    return;
+  }
+
+  const uploadButton = document.getElementById("lpClassGalleryUploadBtn");
+  const uploadInput = document.getElementById("lpClassGalleryUploadInput");
+  const originalLabel = uploadButton?.textContent || "📤 Upload";
+  const uploadRoomCode = String(roomCode);
+  const extensionMatch = String(file.name || "").match(/\.([a-z0-9]{1,8})$/i);
+  const extension = (extensionMatch && extensionMatch[1]) || String(file.type.split("/")[1] || "png").replace(/[^a-z0-9]/gi, "");
+  const safeRoomCode = uploadRoomCode.replace(/[^a-z0-9_-]/gi, "_").slice(0, 36);
+  const storagePath = `liveclassroom_${safeRoomCode}_temp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${extension || "png"}`;
+  const storage = supabase.storage.from("gallery");
+
+  if (uploadButton) {
+    uploadButton.disabled = true;
+    uploadButton.textContent = "⏳ Uploading";
+  }
+
+  try {
+    const { error: uploadError } = await storage.upload(storagePath, file, {
+      cacheControl: "60",
+      upsert: false,
+      contentType: file.type || "application/octet-stream"
+    });
+    if (uploadError) throw uploadError;
+
+    // Discard an upload that completed after the teacher left or changed rooms.
+    if (!isAdmin || !roomCode || String(roomCode) !== uploadRoomCode || !movesChannel || !lpClassGalleryChannelReady) {
+      await storage.remove([storagePath]);
+      return;
+    }
+
+    const { data: publicUrlData } = storage.getPublicUrl(storagePath);
+    const publicUrl = publicUrlData?.publicUrl;
+    if (!publicUrl) {
+      await storage.remove([storagePath]);
+      throw new Error("The uploaded image URL could not be created.");
+    }
+
+    const previousTemporaryPath = lpClassGalleryTemporaryStoragePath;
+    lpClassGalleryTemporaryStoragePath = storagePath;
+    const displayName = String(file.name || "Classroom image").replace(/\.[^.]+$/, "") || "Classroom image";
+
+    // This image is deliberately NOT inserted into gallery_images.
+    // Only its public Storage URL is sent through the existing room channel.
+    lpApplyClassGalleryPresentation({
+      open: true,
+      roomCode: uploadRoomCode,
+      imageId: `temporary-${Date.now()}`,
+      name: displayName,
+      src: publicUrl,
+      zoom: 1,
+      panX: 0,
+      panY: 0,
+      temporary: true,
+      index: 0,
+      total: 1
+    });
+    lpBroadcastClassGalleryPresentation();
+
+    const select = document.getElementById("lpClassGallerySelect");
+    if (select) select.value = "";
+    const suggestions = document.getElementById("lpClassGallerySuggestions");
+    if (suggestions) suggestions.style.display = "none";
+    const search = document.getElementById("lpClassGallerySearchInput");
+    if (search) search.setAttribute("aria-expanded", "false");
+
+    if (previousTemporaryPath && previousTemporaryPath !== storagePath) {
+      lpScheduleClassGalleryTemporaryCleanup(previousTemporaryPath);
+    }
+    showToast("Image uploaded and shared with the class.");
+  } catch (error) {
+    console.error("Temporary classroom image upload failed:", error);
+    showToast(error?.message || "Could not upload the classroom image.");
+  } finally {
+    if (uploadButton) {
+      uploadButton.disabled = !(isAdmin && roomCode && movesChannel && lpClassGalleryChannelReady);
+      uploadButton.textContent = originalLabel;
+    }
+    if (uploadInput) uploadInput.value = "";
+  }
+}
+
 function lpPresentClassGalleryImage(imageId) {
   if (!isAdmin || !roomCode || !movesChannel || !lpClassGalleryChannelReady) return;
 
@@ -251600,6 +252067,7 @@ function lpPresentClassGalleryImage(imageId) {
   }
 
   const index = images.findIndex(item => String(item.id) === String(image.id));
+  lpReleaseClassGalleryTemporaryImage();
   lpApplyClassGalleryPresentation({
     open: true,
     roomCode: String(roomCode),
@@ -251607,6 +252075,9 @@ function lpPresentClassGalleryImage(imageId) {
     name: image.name || "Classroom image",
     src: image.src,
     zoom: 1,
+    panX: 0,
+    panY: 0,
+    temporary: false,
     index,
     total: images.length
   });
@@ -251630,6 +252101,7 @@ function lpStepClassGalleryImage(direction) {
     picker.value = String(image.id);
   }
 
+  lpReleaseClassGalleryTemporaryImage();
   lpApplyClassGalleryPresentation({
     open: true,
     roomCode: String(roomCode),
@@ -251637,6 +252109,9 @@ function lpStepClassGalleryImage(direction) {
     name: image.name || "Classroom image",
     src: image.src,
     zoom: 1,
+    panX: 0,
+    panY: 0,
+    temporary: false,
     index,
     total: images.length
   });
@@ -251648,6 +252123,12 @@ function lpAdjustClassGalleryZoom(delta) {
   const current = Number(lpClassGalleryPresentationState.zoom) || 1;
   const zoom = Math.min(4, Math.max(1, Math.round((current + delta) * 100) / 100));
   lpClassGalleryPresentationState.zoom = zoom;
+  lpClassGalleryPresentationState.panX = zoom === 1
+    ? 0
+    : lpClassGalleryClampPan(lpClassGalleryPresentationState.panX, zoom, "x");
+  lpClassGalleryPresentationState.panY = zoom === 1
+    ? 0
+    : lpClassGalleryClampPan(lpClassGalleryPresentationState.panY, zoom, "y");
   lpApplyClassGalleryPresentation(lpClassGalleryPresentationState);
   lpBroadcastClassGalleryPresentation();
 }
@@ -251656,12 +252137,13 @@ function lpCloseClassGalleryPresentation() {
   if (!isAdmin) return;
   lpApplyClassGalleryPresentation({ open: false, roomCode: roomCode || null });
   lpBroadcastClassGalleryPresentation();
+  lpReleaseClassGalleryTemporaryImage();
 }
 
 function lpHandleClassGalleryUpdated() {
   lpRefreshClassGalleryPicker();
 
-  if (!lpClassGalleryPresentationState.open) return;
+  if (!lpClassGalleryPresentationState.open || lpClassGalleryPresentationState.temporary) return;
 
   // IMPORTANT:
   // Students must keep displaying the image shared by the admin,
@@ -251710,9 +252192,113 @@ function lpInitClassGalleryControls() {
   const zoomInBtn = document.getElementById("lpClassGalleryZoomInBtn");
   const zoomOutBtn = document.getElementById("lpClassGalleryZoomOutBtn");
   const zoomResetBtn = document.getElementById("lpClassGalleryZoomResetBtn");
+  const uploadButton = document.getElementById("lpClassGalleryUploadBtn");
+  const uploadInput = document.getElementById("lpClassGalleryUploadInput");
+  const imageStage = presentationOverlay?.querySelector(".lp-cgp-image-stage");
   if (!search || !select) return;
 
-  if (search.dataset.lpBound !== "1") {
+  if (presentationOverlay && presentationOverlay.dataset.lpPanResizeBound !== "1") {
+    presentationOverlay.dataset.lpPanResizeBound = "1";
+    window.addEventListener("resize", lpApplyClassGalleryPanTransform, { passive: true });
+  }
+
+  if (uploadButton && uploadInput && uploadButton.dataset.lpBound !== "1") {
+    uploadButton.dataset.lpBound = "1";
+    uploadButton.addEventListener("click", () => {
+      if (!isAdmin || !roomCode || !movesChannel || !lpClassGalleryChannelReady) {
+        showToast("Join an active classroom before uploading an image.");
+        return;
+      }
+      uploadInput.click();
+    });
+    uploadInput.addEventListener("change", async () => {
+      const file = uploadInput.files?.[0];
+      if (file) await lpUploadClassGalleryTemporaryImage(file);
+    });
+  }
+
+  const presentationImage = document.getElementById("lpClassGalleryPresentationImage");
+  if (presentationImage && presentationImage.dataset.lpPanLoadBound !== "1") {
+    presentationImage.dataset.lpPanLoadBound = "1";
+    presentationImage.addEventListener("load", () => {
+      const zoom = Number(lpClassGalleryPresentationState.zoom) || 1;
+      lpClassGalleryPresentationState.panX = lpClassGalleryClampPan(lpClassGalleryPresentationState.panX, zoom, "x");
+      lpClassGalleryPresentationState.panY = lpClassGalleryClampPan(lpClassGalleryPresentationState.panY, zoom, "y");
+      lpApplyClassGalleryPanTransform();
+      if (isAdmin && lpClassGalleryPresentationState.open) lpBroadcastClassGalleryPresentation();
+    });
+  }
+
+  if (imageStage && imageStage.dataset.lpPanBound !== "1") {
+    imageStage.dataset.lpPanBound = "1";
+    imageStage.addEventListener("pointerdown", event => {
+      if (!isAdmin || !lpClassGalleryPresentationState.open || lpClassGalleryPresentationState.zoom <= 1 || event.button !== 0) return;
+      lpClassGalleryPanDrag = {
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+        startPanX: lpClassGalleryPresentationState.panX || 0,
+        startPanY: lpClassGalleryPresentationState.panY || 0
+      };
+      try { imageStage.setPointerCapture(event.pointerId); } catch (_) {}
+      lpApplyClassGalleryPanTransform();
+      event.preventDefault();
+    });
+
+    imageStage.addEventListener("pointermove", event => {
+      const drag = lpClassGalleryPanDrag;
+      if (!drag || drag.pointerId !== event.pointerId || !isAdmin) return;
+      const width = Math.max(1, imageStage.clientWidth);
+      const height = Math.max(1, imageStage.clientHeight);
+      const zoom = Number(lpClassGalleryPresentationState.zoom) || 1;
+      const maxPanX = lpClassGalleryPanLimit(zoom, "x") * width;
+      const maxPanY = lpClassGalleryPanLimit(zoom, "y") * height;
+      lpClassGalleryPresentationState.panX = maxPanX > 0
+        ? lpClassGalleryClampPan(drag.startPanX + ((event.clientX - drag.startX) / maxPanX), zoom, "x")
+        : 0;
+      lpClassGalleryPresentationState.panY = maxPanY > 0
+        ? lpClassGalleryClampPan(drag.startPanY + ((event.clientY - drag.startY) / maxPanY), zoom, "y")
+        : 0;
+      lpApplyClassGalleryPanTransform();
+
+// Send lightweight pan updates to students.
+// Maximum normal update frequency: approximately 20 times/second.
+
+const now = Date.now();
+
+if (now - lpClassGalleryLastPanBroadcastAt >= 50) {
+
+  lpClassGalleryLastPanBroadcastAt = now;
+
+  lpBroadcastClassGalleryPan();
+
+}
+      event.preventDefault();
+    });
+
+const finishPan = event => {
+
+  if (
+    !lpClassGalleryPanDrag ||
+    (event && lpClassGalleryPanDrag.pointerId !== event.pointerId)
+  ) return;
+
+  // Finish dragging.
+  lpClassGalleryPanDrag = null;
+
+  // Update admin display.
+  lpApplyClassGalleryPanTransform();
+
+  // Force the FINAL position to all students.
+  lpBroadcastClassGalleryPan();
+
+};
+    imageStage.addEventListener("pointerup", finishPan);
+    imageStage.addEventListener("pointercancel", finishPan);
+    imageStage.addEventListener("lostpointercapture", finishPan);
+  }
+
+  if (!search.dataset.lpBound || search.dataset.lpBound !== "1") {
     search.dataset.lpBound = "1";
     search.addEventListener("input", lpRefreshClassGalleryPicker);
     search.addEventListener("focus", () => {
@@ -251750,6 +252336,8 @@ function lpInitClassGalleryControls() {
     zoomResetBtn?.addEventListener("click", () => {
       if (!isAdmin || !lpClassGalleryPresentationState.open) return;
       lpClassGalleryPresentationState.zoom = 1;
+      lpClassGalleryPresentationState.panX = 0;
+      lpClassGalleryPresentationState.panY = 0;
       lpApplyClassGalleryPresentation(lpClassGalleryPresentationState);
       lpBroadcastClassGalleryPresentation();
     });
@@ -264837,6 +265425,55 @@ if (movesChannel) {
       lpApplyClassGalleryPresentation(presentation);
       return;
     }
+
+    // =====================================================
+// 🖼️ STUDENT — RECEIVE LIVE IMAGE PAN POSITION
+// Updates only the image position, not the entire presentation.
+// =====================================================
+
+if (payload.event === "class_gallery_pan") {
+
+  const pan = payload.payload || {};
+
+  // Verify classroom.
+  if (
+    pan.roomCode &&
+    String(pan.roomCode) !== String(roomCode)
+  ) return;
+
+  // Presentation must already be open.
+  if (!lpClassGalleryPresentationState.open) return;
+
+  // Prevent an old image's pan position from affecting a new image.
+  if (
+    pan.imageId != null &&
+    String(pan.imageId) !==
+    String(lpClassGalleryPresentationState.imageId)
+  ) return;
+
+  const zoom = Math.min(
+    4,
+    Math.max(1, Number(pan.zoom) || 1)
+  );
+
+  // Apply exact shared normalized coordinates.
+  lpClassGalleryPresentationState.zoom = zoom;
+
+  lpClassGalleryPresentationState.panX =
+    zoom > 1
+      ? lpClassGalleryClampPan(pan.panX, zoom, "x")
+      : 0;
+
+  lpClassGalleryPresentationState.panY =
+    zoom > 1
+      ? lpClassGalleryClampPan(pan.panY, zoom, "y")
+      : 0;
+
+  // Immediately update the student's image.
+  lpApplyClassGalleryPanTransform();
+
+  return;
+}
 
     if (payload.event === "class_gallery_sync_request") {
       if (isAdmin) lpBroadcastClassGalleryPresentation();
@@ -289494,6 +290131,56 @@ state.dom.notationWrap.classList.toggle(
 
 <style id="lpClassGalleryScopedStyles">
   /* All styles below are isolated to the Live Classroom gallery feature. */
+  #lpAskSquareUploadRow {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 6px;
+    width: 100%;
+    max-width: 650px;
+    margin: 8px 0 0;
+    align-items: stretch;
+  }
+  #lpAskSquareUploadRow button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 100% !important;
+    min-width: 0 !important;
+    min-height: 36px;
+    margin: 0 !important;
+    padding: 7px 5px;
+    border-radius: 9px;
+    font-size: 12px;
+    line-height: 1.15;
+    white-space: nowrap;
+    box-sizing: border-box;
+  }
+  #lpClassGalleryUploadBtn {
+    background: #315b59 !important;
+    color: #efffff !important;
+    border: 1px solid #467573 !important;
+  }
+  #lpClassGalleryUploadBtn:hover:not(:disabled) {
+    filter: brightness(1.12);
+    transform: translateY(-1px);
+  }
+  #lpClassGalleryUploadBtn:disabled {
+    opacity: .48;
+    cursor: not-allowed;
+  }
+  #lpClassGalleryUploadInput[hidden] {
+    display: none !important;
+  }
+  #lpClassGalleryPresentation .lp-cgp-image-stage.lp-cgp-can-pan {
+    cursor: grab;
+    touch-action: none;
+  }
+  #lpClassGalleryPresentation .lp-cgp-image-stage.lp-cgp-dragging {
+    cursor: grabbing;
+  }
+  #lpClassGalleryPresentation .lp-cgp-image-stage.lp-cgp-dragging #lpClassGalleryPresentationImage {
+    transition: none !important;
+  }
   #lpLibrarySplitLayout {
     display: grid;
     grid-template-columns: minmax(0, 7fr) minmax(0, 3fr);
@@ -289769,6 +290456,19 @@ state.dom.notationWrap.classList.toggle(
   #lpClassGalleryPresentation .lp-cgp-student-note {
     color: rgba(190,205,230,.62);
     white-space: nowrap;
+  }
+  @media (max-width: 520px) {
+    #lpAskSquareUploadRow {
+      gap: 4px;
+    }
+    #lpAskSquareUploadRow button {
+      min-height: 38px;
+      padding: 6px 2px;
+      font-size: 10px;
+      line-height: 1.1;
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
   }
   @media (max-width: 760px) {
     #lpLibrarySplitLayout {
