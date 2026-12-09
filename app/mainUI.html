@@ -153883,20 +153883,89 @@ div.addEventListener("contextmenu", (e) => {
       idx,
       div,
       ch,
-      (nextName, chapter) => {
-        // This callback runs inside the Study module, where its private state
-        // and renderer helpers are available.
-        chapter.title = nextName;
-        studyState.chapters[idx].title = nextName;
+(nextName, chapter, updatedPgn) => {
+  // This callback runs inside the Study module, where its private state
+  // and renderer helpers are available.
 
-        updateStudyChapterLabel(div, chapter, idx);
+  const previousTitle = String(chapter.title || "").trim();
+  const requestedTitle = String(nextName || "").trim();
 
-        const heading = document.getElementById("studyTitle");
-        if (heading && studyState.currentChapterIndex === idx) {
-          heading.textContent =
-            `${currentStudyTitle || "Study"} • ${studyState.chapters.length} Chapters • ${chapter.title}`;
-        }
-      }
+  // Update the PGN before reading the player information.
+  if (typeof updatedPgn === "string") {
+    chapter.pgn = updatedPgn;
+  }
+
+  const pgnText = String(chapter.pgn || "");
+
+  // Read PGN headers.
+  function getPlayerTag(tag) {
+    const escaped = tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+    const match = pgnText.match(
+      new RegExp(
+        "^\\s*\\[" + escaped + '\\s+"((?:\\\\.|[^"\\\\])*)"\\]',
+        "im"
+      )
+    );
+
+    return match
+      ? match[1]
+          .replace(/\\"/g, '"')
+          .replace(/\\\\/g, "\\")
+          .trim()
+      : "";
+  }
+
+  // Retrieve player names and titles.
+  const whiteName = getPlayerTag("White");
+  const whiteTitle = getPlayerTag("WhiteTitle");
+
+  const blackName = getPlayerTag("Black");
+  const blackTitle = getPlayerTag("BlackTitle");
+
+  // Include FIDE titles in the chapter name.
+// Keep titles out of plain chapter text.
+// updateStudyChapterLabel() adds the neon title badges automatically.
+const formatPlayer = (_title, name) =>
+  String(name || "").trim();
+
+  const whiteDisplay = formatPlayer(whiteTitle, whiteName);
+  const blackDisplay = formatPlayer(blackTitle, blackName);
+
+  const generatedTitle = [
+    whiteDisplay,
+    blackDisplay
+  ].filter(Boolean).join(" vs ");
+
+  // Automatically update generic or previously generated chapter names.
+  // Preserve a genuinely custom chapter name.
+  const shouldAutoUpdate =
+    !requestedTitle ||
+    requestedTitle === previousTitle ||
+    /^Chapter\s+\d+$/i.test(requestedTitle);
+
+  chapter.title =
+    generatedTitle && shouldAutoUpdate
+      ? generatedTitle
+      : requestedTitle || previousTitle || `Chapter ${idx + 1}`;
+
+  studyState.chapters[idx] = chapter;
+
+  // Immediately refresh the chapter card.
+  updateStudyChapterLabel(div, chapter, idx);
+
+  if (studyState.currentChapterIndex === idx) {
+    window.__olympusStudySelectedChapter = chapter;
+    window.olympusStudyPlayerHeaders?.update(chapter);
+
+    const heading = document.getElementById("studyTitle");
+
+    if (heading) {
+      heading.textContent =
+        `${currentStudyTitle || "Study"} • ${studyState.chapters.length} Chapters • ${chapter.title}`;
+    }
+  }
+}
     );
   }
 });
@@ -302682,6 +302751,7 @@ height: 34px;
   const STYLE_ID = "olympusStudyChapterInfoStyles";
   const MENU_ID = "olympusStudyChapterContextMenu";
   const MODAL_ID = "olympusStudyGameInfoModal";
+  const EDITOR_MODAL_ID = "olympusStudyChapterEditorModal";
 
   let activeMenu = null;
   let activeModal = null;
@@ -302864,6 +302934,203 @@ height: 34px;
         font-weight: 850;
         cursor: pointer;
       }
+      /* =====================================================
+         OLYMPUS STUDY — ISOLATED CHAPTER METADATA EDITOR
+         ===================================================== */
+      #${EDITOR_MODAL_ID} {
+        position: fixed;
+        inset: 0;
+        z-index: 100700;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 16px;
+        background: rgba(3, 6, 18, .82);
+        backdrop-filter: blur(8px);
+        -webkit-backdrop-filter: blur(8px);
+      }
+      #${EDITOR_MODAL_ID} .ossc-editor-dialog {
+        width: min(920px, 97vw);
+        max-height: min(92vh, 980px);
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+        border: 1px solid rgba(255, 215, 0, .30);
+        border-radius: 17px;
+        color: #edf1ff;
+        background:
+          radial-gradient(circle at 90% 0%, rgba(58, 117, 180, .18), transparent 32%),
+          linear-gradient(155deg, #1b2142, #0d1229 72%);
+        box-shadow: 0 24px 70px rgba(0,0,0,.66), 0 0 24px rgba(255,215,0,.07);
+      }
+      #${EDITOR_MODAL_ID} .ossc-editor-header {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 14px;
+        padding: 16px 19px 13px;
+        border-bottom: 1px solid rgba(255,255,255,.09);
+      }
+      #${EDITOR_MODAL_ID} .ossc-editor-title {
+        margin: 0;
+        color: #ffe783;
+        font-size: 17px;
+        font-weight: 900;
+      }
+      #${EDITOR_MODAL_ID} .ossc-editor-subtitle {
+        margin-top: 5px;
+        color: #aebbd7;
+        font-size: 12px;
+        line-height: 1.45;
+      }
+      #${EDITOR_MODAL_ID} .ossc-editor-close {
+        flex: 0 0 auto;
+        width: 33px;
+        height: 33px;
+        border: 1px solid rgba(255,255,255,.14);
+        border-radius: 9px;
+        color: #eaf0ff;
+        background: rgba(255,255,255,.06);
+        font-size: 20px;
+        cursor: pointer;
+      }
+      #${EDITOR_MODAL_ID} .ossc-editor-body {
+        padding: 14px;
+        overflow: auto;
+        overscroll-behavior: contain;
+      }
+      #${EDITOR_MODAL_ID} .ossc-editor-section {
+        margin-bottom: 12px;
+        overflow: hidden;
+        border: 1px solid rgba(133,164,224,.16);
+        border-radius: 12px;
+        background: rgba(8,14,34,.44);
+      }
+      #${EDITOR_MODAL_ID} .ossc-editor-section-title {
+        padding: 10px 12px;
+        color: #7de8f3;
+        font-size: 11px;
+        font-weight: 900;
+        letter-spacing: .08em;
+        text-transform: uppercase;
+        border-bottom: 1px solid rgba(255,255,255,.07);
+      }
+      #${EDITOR_MODAL_ID} .ossc-editor-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0,1fr));
+        gap: 1px;
+        background: rgba(255,255,255,.055);
+      }
+      #${EDITOR_MODAL_ID} .ossc-editor-field {
+        min-width: 0;
+        padding: 10px 12px;
+        background: rgba(17,25,52,.94);
+      }
+      #${EDITOR_MODAL_ID} .ossc-editor-field label {
+        display: block;
+        margin-bottom: 6px;
+        color: #aebbd7;
+        font-size: 10px;
+        font-weight: 850;
+        letter-spacing: .035em;
+      }
+      #${EDITOR_MODAL_ID} .ossc-editor-field input,
+      #${EDITOR_MODAL_ID} .ossc-editor-field textarea {
+        display: block;
+        width: 100%;
+        min-width: 0;
+        box-sizing: border-box;
+        margin: 0;
+        padding: 9px 10px;
+        border: 1px solid rgba(150,170,220,.20);
+        border-radius: 8px;
+        outline: none;
+        background: rgba(5,12,32,.78);
+        color: #f5f7ff;
+        font: inherit;
+        font-size: 12px;
+      }
+      #${EDITOR_MODAL_ID} .ossc-editor-field input:focus,
+      #${EDITOR_MODAL_ID} .ossc-editor-field textarea:focus {
+        border-color: #55dfff;
+        box-shadow: 0 0 0 2px rgba(85,223,255,.12);
+      }
+      #${EDITOR_MODAL_ID} .ossc-editor-note {
+        padding: 10px 12px;
+        margin: 0 0 12px;
+        border: 1px solid rgba(85,223,255,.10);
+        border-radius: 8px;
+        background: rgba(85,223,255,.055);
+        color: #aebbd7;
+        font-size: 11px;
+        line-height: 1.5;
+      }
+      #${EDITOR_MODAL_ID} .ossc-editor-chapter-name {
+        grid-column: 1 / -1;
+      }
+      #${EDITOR_MODAL_ID} .ossc-editor-custom-row {
+        display: grid;
+        grid-template-columns: minmax(130px, .8fr) minmax(0, 1.8fr) auto;
+        gap: 8px;
+        align-items: end;
+        padding: 9px 10px;
+        border-bottom: 1px solid rgba(255,255,255,.055);
+      }
+      #${EDITOR_MODAL_ID} .ossc-editor-custom-row:last-child {
+        border-bottom: 0;
+      }
+      #${EDITOR_MODAL_ID} .ossc-editor-remove,
+      #${EDITOR_MODAL_ID} .ossc-editor-add {
+        border: 1px solid rgba(255,255,255,.14);
+        border-radius: 8px;
+        padding: 8px 11px;
+        background: rgba(255,255,255,.06);
+        color: #edf1ff;
+        font-size: 12px;
+        font-weight: 800;
+        cursor: pointer;
+      }
+      #${EDITOR_MODAL_ID} .ossc-editor-remove:hover {
+        background: rgba(255,71,87,.16);
+        border-color: rgba(255,71,87,.45);
+      }
+      #${EDITOR_MODAL_ID} .ossc-editor-add {
+        margin: 10px;
+        color: #7de8f3;
+        border-color: rgba(85,223,255,.25);
+      }
+      #${EDITOR_MODAL_ID} .ossc-editor-footer {
+        display: flex;
+        justify-content: flex-end;
+        gap: 9px;
+        padding: 12px 16px;
+        border-top: 1px solid rgba(255,255,255,.08);
+      }
+      #${EDITOR_MODAL_ID} .ossc-editor-cancel,
+      #${EDITOR_MODAL_ID} .ossc-editor-save {
+        padding: 9px 17px;
+        border-radius: 9px;
+        font-size: 12px;
+        font-weight: 900;
+        cursor: pointer;
+      }
+      #${EDITOR_MODAL_ID} .ossc-editor-cancel {
+        border: 1px solid rgba(255,255,255,.15);
+        color: #edf1ff;
+        background: #252b49;
+      }
+      #${EDITOR_MODAL_ID} .ossc-editor-save {
+        border: 1px solid rgba(255,215,0,.35);
+        color: #14172b;
+        background: linear-gradient(135deg,#ffed9b,#ffd43b);
+      }
+      @media (max-width: 600px) {
+        #${EDITOR_MODAL_ID} { padding: 7px; }
+        #${EDITOR_MODAL_ID} .ossc-editor-dialog { width: 100%; max-height: 96vh; border-radius: 13px; }
+        #${EDITOR_MODAL_ID} .ossc-editor-body { padding: 9px; }
+        #${EDITOR_MODAL_ID} .ossc-editor-grid { grid-template-columns: 1fr; }
+        #${EDITOR_MODAL_ID} .ossc-editor-custom-row { grid-template-columns: 1fr; }
+      }
       @media (max-width: 560px) {
         #${MODAL_ID} { padding: 8px; }
         #${MODAL_ID} .ossc-dialog { width: 100%; max-height: 94vh; border-radius: 13px; }
@@ -302975,6 +303242,783 @@ height: 34px;
       const title = card?.querySelector?.(".study-chapter-title");
       if (title) title.textContent = cleanName;
     }
+  }
+
+  // ============================================================
+  // OLYMPUS STUDY — ISOLATED CHAPTER & COMPLETE PGN METADATA EDITOR
+  // Updates only chapter.title and chapter.pgn through the scoped
+  // callback supplied by the Study renderer. The normal Save Study
+  // action remains responsible for persistence to Supabase.
+  // ============================================================
+  function openChapterMetadataEditor(chapter, index, card, onSave) {
+    if (!chapter || typeof chapter !== "object") return;
+
+    closeMenu();
+    closeInfoModal();
+
+    const originalPgn = String(chapter.pgn || "").replace(/^\uFEFF/, "");
+    const sourceHeaders = parseHeaders(originalPgn);
+    const lastHeader = tag => {
+      const found = [...sourceHeaders].reverse().find(
+        item => item.tag.toLowerCase() === String(tag).toLowerCase()
+      );
+      return found ? found.value : "";
+    };
+    const firstHeader = (...tags) => {
+      for (const tag of tags) {
+        const value = lastHeader(tag);
+        if (value) return value;
+      }
+      return "";
+    };
+
+    // Saved multi-chapter Studies use Event/Source for the Study wrapper.
+    // Their original game values are retained in OriginalEvent/OriginalSource.
+    const actualEvent = firstHeader("OriginalEvent") ||
+      (/^Study\s*:/i.test(lastHeader("Event")) ? "" : lastHeader("Event"));
+    const actualSource = firstHeader("OriginalSource") ||
+      (lastHeader("Source") !== "Olympus Study" ? lastHeader("Source") : "");
+
+    const fieldGroups = [
+      {
+        title: "WHITE PLAYER",
+        fields: [
+          { tag: "White", label: "Player name", aliases: ["White"] },
+          { tag: "WhiteTitle", label: "Title", aliases: ["WhiteTitle"] },
+          { tag: "WhiteRapid", label: "Rapid rating", aliases: ["WhiteRapid"] },
+{ tag: "WhiteBlitz", label: "Blitz rating", aliases: ["WhiteBlitz"] },
+
+          { tag: "WhiteElo", label: "Rating / Elo", aliases: ["WhiteElo", "WhiteRating"] },
+          { tag: "WhiteFideId", label: "FIDE ID", aliases: ["WhiteFideId", "WhiteFideID", "WhiteFID"] },
+          { tag: "WhiteFederation", label: "Federation / country code", aliases: ["WhiteFederation", "WhiteFed", "WhiteCountry"] },
+          { tag: "WhiteBirthYear", label: "Birth year", aliases: ["WhiteBirthYear"] },
+{ tag: "WhiteGender", label: "Gender", aliases: ["WhiteGender"] },
+          { tag: "WhiteTeam", label: "Team", aliases: ["WhiteTeam"] }
+        ]
+      },
+      {
+        title: "BLACK PLAYER",
+        fields: [
+          { tag: "Black", label: "Player name", aliases: ["Black"] },
+          { tag: "BlackTitle", label: "Title", aliases: ["BlackTitle"] },
+          { tag: "BlackRapid", label: "Rapid rating", aliases: ["BlackRapid"] },
+{ tag: "BlackBlitz", label: "Blitz rating", aliases: ["BlackBlitz"] },
+          { tag: "BlackElo", label: "Rating / Elo", aliases: ["BlackElo", "BlackRating"] },
+          { tag: "BlackFideId", label: "FIDE ID", aliases: ["BlackFideId", "BlackFideID", "BlackFID"] },
+          { tag: "BlackFederation", label: "Federation / country code", aliases: ["BlackFederation", "BlackFed", "BlackCountry"] },
+          { tag: "BlackBirthYear", label: "Birth year", aliases: ["BlackBirthYear"] },
+{ tag: "BlackGender", label: "Gender", aliases: ["BlackGender"] },
+          { tag: "BlackTeam", label: "Team", aliases: ["BlackTeam"] }
+        ]
+      },
+      {
+        title: "GAME & TOURNAMENT INFORMATION",
+        fields: [
+          { tag: "Event", storageTag: "OriginalEvent", label: "Event / tournament", value: actualEvent },
+          { tag: "Tournament", label: "Tournament name" },
+          { tag: "Site", label: "Site / location" },
+          { tag: "EventCountry", label: "Event country" },
+          { tag: "Date", label: "Game date", placeholder: "YYYY.MM.DD" },
+          { tag: "EventDate", label: "Event date(s)", placeholder: "YYYY.MM.DD" },
+          { tag: "EventRounds", label: "Total rounds" },
+          { tag: "EventType", label: "Event type" },
+          { tag: "Section", label: "Section" },
+          { tag: "Stage", label: "Stage" },
+          { tag: "Round", label: "Round", placeholder: "12.1" },
+          { tag: "Board", label: "Board number" },
+          { tag: "Result", label: "Result", placeholder: "1-0 / 0-1 / 1/2-1/2 / *" },
+          { tag: "Annotator", label: "Annotator" },
+          { tag: "TimeControl", label: "Time control" },
+          { tag: "Variant", label: "Variant", placeholder: "Standard" },
+          { tag: "ECO", label: "ECO code" },
+          { tag: "Opening", label: "Opening name" },
+          { tag: "Termination", label: "Termination" },
+          { tag: "PlyCount", label: "Ply count" }
+        ]
+      },
+      {
+        title: "DATE, TIME & BROADCAST",
+        fields: [
+          { tag: "UTCDate", label: "UTC date", placeholder: "YYYY.MM.DD" },
+          { tag: "UTCTime", label: "UTC time", placeholder: "HH:MM:SS" },
+          { tag: "UTCOffset", label: "UTC offset" },
+          { tag: "Orientation", label: "Board orientation", placeholder: "white / black" },
+          { tag: "BroadcastName", label: "Broadcast name" },
+          { tag: "BroadcastURL", label: "Broadcast URL", placeholder: "https://..." },
+          { tag: "GameURL", label: "Game URL", placeholder: "https://..." },
+          { tag: "EventURL", label: "Event URL", placeholder: "https://..." },
+          { tag: "Source", storageTag: "OriginalSource", label: "Original PGN source", value: actualSource }
+        ]
+      }
+    ];
+
+    const managedSourceTags = new Set();
+    fieldGroups.forEach(group => group.fields.forEach(field => {
+      managedSourceTags.add(field.tag.toLowerCase());
+      (field.aliases || []).forEach(alias => managedSourceTags.add(alias.toLowerCase()));
+      if (field.storageTag) managedSourceTags.add(field.storageTag.toLowerCase());
+    }));
+    ["event", "originalevent", "source", "originalsource", "chaptername"].forEach(tag => managedSourceTags.add(tag));
+
+    // FEN/SetUp describe the board position. They are kept exactly as-is;
+    // the Study tree/save routine remains the authority for board positions.
+    const structuralTags = new Set(["fen", "setup"]);
+
+    const customItems = sourceHeaders
+      .filter(item => !managedSourceTags.has(item.tag.toLowerCase()))
+      .filter(item => !structuralTags.has(item.tag.toLowerCase()))
+      .map(item => ({ tag: item.tag, value: item.value }));
+
+    // Split the existing PGN into its original move text. Do not parse,
+    // regenerate, or modify moves, comments, NAGs or side variations.
+    function extractOriginalMovetext(pgnText) {
+      const lines = String(pgnText || "")
+        .replace(/\r\n?/g, "\n")
+        .replace(/^\uFEFF/, "")
+        .split("\n");
+      let cursor = 0;
+      while (cursor < lines.length && !lines[cursor].trim()) cursor++;
+      let sawHeader = false;
+      while (cursor < lines.length) {
+        if (/^\s*\[[A-Za-z][A-Za-z0-9_]*\s+"(?:[^"\\]|\\.)*"\]\s*$/.test(lines[cursor])) {
+          sawHeader = true;
+          cursor++;
+          continue;
+        }
+        if (sawHeader && !lines[cursor].trim()) {
+          cursor++;
+          break;
+        }
+        break;
+      }
+      if (!sawHeader) return lines.join("\n").trimEnd();
+      return lines.slice(cursor).join("\n").trimEnd();
+    }
+    const originalMovetext = extractOriginalMovetext(originalPgn);
+
+    const backdrop = document.createElement("div");
+    backdrop.id = EDITOR_MODAL_ID;
+    backdrop.setAttribute("role", "presentation");
+
+    const dialog = document.createElement("section");
+    dialog.className = "ossc-editor-dialog";
+    dialog.setAttribute("role", "dialog");
+    dialog.setAttribute("aria-modal", "true");
+    dialog.setAttribute("aria-labelledby", EDITOR_MODAL_ID + "Title");
+
+    const header = document.createElement("header");
+    header.className = "ossc-editor-header";
+    const headingWrap = document.createElement("div");
+    const heading = document.createElement("h2");
+    heading.className = "ossc-editor-title";
+    heading.id = EDITOR_MODAL_ID + "Title";
+    heading.textContent = "✏️ Edit Chapter & Game Metadata";
+    const subheading = document.createElement("div");
+    subheading.className = "ossc-editor-subtitle";
+    subheading.textContent = "Edit the chapter name and PGN headers. Existing moves and variations are preserved.";
+    headingWrap.append(heading, subheading);
+
+    const closeButton = document.createElement("button");
+    closeButton.type = "button";
+    closeButton.className = "ossc-editor-close";
+    closeButton.textContent = "×";
+    closeButton.setAttribute("aria-label", "Close editor");
+
+    header.append(headingWrap, closeButton);
+
+    const body = document.createElement("div");
+    body.className = "ossc-editor-body";
+
+    const chapterSection = document.createElement("section");
+    chapterSection.className = "ossc-editor-section";
+    const chapterSectionTitle = document.createElement("div");
+    chapterSectionTitle.className = "ossc-editor-section-title";
+    chapterSectionTitle.textContent = "CHAPTER";
+    const chapterGrid = document.createElement("div");
+    chapterGrid.className = "ossc-editor-grid";
+    const chapterField = document.createElement("div");
+    chapterField.className = "ossc-editor-field ossc-editor-chapter-name";
+    const chapterLabel = document.createElement("label");
+    chapterLabel.textContent = "Chapter name";
+    const chapterInput = document.createElement("input");
+    chapterInput.type = "text";
+    chapterInput.autocomplete = "off";
+    chapterInput.value = String(chapter.title || "");
+    chapterField.append(chapterLabel, chapterInput);
+    chapterGrid.appendChild(chapterField);
+    chapterSection.append(chapterSectionTitle, chapterGrid);
+    body.appendChild(chapterSection);
+
+    const note = document.createElement("div");
+    note.className = "ossc-editor-note";
+    note.textContent = "Enter the information available for this game. FEN and SetUp are preserved automatically from the board position. Custom PGN headers can be added below.";
+    body.appendChild(note);
+
+    // Show position-related tags without allowing a metadata-only edit to
+    // desynchronise the actual Study board/tree position.
+    const technicalHeaders = sourceHeaders.filter(item =>
+      structuralTags.has(item.tag.toLowerCase())
+    );
+    if (technicalHeaders.length) {
+      const technicalSection = document.createElement("section");
+      technicalSection.className = "ossc-editor-section";
+      const technicalTitle = document.createElement("div");
+      technicalTitle.className = "ossc-editor-section-title";
+      technicalTitle.textContent = "BOARD POSITION METADATA (READ-ONLY)";
+      const technicalGrid = document.createElement("div");
+      technicalGrid.className = "ossc-editor-grid";
+      technicalHeaders.forEach(item => {
+        const field = document.createElement("div");
+        field.className = "ossc-editor-field";
+        const label = document.createElement("label");
+        label.textContent = item.tag + " — managed by the Study board";
+        const input = document.createElement("input");
+        input.type = "text";
+        input.readOnly = true;
+        input.value = item.value;
+        input.title = "This value is preserved and managed by the board position.";
+        field.append(label, input);
+        technicalGrid.appendChild(field);
+      });
+      technicalSection.append(technicalTitle, technicalGrid);
+      body.appendChild(technicalSection);
+    }
+
+const inputByTag = new Map();
+const fideLookupStatus = new Map();
+const fideLookupTimers = new Map();
+
+function addInputField(grid, field) {
+  const wrap = document.createElement("div");
+  wrap.className = "ossc-editor-field";
+
+  const label = document.createElement("label");
+  label.textContent = field.label;
+
+const isResultField = field.tag === "Result";
+
+const isDateField =
+  field.tag === "Date" ||
+  field.tag === "EventDate";
+
+const input = document.createElement(
+  isResultField ? "select" : "input"
+);
+
+if (isResultField) {
+
+  const options = [
+    { value: "", label: "Select game result..." },
+    { value: "1-0", label: "1-0 · White wins" },
+    { value: "0-1", label: "0-1 · Black wins" },
+    { value: "1/2-1/2", label: "1/2-1/2 · Draw" },
+    { value: "*", label: "* · Unfinished" }
+  ];
+
+  options.forEach(item => {
+    const option = document.createElement("option");
+    option.value = item.value;
+    option.textContent = item.label;
+    input.appendChild(option);
+  });
+
+} else {
+
+  input.type = isDateField ? "date" : "text";
+  input.autocomplete = "off";
+  input.spellcheck = false;
+
+  if (!isDateField) {
+    input.placeholder = field.placeholder || "";
+  }
+}
+
+  let value = field.value;
+
+  if (value == null) {
+    value = "";
+
+    for (const alias of (field.aliases || [field.tag])) {
+      value = lastHeader(alias);
+      if (value) break;
+    }
+  }
+
+const rawValue = String(value || "").trim();
+
+if (isDateField) {
+
+  // Preserve the original PGN date.
+  input.dataset.originalPgnDate = rawValue;
+  input.dataset.dateEdited = "0";
+
+  // Convert PGN date format into the calendar's format.
+  if (/^\d{4}\.\d{2}\.\d{2}$/.test(rawValue)) {
+    input.value = rawValue.replace(/\./g, "-");
+  } else if (/^\d{4}-\d{2}-\d{2}$/.test(rawValue)) {
+    input.value = rawValue;
+  } else {
+    input.value = "";
+  }
+
+  input.addEventListener("change", () => {
+    input.dataset.dateEdited = "1";
+  });
+
+} else {
+  input.value = rawValue;
+}
+
+input.dataset.pgnTag = field.storageTag || field.tag;
+
+  const isWhiteFideId = field.tag === "WhiteFideId";
+  const isBlackFideId = field.tag === "BlackFideId";
+
+  if (isWhiteFideId || isBlackFideId) {
+    const side = isWhiteFideId ? "white" : "black";
+
+    const status = document.createElement("div");
+    status.textContent = "Player details will be fetched automatically.";
+    status.style.cssText =
+      "margin-top:5px;color:#81dff0;font-size:10px;line-height:1.4;";
+
+    fideLookupStatus.set(side, status);
+    wrap.append(label, input, status);
+  } else {
+    wrap.append(label, input);
+  }
+
+  grid.appendChild(wrap);
+  inputByTag.set(field.tag.toLowerCase(), input);
+}
+
+    fieldGroups.forEach(group => {
+      const section = document.createElement("section");
+      section.className = "ossc-editor-section";
+      const sectionTitle = document.createElement("div");
+      sectionTitle.className = "ossc-editor-section-title";
+      sectionTitle.textContent = group.title;
+      const grid = document.createElement("div");
+      grid.className = "ossc-editor-grid";
+      group.fields.forEach(field => addInputField(grid, field));
+      section.append(sectionTitle, grid);
+      body.appendChild(section);
+    });
+    // ========================================================
+// AUTOMATIC FIDE PROFILE LOOKUP FOR THE CHAPTER EDITOR
+// ========================================================
+
+function setFideAutofilledValue(tag, rawValue) {
+  const fieldInput = inputByTag.get(tag.toLowerCase());
+  if (!fieldInput) return;
+
+  // Remember which values came from the FIDE lookup.
+  // Manually edited values are protected from being overwritten.
+  if (fieldInput.dataset.fideAutoWatch !== "1") {
+    fieldInput.addEventListener("input", () => {
+      fieldInput.dataset.fideAutoFilled = "0";
+    });
+
+    fieldInput.dataset.fideAutoWatch = "1";
+  }
+
+  const wasAutoFilled =
+    fieldInput.dataset.fideAutoFilled === "1";
+
+  if (fieldInput.value.trim() && !wasAutoFilled) {
+    return;
+  }
+
+  fieldInput.value =
+    rawValue == null ? "" : String(rawValue).trim();
+
+  fieldInput.dataset.fideAutoFilled = "1";
+}
+
+
+async function resolveAndFillFideDetails(side) {
+  const prefix = side === "white" ? "White" : "Black";
+
+  const fideIdInput = inputByTag.get(
+    (prefix + "FideId").toLowerCase()
+  );
+
+  const status = fideLookupStatus.get(side);
+
+  if (!fideIdInput) return null;
+
+  const pendingTimer = fideLookupTimers.get(side);
+  if (pendingTimer) {
+    clearTimeout(pendingTimer);
+    fideLookupTimers.delete(side);
+  }
+
+  const fideId = fideIdInput.value.trim();
+
+  if (!fideId) return null;
+
+  if (!/^\d{1,12}$/.test(fideId)) {
+    if (status) status.textContent = "Please enter a valid numeric FIDE ID.";
+    return null;
+  }
+
+  const resolver =
+    window.olympusStudyPlayerHeaders?.resolveFideProfile;
+
+  if (typeof resolver !== "function") {
+    if (status) status.textContent = "FIDE lookup is not ready.";
+    return null;
+  }
+
+  if (status) {
+    status.textContent = "Looking up FIDE player details...";
+  }
+
+  let profile = null;
+
+  try {
+    profile = await resolver(fideId);
+  } catch (error) {
+    console.warn("Olympus: FIDE profile lookup failed.", error);
+  }
+
+  // Do not apply an older lookup if the user has since changed the ID.
+  if (fideIdInput.value.trim() !== fideId) {
+    return null;
+  }
+
+  if (!profile) {
+    if (status) {
+      status.textContent =
+        "Profile not found. The entered FIDE ID will still be saved.";
+    }
+    return null;
+  }
+
+  const profileFields = [
+    [prefix, profile.name],
+    [prefix + "Title", profile.title],
+    [prefix + "Elo", profile.standard],
+    [prefix + "Rapid", profile.rapid],
+    [prefix + "Blitz", profile.blitz],
+    [prefix + "Federation", profile.federation],
+    [prefix + "BirthYear", profile.year ?? profile.birthYear],
+    [prefix + "Gender", profile.gender]
+  ];
+
+  for (const [tag, value] of profileFields) {
+    setFideAutofilledValue(tag, value);
+  }
+
+  if (status) {
+    status.textContent =
+      "✓ Loaded details for " + (profile.name || fideId);
+  }
+
+  return profile;
+}
+
+
+// Trigger lookup automatically while entering or pasting a FIDE ID.
+for (const side of ["white", "black"]) {
+  const prefix = side === "white" ? "White" : "Black";
+
+  const idInput = inputByTag.get(
+    (prefix + "FideId").toLowerCase()
+  );
+
+  if (!idInput) continue;
+
+  idInput.addEventListener("input", () => {
+    const oldTimer = fideLookupTimers.get(side);
+
+    if (oldTimer) clearTimeout(oldTimer);
+
+    const status = fideLookupStatus.get(side);
+
+    if (status) {
+      status.textContent = "Preparing FIDE profile lookup...";
+    }
+
+    const timer = setTimeout(() => {
+      fideLookupTimers.delete(side);
+      resolveAndFillFideDetails(side);
+    }, 650);
+
+    fideLookupTimers.set(side, timer);
+  });
+
+  // Also perform the lookup immediately when leaving the FIDE ID field.
+  idInput.addEventListener("blur", () => {
+    const oldTimer = fideLookupTimers.get(side);
+
+    if (oldTimer) clearTimeout(oldTimer);
+
+    resolveAndFillFideDetails(side);
+  });
+}
+
+    // Custom header editor: existing unknown headers are preloaded;
+    // users can add arbitrary additional PGN tag/value pairs.
+    const customSection = document.createElement("section");
+    customSection.className = "ossc-editor-section";
+    const customTitle = document.createElement("div");
+    customTitle.className = "ossc-editor-section-title";
+    customTitle.textContent = "ADDITIONAL / CUSTOM PGN HEADERS";
+    const customList = document.createElement("div");
+    customList.className = "ossc-editor-custom-list";
+    const addCustomButton = document.createElement("button");
+    addCustomButton.type = "button";
+    addCustomButton.className = "ossc-editor-add";
+    addCustomButton.textContent = "+ Add metadata field";
+
+    const customRows = [];
+    function addCustomRow(tagValue = "", headerValue = "") {
+      const row = document.createElement("div");
+      row.className = "ossc-editor-custom-row";
+
+      const tagWrap = document.createElement("div");
+      tagWrap.className = "ossc-editor-field";
+      const tagLabel = document.createElement("label");
+      tagLabel.textContent = "Header name";
+      const tagInput = document.createElement("input");
+      tagInput.type = "text";
+      tagInput.autocomplete = "off";
+      tagInput.spellcheck = false;
+      tagInput.placeholder = "e.g. EventCountry";
+      tagInput.value = tagValue;
+      tagWrap.append(tagLabel, tagInput);
+
+      const valueWrap = document.createElement("div");
+      valueWrap.className = "ossc-editor-field";
+      const valueLabel = document.createElement("label");
+      valueLabel.textContent = "Header value";
+      const valueInput = document.createElement("input");
+      valueInput.type = "text";
+      valueInput.autocomplete = "off";
+      valueInput.spellcheck = false;
+      valueInput.placeholder = "Enter metadata value";
+      valueInput.value = headerValue;
+      valueWrap.append(valueLabel, valueInput);
+
+      const removeButton = document.createElement("button");
+      removeButton.type = "button";
+      removeButton.className = "ossc-editor-remove";
+      removeButton.textContent = "Remove";
+      removeButton.setAttribute("aria-label", "Remove custom metadata row");
+      removeButton.addEventListener("click", () => {
+        row.remove();
+        const position = customRows.findIndex(item => item.row === row);
+        if (position >= 0) customRows.splice(position, 1);
+      });
+
+      row.append(tagWrap, valueWrap, removeButton);
+      customList.appendChild(row);
+      customRows.push({ row, tagInput, valueInput });
+      return tagInput;
+    }
+
+    customItems.forEach(item => addCustomRow(item.tag, item.value));
+    addCustomButton.addEventListener("click", () => {
+      const input = addCustomRow();
+      input.focus();
+    });
+
+    const customHelp = document.createElement("div");
+    customHelp.className = "ossc-editor-note";
+    customHelp.style.margin = "10px";
+    customHelp.textContent = 'Existing uncommon PGN headers appear here. Add new ones with their PGN tag name, for example EventCountry, WhiteFideId or BroadcastURL.';
+
+    customSection.append(customTitle, customList, addCustomButton, customHelp);
+    body.appendChild(customSection);
+
+    const footer = document.createElement("footer");
+    footer.className = "ossc-editor-footer";
+    const cancelButton = document.createElement("button");
+    cancelButton.type = "button";
+    cancelButton.className = "ossc-editor-cancel";
+    cancelButton.textContent = "Cancel";
+    const saveButton = document.createElement("button");
+    saveButton.type = "button";
+    saveButton.className = "ossc-editor-save";
+    saveButton.textContent = "✓ Save chapter details";
+    footer.append(cancelButton, saveButton);
+
+    dialog.append(header, body, footer);
+    backdrop.appendChild(dialog);
+    document.body.appendChild(backdrop);
+
+    let closed = false;
+    function closeEditor() {
+      if (closed) return;
+      closed = true;
+      document.removeEventListener("keydown", onEditorKeydown, true);
+      backdrop.remove();
+    }
+function onEditorKeydown(event) {
+  if (event.key === "Escape") {
+    event.preventDefault();
+    closeEditor();
+    return;
+  }
+
+  // Enter inside any editor input performs the normal Save action.
+  if (
+    event.key === "Enter" &&
+  (
+  event.target instanceof HTMLInputElement ||
+  event.target instanceof HTMLSelectElement
+)
+  ) {
+    event.preventDefault();
+    event.stopPropagation();
+
+    saveButton.click();
+  }
+}
+    document.addEventListener("keydown", onEditorKeydown, true);
+    closeButton.addEventListener("click", closeEditor);
+    cancelButton.addEventListener("click", closeEditor);
+    backdrop.addEventListener("click", event => {
+      if (event.target === backdrop) closeEditor();
+    });
+    chapterInput.focus();
+
+    // Header tag escaping: all values are text, never inserted as HTML.
+    function makePgnHeader(tag, value) {
+      const clean = String(value ?? "")
+        .replace(/\\/g, "\\\\")
+        .replace(/"/g, '\\"')
+        .replace(/[\r\n]/g, " ")
+        .trim();
+      return clean ? `[${tag} "${clean}"]` : "";
+    }
+
+    saveButton.addEventListener("click", async () => {
+      const newChapterName = chapterInput.value.trim();
+      if (!newChapterName) {
+        alert("Please enter a chapter name.");
+        chapterInput.focus();
+        return;
+      }
+      // Finish both player lookups before building the saved PGN.
+await Promise.all([
+  resolveAndFillFideDetails("white"),
+  resolveAndFillFideDetails("black")
+]);
+
+      const outputHeaders = [];
+      const seenTags = new Set();
+      function appendHeader(tag, value) {
+        const cleanTag = String(tag || "").trim();
+        const cleanValue = String(value ?? "").trim();
+        if (!cleanValue || cleanValue === "?") return true;
+        if (!/^[A-Za-z][A-Za-z0-9_]*$/.test(cleanTag)) return false;
+        const key = cleanTag.toLowerCase();
+        if (seenTags.has(key)) return false;
+        seenTags.add(key);
+        const line = makePgnHeader(cleanTag, cleanValue);
+        if (line) outputHeaders.push(line);
+        return true;
+      }
+
+      // Standard metadata fields. Event and Source map to their original
+      // tags so the existing Study wrapper can safely preserve them.
+      for (const group of fieldGroups) {
+        for (const field of group.fields) {
+ const input = inputByTag.get(field.tag.toLowerCase());
+let value = input ? input.value : "";
+
+const isDateField =
+  field.tag === "Date" ||
+  field.tag === "EventDate";
+
+if (input && isDateField) {
+
+  if (input.dataset.dateEdited !== "1") {
+
+    // Keep the original PGN value if the date was not changed.
+    const original = input.dataset.originalPgnDate || "";
+
+    value = /^\d{4}-\d{2}-\d{2}$/.test(original)
+      ? original.replace(/-/g, ".")
+      : original;
+
+  } else {
+
+    // Convert calendar selection back to PGN format.
+    value = input.value
+      ? input.value.replace(/-/g, ".")
+      : "";
+  }
+}
+
+const targetTag = field.storageTag || field.tag;
+          if (!appendHeader(targetTag, value)) {
+            alert("Invalid or duplicate PGN metadata field: " + targetTag);
+            input?.focus();
+            return;
+          }
+        }
+      }
+
+      // Preserve board-position headers as they were in the original PGN.
+      for (const item of sourceHeaders) {
+        const key = item.tag.toLowerCase();
+        if (structuralTags.has(key)) {
+          if (!appendHeader(item.tag, item.value)) {
+            alert("Could not preserve the board-position metadata: " + item.tag);
+            return;
+          }
+        }
+      }
+
+      // Validate and append all custom metadata rows.
+      const customSeen = new Set();
+      const managedKeys = new Set([
+        ...managedSourceTags,
+        ...structuralTags,
+        "event", "originalevent", "source", "originalsource", "chaptername"
+      ]);
+      for (const item of customRows) {
+        if (!item.row.isConnected) continue;
+        const tag = item.tagInput.value.trim();
+        const value = item.valueInput.value.trim();
+        if (!tag && !value) continue;
+        if (!/^[A-Za-z][A-Za-z0-9_]*$/.test(tag)) {
+          alert("Invalid custom PGN header name: " + (tag || "(empty)"));
+          item.tagInput.focus();
+          return;
+        }
+        const key = tag.toLowerCase();
+        if (managedKeys.has(key) || customSeen.has(key) || seenTags.has(key)) {
+          alert("Duplicate or reserved PGN header: " + tag);
+          item.tagInput.focus();
+          return;
+        }
+        customSeen.add(key);
+        if (value && value !== "?") outputHeaders.push(makePgnHeader(tag, value));
+      }
+
+      // The original movetext string is copied unchanged.
+      const updatedPgn = outputHeaders.filter(Boolean).join("\n") +
+        (outputHeaders.length ? "\n\n" : "") + originalMovetext;
+
+      try {
+        if (typeof onSave === "function") {
+          onSave(newChapterName, chapter, updatedPgn);
+        } else {
+          chapter.title = newChapterName;
+          chapter.pgn = updatedPgn;
+          const titleElement = card?.querySelector?.(".study-chapter-title");
+          if (titleElement) titleElement.textContent = newChapterName;
+        }
+        closeEditor();
+      } catch (error) {
+        console.error("Olympus Study: chapter metadata update failed", error);
+        alert("Could not update this chapter. Your original chapter data has been retained.");
+      }
+    });
   }
 
   function appendInfoSection(body, heading, entries) {
@@ -303192,10 +304236,10 @@ if (
     const rename = document.createElement("button");
     rename.type = "button";
     rename.setAttribute("role", "menuitem");
-    rename.innerHTML = '<span class="ossc-menu-icon">✏️</span><span>Rename chapter</span>';
+    rename.innerHTML = '<span class="ossc-menu-icon">✏️</span><span>Edit chapter</span>';
     rename.addEventListener("click", () => {
       closeMenu();
-      renameChapter(chapter, index, card, onRename);
+      openChapterMetadataEditor(chapter, index, card, onRename);
     });
 
     const divider = document.createElement("div");
@@ -304275,7 +305319,11 @@ function openStudyPhotoPreview(src, alt, fallbackSrc) {
     blackNode.replaceChildren();
   }
 
-  window.olympusStudyPlayerHeaders = Object.freeze({ update, clear });
+  window.olympusStudyPlayerHeaders = Object.freeze({
+  update,
+  clear,
+  resolveFideProfile: getFideProfile
+});
 
   // Recover an active chapter if the Study importer selected it before this
   // isolated add-on finished loading.
