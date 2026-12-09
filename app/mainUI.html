@@ -152590,17 +152590,27 @@ window.saveCurrentChapterToSupabase = async function() {
     }
 
     const chapterMoves = buildPGNFromTree(tree);
+    // Preserve every source PGN header so chapter information survives
+    // Save Study → Supabase → Reopen Study, including less-common FIDE/broadcast tags.
     const sourcePgn = String(ch.pgn || "");
 
-    function readStudyHeader(tag) {
-      const match = sourcePgn.match(
-        new RegExp("\\[" + tag + "\\s+\"([^\"]*)\"\\]", "i")
-      );
-      return match ? match[1].trim() : "";
+    function parseStudySourceHeaders(pgnText) {
+      const found = [];
+      const headerPattern = /^\s*\[([A-Za-z][A-Za-z0-9_]*)\s+"((?:[^"\\]|\\.)*)"\]\s*$/gm;
+      let match;
+
+      while ((match = headerPattern.exec(String(pgnText || ""))) !== null) {
+        found.push({
+          tag: match[1],
+          value: match[2].replace(/\\"/g, '"').replace(/\\\\/g, "\\")
+        });
+      }
+
+      return found;
     }
 
     function createStudyHeader(tag, value) {
-      const cleanValue = String(value || "")
+      const cleanValue = String(value ?? "")
         .replace(/\\/g, "\\\\")
         .replace(/"/g, '\\"')
         .replace(/[\r\n]/g, " ")
@@ -152610,38 +152620,66 @@ window.saveCurrentChapterToSupabase = async function() {
       return `[${tag} "${cleanValue}"]`;
     }
 
-    const whiteName = readStudyHeader("White");
-    const blackName = readStudyHeader("Black");
-    const whiteRating =
-      readStudyHeader("WhiteElo") || readStudyHeader("WhiteRating");
-    const blackRating =
-      readStudyHeader("BlackElo") || readStudyHeader("BlackRating");
-    const roundNumber = readStudyHeader("Round");
-    const boardNumber = readStudyHeader("Board");
-    const tournamentName =
-      readStudyHeader("Tournament") || readStudyHeader("Event");
-    const siteName = readStudyHeader("Site");
-    const gameDate = readStudyHeader("Date");
-    const annotatorName = readStudyHeader("Annotator");
-    const ecoCode = readStudyHeader("ECO");
-    const timeControl = readStudyHeader("TimeControl");
-    const savedResult = readStudyHeader("Result");
+    const sourceHeaders = parseStudySourceHeaders(sourcePgn);
+    const getSourceHeader = tag =>
+      sourceHeaders.find(header => header.tag.toLowerCase() === tag.toLowerCase())?.value || "";
 
-    const preservedPlayerHeaders = [
-      createStudyHeader("White", whiteName),
-      createStudyHeader("Black", blackName),
-      createStudyHeader("WhiteElo", whiteRating),
-      createStudyHeader("BlackElo", blackRating),
-      createStudyHeader("Round", roundNumber),
-      createStudyHeader("Board", boardNumber),
-      createStudyHeader("Tournament", tournamentName),
-      createStudyHeader("Site", siteName),
-      createStudyHeader("Date", gameDate),
-      createStudyHeader("Annotator", annotatorName),
-      createStudyHeader("ECO", ecoCode),
-      createStudyHeader("TimeControl", timeControl),
-      createStudyHeader("Result", savedResult)
-    ].filter(Boolean).join("\n");
+    const originalEvent =
+      getSourceHeader("OriginalEvent") ||
+      (
+        getSourceHeader("Event") &&
+        !/^Study\s*:/i.test(getSourceHeader("Event"))
+          ? getSourceHeader("Event")
+          : ""
+      );
+
+    // Event is used by the existing multi-chapter Study container. Preserve
+    // the original game Event separately, while retaining every other PGN tag.
+    const reservedStudyTags = new Set([
+      "event",
+      "chaptername",
+      "source",
+      "fen",
+      "setup"
+    ]);
+
+    const preservedHeaderLines = sourceHeaders
+      .filter(header => !reservedStudyTags.has(header.tag.toLowerCase()))
+      .map(header => createStudyHeader(header.tag, header.value))
+      .filter(Boolean);
+
+    // Keep original event metadata available after the Study wrapper replaces Event.
+    if (
+      originalEvent &&
+      !sourceHeaders.some(header => header.tag.toLowerCase() === "originalevent")
+    ) {
+      preservedHeaderLines.push(
+        createStudyHeader("OriginalEvent", originalEvent)
+      );
+    }
+
+    const originalSource = getSourceHeader("OriginalSource") ||
+      (
+        getSourceHeader("Source") &&
+        getSourceHeader("Source") !== "Olympus Study"
+          ? getSourceHeader("Source")
+          : ""
+      );
+
+    if (
+      originalSource &&
+      !sourceHeaders.some(header => header.tag.toLowerCase() === "originalsource")
+    ) {
+      preservedHeaderLines.push(
+        createStudyHeader("OriginalSource", originalSource)
+      );
+    }
+
+    const preservedPlayerHeaders = preservedHeaderLines.join("\n");
+    const originalVariant = getSourceHeader("Variant");
+    const variantHeader = originalVariant
+      ? ""
+      : '[Variant "From Position"]';
 
     let fenHeader = "";
 
@@ -152661,7 +152699,7 @@ window.saveCurrentChapterToSupabase = async function() {
 [ChapterName "${safeChapterTitle}"]
 ${preservedPlayerHeaders}
 [Source "Olympus Study"]
-[Variant "From Position"]
+${variantHeader}
 ${fenHeader}
 
 ${chapterMoves} *
@@ -153167,128 +153205,258 @@ function updateStudyChapterLabel(element, chapter, index) {
 
   const pgn = String(chapter.pgn || "");
 
-  // Read an individual PGN header.
+  // Read PGN tags case-insensitively and safely decode escaped quotes.
   function getTag(tag) {
-
+    const escaped = tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const match = pgn.match(
-      new RegExp("\\[" + tag + "\\s+\"([^\"]*)\"\\]", "i")
+      new RegExp("^\\s*\\[" + escaped + "\\s+\"((?:[^\"\\\\]|\\\\.)*)\"\\]", "im")
     );
-
-    return match ? match[1].trim() : "";
+    return match
+      ? match[1].replace(/\\"/g, '"').replace(/\\\\/g, "\\").trim()
+      : "";
   }
 
-  // Ignore missing or unrated values.
-  function cleanRating(value) {
-
-    const rating = String(value || "").trim();
-
-    if (
-      !rating ||
-      /^(?:\?|0|-|na|n\/a|unknown)$/i.test(rating)
-    ) {
-      return "";
-    }
-
-    return rating;
+  function cleanValue(value) {
+    const result = String(value || "").trim();
+    return /^(?:\?|0|-|na|n\/a|unknown)$/i.test(result) ? "" : result;
   }
 
-  // Player names.
   const white = getTag("White");
   const black = getTag("Black");
+  const whiteTitle = cleanValue(getTag("WhiteTitle"));
+  const blackTitle = cleanValue(getTag("BlackTitle"));
 
-  // Official PGN Elo headers.
-  const whiteElo = cleanRating(
-    getTag("WhiteElo") || getTag("WhiteRating")
-  );
+  const whiteElo = cleanValue(getTag("WhiteElo") || getTag("WhiteRating"));
+  const blackElo = cleanValue(getTag("BlackElo") || getTag("BlackRating"));
+  const roundNumber = cleanValue(getTag("Round"));
+  const boardNumber = cleanValue(getTag("Board"));
 
-  const blackElo = cleanRating(
-    getTag("BlackElo") || getTag("BlackRating")
-  );
-
-  // Tournament information.
-const roundNumber = cleanRating(
-  getTag("Round")
-);
-
-const boardNumber = cleanRating(
-  getTag("Board")
-);
-
-  // Clear previous rendering.
+  // Clear previous rendering, preserving the original chapter object/data.
   element.replaceChildren();
 
-  // =====================================
-  // CHAPTER TITLE
-  // =====================================
-
+  // Main chapter heading.
   const titleLine = document.createElement("span");
-
   titleLine.className = "study-chapter-title";
-
-  titleLine.textContent =
-    `${index + 1}. ${chapter.title || "Untitled Chapter"}`;
-
   titleLine.style.display = "block";
+
+  // ============================================
+// ♟️ EXTRACT RESULT FOR COLOURED BADGES
+// ============================================
+
+const originalChapterTitle =
+  String(chapter.title || "Untitled Chapter");
+
+const titleResultMatch = originalChapterTitle.match(
+  /\s*[•·]\s*(1-0|0-1|1\/2-1\/2|\*)\s*$/i
+);
+
+const chapterResult =
+  getTag("Result") ||
+  (titleResultMatch ? titleResultMatch[1] : "");
+
+// Remove plain-text result from chapter heading.
+const cleanChapterTitle = originalChapterTitle
+  .replace(
+    /\s*[•·]\s*(1-0|0-1|1\/2-1\/2|\*)\s*$/i,
+    ""
+  )
+  .trim();
+
+const fullTitle =
+  `${index + 1}. ${cleanChapterTitle || originalChapterTitle}`;
+
+  // Add the title badge immediately after the player's name when that name
+  // appears in the chapter title. Names remain styled by the chapter's theme.
+  const titleEntries = [
+    { name: white, title: whiteTitle },
+    { name: black, title: blackTitle }
+  ].filter(item => item.name && item.title);
+
+  const titleMatches = [];
+  const lowerTitle = fullTitle.toLocaleLowerCase();
+
+  titleEntries.forEach(entry => {
+    const lowerName = entry.name.toLocaleLowerCase();
+    let from = 0;
+    let at = lowerTitle.indexOf(lowerName, from);
+
+    while (at !== -1) {
+      const endAt = at + entry.name.length;
+      const overlaps = titleMatches.some(existing =>
+        at < existing.end && endAt > existing.start
+      );
+
+      if (!overlaps) {
+        titleMatches.push({
+          start: at,
+          end: endAt,
+          title: entry.title
+        });
+        break;
+      }
+
+      from = endAt;
+      at = lowerTitle.indexOf(lowerName, from);
+    }
+  });
+
+  titleMatches.sort((a, b) => a.start - b.start);
+
+  let cursor = 0;
+  titleMatches.forEach(match => {
+    if (match.start < cursor) return;
+
+    if (match.start > cursor) {
+      titleLine.appendChild(
+        document.createTextNode(fullTitle.slice(cursor, match.start))
+      );
+    }
+
+// ⭐ Display player title BEFORE player name.
+const badge = document.createElement("span");
+
+badge.className = "study-chapter-title-badge";
+badge.textContent = `${match.title} `;
+badge.style.color = "#35e6ff";
+badge.style.fontWeight = "900";
+badge.style.marginRight = "4px";
+badge.style.textShadow = "0 0 8px rgba(53,230,255,.22)";
+badge.style.whiteSpace = "nowrap";
+
+titleLine.appendChild(badge);
+
+// Player name follows the title.
+titleLine.appendChild(
+  document.createTextNode(fullTitle.slice(match.start, match.end))
+);
+
+    cursor = match.end;
+  });
+
+  if (cursor < fullTitle.length) {
+    titleLine.appendChild(
+      document.createTextNode(fullTitle.slice(cursor))
+    );
+  }
+
+  // ============================================
+// 🏆 LICHESS-STYLE GAME RESULT BADGES
+// ============================================
+
+if (chapterResult) {
+
+  const resultGroup = document.createElement("span");
+
+  resultGroup.className = "study-chapter-result";
+
+  resultGroup.style.display = "inline-flex";
+  resultGroup.style.alignItems = "center";
+  resultGroup.style.gap = "4px";
+  resultGroup.style.marginLeft = "8px";
+  resultGroup.style.verticalAlign = "middle";
+
+  function createResultPill(label, background) {
+
+    const pill = document.createElement("span");
+
+    pill.textContent = label;
+
+    pill.style.display = "inline-flex";
+    pill.style.alignItems = "center";
+    pill.style.justifyContent = "center";
+
+    pill.style.minWidth = "20px";
+    pill.style.padding = "3px 6px";
+
+    pill.style.borderRadius = "6px";
+
+    pill.style.background = background;
+    pill.style.color = "#ffffff";
+
+    pill.style.fontSize = "11px";
+    pill.style.fontWeight = "900";
+    pill.style.lineHeight = "1.2";
+
+    resultGroup.appendChild(pill);
+  }
+
+  const result = chapterResult.trim();
+
+  if (result === "1-0") {
+
+    createResultPill("1", "#269B55");
+
+    const separator = document.createElement("span");
+    separator.textContent = "–";
+    separator.style.color = "#aeb4c7";
+
+    resultGroup.appendChild(separator);
+
+    createResultPill("0", "#dc3545");
+
+  } else if (result === "0-1") {
+
+    createResultPill("0", "#dc3545");
+
+    const separator = document.createElement("span");
+    separator.textContent = "–";
+    separator.style.color = "#aeb4c7";
+
+    resultGroup.appendChild(separator);
+
+    createResultPill("1", "#269B55");
+
+  } else if (result === "1/2-1/2") {
+
+    createResultPill("½", "#64748b");
+
+  } else if (result === "*") {
+
+    createResultPill("*", "#64748b");
+
+  }
+
+  if (resultGroup.children.length) {
+    titleLine.appendChild(resultGroup);
+  }
+}
 
   element.appendChild(titleLine);
 
-  // =====================================
-  // PLAYER RATINGS
-  // =====================================
+  // Secondary metadata row: player names, titles and Elo remain in the
+  // existing light/white secondary text colour.
+  const ratingParts = [];
 
- if (
-  whiteElo ||
-  blackElo ||
-  roundNumber ||
-  boardNumber
-) {
+  if (white) {
+    const descriptor = `${whiteTitle ? `${whiteTitle} ` : ""}${white}`;
+    ratingParts.push(`♔ ${descriptor}${whiteElo ? `: ${whiteElo}` : ""}`);
+  } else if (whiteElo) {
+    ratingParts.push(`♔ White: ${whiteElo}`);
+  }
 
+  if (black) {
+    const descriptor = `${blackTitle ? `${blackTitle} ` : ""}${black}`;
+    ratingParts.push(`♚ ${descriptor}${blackElo ? `: ${blackElo}` : ""}`);
+  } else if (blackElo) {
+    ratingParts.push(`♚ Black: ${blackElo}`);
+  }
+
+  if (roundNumber) ratingParts.push(`🎯 Round ${roundNumber}`);
+  if (boardNumber) ratingParts.push(`📋 Board ${boardNumber}`);
+
+  if (ratingParts.length) {
     const ratingLine = document.createElement("span");
-
     ratingLine.className = "study-chapter-ratings";
-
-    const ratingParts = [];
-
-    if (whiteElo) {
-
-      ratingParts.push(
-        `♔ ${white || "White"}: ${whiteElo}`
-      );
-
-    }
-
-    if (blackElo) {
-
-      ratingParts.push(
-        `♚ ${black || "Black"}: ${blackElo}`
-      );
-
-    }
-
-    // Tournament round.
-if (roundNumber) {
-  ratingParts.push(`🎯 Round ${roundNumber}`);
-}
-
-// Board number.
-if (boardNumber) {
-  ratingParts.push(`📋 Board ${boardNumber}`);
-}
-
     ratingLine.textContent = ratingParts.join("  •  ");
-
-    // Compact secondary information.
     ratingLine.style.display = "block";
     ratingLine.style.marginTop = "4px";
     ratingLine.style.fontSize = "12px";
     ratingLine.style.fontWeight = "500";
     ratingLine.style.lineHeight = "1.5";
-    ratingLine.style.color = "#aeb4c7";
+    ratingLine.style.color = "#e5e7eb";
     ratingLine.style.whiteSpace = "normal";
-
     element.appendChild(ratingLine);
   }
-
 }
 
 // ===============================
@@ -153403,18 +153571,33 @@ div.className = "study-chapter";
 // ♟️ Render chapter title + player ratings.
 updateStudyChapterLabel(div, ch, idx);
 
-// 🖱 Right-click to rename chapter
+// 🖱 Right-click opens the isolated Study Chapter menu.
 div.addEventListener("contextmenu", (e) => {
-  e.preventDefault(); // stop browser menu
+  e.preventDefault();
+  e.stopPropagation();
 
-  const newName = prompt("Rename chapter:", ch.title);
-  if (!newName || !newName.trim()) return;
+  if (typeof window.olympusShowStudyChapterMenu === "function") {
+    window.olympusShowStudyChapterMenu(
+      e,
+      idx,
+      div,
+      ch,
+      (nextName, chapter) => {
+        // This callback runs inside the Study module, where its private state
+        // and renderer helpers are available.
+        chapter.title = nextName;
+        studyState.chapters[idx].title = nextName;
 
-  // 🔥 Update in memory only
-  studyState.chapters[idx].title = newName.trim();
+        updateStudyChapterLabel(div, chapter, idx);
 
-  // 🔄 Re-render UI
-  renderStudyChapters();
+        const heading = document.getElementById("studyTitle");
+        if (heading && studyState.currentChapterIndex === idx) {
+          heading.textContent =
+            `${currentStudyTitle || "Study"} • ${studyState.chapters.length} Chapters • ${chapter.title}`;
+        }
+      }
+    );
+  }
 });
 
 // 🔹 Copy Button
@@ -289914,7 +290097,8 @@ state.dom.notationWrap.classList.toggle(
           <nav id="${FILTER_ID}Tabs" aria-label="Filter categories">
             <button type="button" class="osf-active" data-osf-tab="players">Game data</button>
             <button type="button" data-osf-tab="tournament">Round & ratings</button>
-            <button type="button" data-osf-tab="advanced">Additional filters</button>
+            <button type="button" data-osf-tab="metadata">Game information</button>
+          
           </nav>
 
           <form id="${FILTER_ID}Form" autocomplete="off">
@@ -289953,18 +290137,98 @@ state.dom.notationWrap.classList.toggle(
                   <div class="osf-note">Choose one or more outcomes. Leave all unchecked to include every result.</div>
                 </div>
 
-                <div class="osf-card" style="grid-column:1/-1">
-                  <h3 class="osf-card-title">Time control</h3>
-                  <div class="osf-options">
-                    <label class="osf-check"><input type="checkbox" name="timeControl" value="slow"> Classical / Slow</label>
-                    <label class="osf-check"><input type="checkbox" name="timeControl" value="rapid"> Rapid</label>
-                    <label class="osf-check"><input type="checkbox" name="timeControl" value="blitz"> Blitz</label>
-                    <label class="osf-check"><input type="checkbox" name="timeControl" value="bullet"> Bullet</label>
-                    <label class="osf-check"><input type="checkbox" name="timeControl" value="unknown"> Not specified</label>
-                  </div>
-                  <div class="osf-note">Uses each game's PGN TimeControl header. Missing headers match “Not specified”.</div>
-                </div>
-              </div>
+    
+<!-- TIME CONTROL — LEFT -->
+<div class="osf-card">
+  <h3 class="osf-card-title">Time control</h3>
+
+  <div class="osf-options">
+    <label class="osf-check">
+      <input type="checkbox" name="timeControl" value="slow">
+      Classical / Slow
+    </label>
+
+    <label class="osf-check">
+      <input type="checkbox" name="timeControl" value="rapid">
+      Rapid
+    </label>
+
+    <label class="osf-check">
+      <input type="checkbox" name="timeControl" value="blitz">
+      Blitz
+    </label>
+
+    <label class="osf-check">
+      <input type="checkbox" name="timeControl" value="bullet">
+      Bullet
+    </label>
+
+    <label class="osf-check">
+      <input type="checkbox" name="timeControl" value="unknown">
+      Not specified
+    </label>
+  </div>
+
+  <div class="osf-note">
+    Uses each game's PGN TimeControl header.
+    Missing headers match “Not specified”.
+  </div>
+</div>
+
+<!-- UNIVERSAL TEXT SEARCH — RIGHT -->
+<div class="osf-card">
+ <h3 class="osf-card-title">🌐 Universal Search (All PGN Metadata)</h3>
+
+  <div class="osf-field">
+    <label for="${FILTER_ID}Text">
+      Any header / chapter text
+    </label>
+
+    <input
+      id="${FILTER_ID}Text"
+      name="text"
+      type="text"
+      placeholder="Search title, players, event, ECO, ratings, round, tournament, etc..."
+    >
+  </div>
+
+  <div class="osf-note">
+    Partial text is matched as you type it;
+    click Search or press Enter to apply.
+  </div>
+</div>
+
+<!-- GAME LENGTH — FULL WIDTH -->
+<div class="osf-card" style="grid-column:1/-1">
+  <h3 class="osf-card-title">Game length</h3>
+
+  <div class="osf-field">
+    <label>Full moves range</label>
+
+    <div class="osf-two">
+      <input
+        name="movesMin"
+        type="number"
+        min="0"
+        step="1"
+        placeholder="Minimum moves"
+      >
+
+      <input
+        name="movesMax"
+        type="number"
+        min="0"
+        step="1"
+        placeholder="Maximum moves"
+      >
+    </div>
+  </div>
+
+  <div class="osf-note">
+    Counts main-line moves and ignores comments and side variations.
+  </div>
+</div>
+
             </section>
 
             <section class="osf-pane" data-osf-pane="tournament">
@@ -290026,30 +290290,123 @@ state.dom.notationWrap.classList.toggle(
               </div>
             </section>
 
-            <section class="osf-pane" data-osf-pane="advanced">
+            <section class="osf-pane" data-osf-pane="metadata">
               <div class="osf-grid">
                 <div class="osf-card">
-                  <h3 class="osf-card-title">Game length</h3>
+                  <h3 class="osf-card-title">Tournament & event</h3>
                   <div class="osf-field">
-                    <label>Full moves range</label>
-                    <div class="osf-two">
-                      <input name="movesMin" type="number" min="0" step="1" placeholder="Minimum moves">
-                      <input name="movesMax" type="number" min="0" step="1" placeholder="Maximum moves">
-                    </div>
+                    <label>Event / tournament</label>
+                    <input name="event" type="text" placeholder="Event name contains…">
                   </div>
-                  <div class="osf-note">Counts main-line moves and ignores comments and side variations.</div>
+                  <div class="osf-field">
+                    <label>Location / venue</label>
+                    <input name="site" type="text" placeholder="City, venue or site…">
+                  </div>
+                  <div class="osf-field">
+                    <label>Event country</label>
+                    <input name="country" type="text" placeholder="Country or country code…">
+                  </div>
+                  <div class="osf-field">
+                    <label>Annotator</label>
+                    <input name="annotator" type="text" placeholder="Annotator name…">
+                  </div>
+                  <div class="osf-field">
+                    <label>Broadcast name</label>
+                    <input name="broadcastName" type="text" placeholder="Broadcast name…">
+                  </div>
                 </div>
 
                 <div class="osf-card">
-                  <h3 class="osf-card-title">Text search</h3>
+                  <h3 class="osf-card-title">Player titles & FIDE IDs</h3>
                   <div class="osf-field">
-                    <label for="${FILTER_ID}Text">Any header / chapter text</label>
-                    <input id="${FILTER_ID}Text" name="text" type="text" placeholder="Search title, players, event, ECO, ratings…">
+                    <label>White title</label>
+                    <input name="whiteTitle" type="text" placeholder="GM, IM, FM, WGM…">
                   </div>
-                  <div class="osf-note">Partial text is matched as you type it; click Search or press Enter to apply.</div>
+                  <div class="osf-field">
+                    <label>Black title</label>
+                    <input name="blackTitle" type="text" placeholder="GM, IM, FM, WGM…">
+                  </div>
+                  <div class="osf-field">
+                    <label>White FIDE ID</label>
+                    <input name="whiteFideId" type="text" inputmode="numeric" placeholder="White FIDE ID…">
+                  </div>
+                  <div class="osf-field">
+                    <label>Black FIDE ID</label>
+                    <input name="blackFideId" type="text" inputmode="numeric" placeholder="Black FIDE ID…">
+                  </div>
+                  <div class="osf-field">
+                    <label>Any player FIDE ID</label>
+                    <input name="anyFideId" type="text" inputmode="numeric" placeholder="Search either FIDE ID…">
+                  </div>
+                </div>
+
+                <div class="osf-card">
+                  <h3 class="osf-card-title">Game dates</h3>
+                  <div class="osf-field">
+                    <label>Game date range</label>
+                    <div class="osf-two">
+                      <input name="dateFrom" type="date" aria-label="From game date">
+                      <input name="dateTo" type="date" aria-label="To game date">
+                    </div>
+                  </div>
+                  <div class="osf-field" style="margin-top:10px">
+                    <label>Event date range</label>
+                    <div class="osf-two">
+                      <input name="eventDateFrom" type="date" aria-label="From event date">
+                      <input name="eventDateTo" type="date" aria-label="To event date">
+                    </div>
+                  </div>
+                  <div class="osf-note">Reads Date / UTCDate and EventDate PGN headers. Games without a usable date do not match a selected date range.</div>
+                </div>
+
+                <div class="osf-card">
+                  <h3 class="osf-card-title">Opening & time details</h3>
+                  <div class="osf-field">
+                    <label>ECO code</label>
+                    <input name="eco" type="text" placeholder="For example C42 or D30…">
+                  </div>
+                  <div class="osf-field">
+                    <label>Opening name</label>
+                    <input name="opening" type="text" placeholder="Opening name contains…">
+                  </div>
+                  <div class="osf-field">
+                    <label>Full time-control header</label>
+                    <input name="rawTimeControl" type="text" placeholder="For example 120'/40m + 30'/end…">
+                  </div>
+                  <div class="osf-field">
+                    <label>Variant</label>
+                    <input name="variant" type="text" placeholder="Standard, Chess960…">
+                  </div>
+                  <div class="osf-field">
+                    <label>Language</label>
+                    <input name="language" type="text" placeholder="Language header…">
+                  </div>
+                  <div class="osf-field">
+                    <label>Event type</label>
+                    <input name="eventType" type="text" placeholder="Event type…">
+                  </div>
+                  <div class="osf-field">
+                    <label>Number of event rounds</label>
+                    <input name="eventRounds" type="text" inputmode="numeric" placeholder="Event rounds…">
+                  </div>
+                </div>
+
+                <div class="osf-card">
+                  <h3 class="osf-card-title">Broadcast links</h3>
+                  <div class="osf-field">
+                    <label>Broadcast URL</label>
+                    <input name="broadcastUrl" type="text" placeholder="Search broadcast link…">
+                  </div>
+                  <div class="osf-field">
+                    <label>Game URL</label>
+                    <input name="gameUrl" type="text" placeholder="Search game link…">
+                  </div>
+                  <div class="osf-note">These fields search the PGN BroadcastURL and GameURL headers when provided.</div>
                 </div>
               </div>
             </section>
+
+
           </form>
         </div>
 
@@ -290230,6 +290587,29 @@ state.dom.notationWrap.classList.toggle(
       whiteEloMax: number("whiteEloMax"),
       blackEloMin: number("blackEloMin"),
       blackEloMax: number("blackEloMax"),
+      whiteTitle: value("whiteTitle").toLowerCase(),
+      blackTitle: value("blackTitle").toLowerCase(),
+      whiteFideId: value("whiteFideId").toLowerCase(),
+      blackFideId: value("blackFideId").toLowerCase(),
+      anyFideId: value("anyFideId").toLowerCase(),
+      event: value("event").toLowerCase(),
+      site: value("site").toLowerCase(),
+      country: value("country").toLowerCase(),
+      annotator: value("annotator").toLowerCase(),
+      broadcastName: value("broadcastName").toLowerCase(),
+      dateFrom: value("dateFrom"),
+      dateTo: value("dateTo"),
+      eventDateFrom: value("eventDateFrom"),
+      eventDateTo: value("eventDateTo"),
+      eco: value("eco").toLowerCase(),
+      opening: value("opening").toLowerCase(),
+      rawTimeControl: value("rawTimeControl").toLowerCase(),
+      variant: value("variant").toLowerCase(),
+      language: value("language").toLowerCase(),
+      eventType: value("eventType").toLowerCase(),
+      eventRounds: value("eventRounds").toLowerCase(),
+      broadcastUrl: value("broadcastUrl").toLowerCase(),
+      gameUrl: value("gameUrl").toLowerCase(),
       movesMin: number("movesMin"),
       movesMax: number("movesMax"),
       text: value("text").toLowerCase()
@@ -290244,6 +290624,12 @@ state.dom.notationWrap.classList.toggle(
       c.eloMin !== null || c.eloMax !== null ||
       c.whiteEloMin !== null || c.whiteEloMax !== null ||
       c.blackEloMin !== null || c.blackEloMax !== null ||
+      c.whiteTitle || c.blackTitle ||
+      c.whiteFideId || c.blackFideId || c.anyFideId ||
+      c.event || c.site || c.country || c.annotator || c.broadcastName ||
+      c.dateFrom || c.dateTo || c.eventDateFrom || c.eventDateTo ||
+      c.eco || c.opening || c.rawTimeControl || c.variant ||
+      c.language || c.eventType || c.eventRounds || c.broadcastUrl || c.gameUrl ||
       c.movesMin !== null || c.movesMax !== null || c.text
     );
   }
@@ -290295,7 +290681,17 @@ state.dom.notationWrap.classList.toggle(
     const value = String(raw || "").trim();
     if (!value || value === "?" || value === "-") return "unknown";
 
-    // For staged controls (e.g. 40/7200:3600+30), use the first stage.
+    // PGN broadcasters sometimes express base time in minutes (e.g. 120'/40m).
+    const minuteNotation = value.match(/(\d+(?:\.\d+)?)\s*['′]/);
+    if (minuteNotation) {
+      const effectiveSeconds = Number(minuteNotation[1]) * 60;
+      if (effectiveSeconds < 180) return "bullet";
+      if (effectiveSeconds < 600) return "blitz";
+      if (effectiveSeconds <= 3600) return "rapid";
+      return "slow";
+    }
+
+    // Standard PGN controls are seconds or seconds+increment.
     const firstStage = value.split(":")[0];
     const stage = firstStage.includes("/")
       ? firstStage.slice(firstStage.lastIndexOf("/") + 1)
@@ -290307,7 +290703,6 @@ state.dom.notationWrap.classList.toggle(
     const increment = Number(match[2] || 0);
     if (!Number.isFinite(baseSeconds) || baseSeconds < 0) return "unknown";
 
-    // A simple effective-time estimate: base time + 40 increments.
     const effectiveSeconds = baseSeconds + increment * 40;
     if (effectiveSeconds < 180) return "bullet";
     if (effectiveSeconds < 600) return "blitz";
@@ -290322,6 +290717,13 @@ state.dom.notationWrap.classList.toggle(
     if (cached && cached.pgn === pgn && cached.title === title) return cached.meta;
 
     const get = tag => tagFromPgn(pgn, tag);
+    const getFirst = (...tags) => {
+      for (const tag of tags) {
+        const value = get(tag);
+        if (value) return value;
+      }
+      return "";
+    };
 
     let result = get("Result");
     if (!result) {
@@ -290333,33 +290735,79 @@ state.dom.notationWrap.classList.toggle(
     }
     if (!/^(1-0|0-1|1\/2-1\/2|\*)$/.test(result)) result = "*";
 
-    const whiteElo = numericTag(get("WhiteElo") || get("WhiteRating"));
-    const blackElo = numericTag(get("BlackElo") || get("BlackRating"));
+    const whiteElo = numericTag(getFirst("WhiteElo", "WhiteRating"));
+    const blackElo = numericTag(getFirst("BlackElo", "BlackRating"));
     const roundRaw = get("Round");
     const boardRaw = get("Board");
     const timeControl = get("TimeControl");
 
-    // Search the chapter title and every PGN header, not move text.
+    const originalEvent = getFirst("OriginalEvent", "Event");
+    const event = getFirst("OriginalEvent", "Tournament", "Event");
     const allHeaders = (pgn.match(/^\s*\[[^\r\n]*\]\s*$/gm) || []).join(" ");
-    const haystack = `${title} ${allHeaders}`.toLowerCase();
 
     const meta = {
       title,
       white: get("White"),
       black: get("Black"),
+      whiteTitle: get("WhiteTitle"),
+      blackTitle: get("BlackTitle"),
+      whiteFideId: getFirst("WhiteFideId", "WhiteFideID", "WhiteFID"),
+      blackFideId: getFirst("BlackFideId", "BlackFideID", "BlackFID"),
       whiteElo,
       blackElo,
       result,
       round: numericTag(roundRaw),
+      roundRaw,
       board: numericTag(boardRaw),
+      boardRaw,
+      event,
+      tournament: get("Tournament"),
+      site: get("Site"),
+      country: getFirst("EventCountry", "Country"),
+      date: (
+        normalizePgnDate(get("Date")) ? get("Date") :
+        get("UTCDate")
+      ),
+      eventDate: get("EventDate"),
+      annotator: get("Annotator"),
+      eco: get("ECO"),
+      opening: get("Opening"),
+      variant: get("Variant"),
       timeControl,
       timeClass: classifyTimeControl(timeControl),
+      broadcastName: get("BroadcastName"),
+      broadcastURL: get("BroadcastURL"),
+      gameURL: get("GameURL"),
+      language: get("Language"),
+      eventType: get("EventType"),
+      eventRounds: get("EventRounds"),
+      utcDate: get("UTCDate"),
+      utcTime: get("UTCTime"),
       moves: countMainlineMoves(pgn),
-      haystack
+      haystack: `${title} ${allHeaders}`.toLowerCase()
     };
 
     state.metadataCache.set(chapter, { pgn, title, meta });
     return meta;
+  }
+
+  function normalizePgnDate(value) {
+    const match = String(value || "").trim().match(/^(\d{4})[.\-/](\d{2})[.\-/](\d{2})$/);
+    return match ? `${match[1]}${match[2]}${match[3]}` : "";
+  }
+
+  function withinDateRange(value, from, to) {
+    if (!from && !to) return true;
+
+    const key = normalizePgnDate(value);
+    if (!key) return false;
+
+    const min = from ? String(from).replace(/\D/g, "") : "";
+    const max = to ? String(to).replace(/\D/g, "") : "";
+
+    if (min && key < min) return false;
+    if (max && key > max) return false;
+    return true;
   }
 
   function withinRange(value, min, max) {
@@ -290409,6 +290857,39 @@ state.dom.notationWrap.classList.toggle(
 
     if (c.results.length && !c.results.includes(meta.result)) return false;
     if (c.timeControls.length && !c.timeControls.includes(meta.timeClass)) return false;
+
+    // Player titles and FIDE identifiers.
+    if (c.whiteTitle && !contains(meta.whiteTitle, c.whiteTitle)) return false;
+    if (c.blackTitle && !contains(meta.blackTitle, c.blackTitle)) return false;
+    if (c.whiteFideId && !contains(meta.whiteFideId, c.whiteFideId)) return false;
+    if (c.blackFideId && !contains(meta.blackFideId, c.blackFideId)) return false;
+    if (c.anyFideId &&
+        !contains(meta.whiteFideId, c.anyFideId) &&
+        !contains(meta.blackFideId, c.anyFideId)) return false;
+
+    // Tournament and broadcast metadata.
+    if (c.event &&
+        !contains(meta.event, c.event) &&
+        !contains(meta.tournament, c.event)) return false;
+    if (c.site && !contains(meta.site, c.site)) return false;
+    if (c.country && !contains(meta.country, c.country)) return false;
+    if (c.annotator && !contains(meta.annotator, c.annotator)) return false;
+    if (c.broadcastName && !contains(meta.broadcastName, c.broadcastName)) return false;
+
+    // Dates may come from Date / UTCDate and EventDate headers.
+    if (!withinDateRange(meta.date, c.dateFrom, c.dateTo)) return false;
+    if (!withinDateRange(meta.eventDate, c.eventDateFrom, c.eventDateTo)) return false;
+
+    // Opening and game format metadata.
+    if (c.eco && !contains(meta.eco, c.eco)) return false;
+    if (c.opening && !contains(meta.opening, c.opening)) return false;
+    if (c.rawTimeControl && !contains(meta.timeControl, c.rawTimeControl)) return false;
+    if (c.variant && !contains(meta.variant, c.variant)) return false;
+    if (c.language && !contains(meta.language, c.language)) return false;
+    if (c.eventType && !contains(meta.eventType, c.eventType)) return false;
+    if (c.eventRounds && !contains(meta.eventRounds, c.eventRounds)) return false;
+    if (c.broadcastUrl && !contains(meta.broadcastURL, c.broadcastUrl)) return false;
+    if (c.gameUrl && !contains(meta.gameURL, c.gameUrl)) return false;
 
     if (!withinRange(meta.round, c.roundMin, c.roundMax)) return false;
     if (!withinRange(meta.board, c.boardMin, c.boardMax)) return false;
@@ -301876,6 +302357,584 @@ height: 34px;
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", bind, { once:true });
   else bind();
   window.olympusRefreshEvalBars = schedule;
+})();
+</script>
+
+
+
+<script>
+/* ================================================================
+   OLYMPUS STUDY — CHAPTER CONTEXT MENU & PGN GAME INFORMATION
+   Isolated add-on: does not alter PGN moves, board state or chapter trees.
+   ================================================================ */
+(() => {
+  "use strict";
+
+  const STYLE_ID = "olympusStudyChapterInfoStyles";
+  const MENU_ID = "olympusStudyChapterContextMenu";
+  const MODAL_ID = "olympusStudyGameInfoModal";
+
+  let activeMenu = null;
+  let activeModal = null;
+
+  function addStyles() {
+    if (document.getElementById(STYLE_ID)) return;
+
+    const style = document.createElement("style");
+    style.id = STYLE_ID;
+    style.textContent = `
+      #${MENU_ID} {
+        position: fixed;
+        z-index: 100500;
+        min-width: 190px;
+        padding: 7px;
+        border: 1px solid rgba(92, 203, 235, .34);
+        border-radius: 12px;
+        background: linear-gradient(155deg, rgba(25, 34, 67, .98), rgba(11, 16, 36, .99));
+        box-shadow: 0 16px 42px rgba(0,0,0,.55), 0 0 18px rgba(54,203,235,.08);
+        backdrop-filter: blur(14px);
+        -webkit-backdrop-filter: blur(14px);
+        color: #f4f6ff;
+      }
+      #${MENU_ID} button {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        width: 100%;
+        padding: 10px 12px;
+        border: 0;
+        border-radius: 8px;
+        background: transparent;
+        color: #e8edff;
+        text-align: left;
+        font: inherit;
+        font-size: 13px;
+        cursor: pointer;
+      }
+      #${MENU_ID} button:hover,
+      #${MENU_ID} button:focus-visible {
+        outline: none;
+        background: rgba(65, 183, 215, .15);
+        color: #70eaff;
+      }
+      #${MENU_ID} .ossc-menu-icon {
+        width: 19px;
+        text-align: center;
+        opacity: .95;
+      }
+      #${MENU_ID} .ossc-menu-divider {
+        height: 1px;
+        margin: 5px 4px;
+        background: rgba(255,255,255,.09);
+      }
+
+      #${MODAL_ID} {
+        position: fixed;
+        inset: 0;
+        z-index: 100600;
+        display: none;
+        align-items: center;
+        justify-content: center;
+        padding: 18px;
+        background: rgba(3, 6, 18, .76);
+        backdrop-filter: blur(7px);
+        -webkit-backdrop-filter: blur(7px);
+      }
+      #${MODAL_ID}.ossc-open { display: flex; }
+      #${MODAL_ID} .ossc-dialog {
+        width: min(760px, 96vw);
+        max-height: min(86vh, 900px);
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+        border: 1px solid rgba(255, 215, 0, .27);
+        border-radius: 17px;
+        color: #edf1ff;
+        background:
+          radial-gradient(circle at 90% 0%, rgba(58, 117, 180, .17), transparent 32%),
+          linear-gradient(155deg, #1b2142, #0d1229 72%);
+        box-shadow: 0 24px 70px rgba(0,0,0,.62), 0 0 22px rgba(255,215,0,.06);
+      }
+      #${MODAL_ID} .ossc-header {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 14px;
+        padding: 16px 19px 13px;
+        border-bottom: 1px solid rgba(255,255,255,.09);
+      }
+      #${MODAL_ID} .ossc-heading {
+        margin: 0;
+        color: #ffe783;
+        font-size: 17px;
+        font-weight: 850;
+        letter-spacing: .01em;
+      }
+      #${MODAL_ID} .ossc-subheading {
+        margin-top: 5px;
+        color: #aebbd7;
+        font-size: 12px;
+        overflow-wrap: anywhere;
+      }
+      #${MODAL_ID} .ossc-close {
+        flex: 0 0 auto;
+        width: 32px;
+        height: 32px;
+        border: 1px solid rgba(255,255,255,.13);
+        border-radius: 9px;
+        color: #eaf0ff;
+        background: rgba(255,255,255,.06);
+        font-size: 19px;
+        cursor: pointer;
+      }
+      #${MODAL_ID} .ossc-body {
+        padding: 15px;
+        overflow: auto;
+        overscroll-behavior: contain;
+      }
+      #${MODAL_ID} .ossc-section {
+        margin-bottom: 13px;
+        overflow: hidden;
+        border: 1px solid rgba(133,164,224,.16);
+        border-radius: 12px;
+        background: rgba(8,14,34,.44);
+      }
+      #${MODAL_ID} .ossc-section-title {
+        padding: 10px 12px;
+        color: #7de8f3;
+        font-size: 11px;
+        font-weight: 900;
+        letter-spacing: .09em;
+        text-transform: uppercase;
+        border-bottom: 1px solid rgba(255,255,255,.07);
+      }
+      #${MODAL_ID} .ossc-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0,1fr));
+        gap: 1px;
+        background: rgba(255,255,255,.055);
+      }
+      #${MODAL_ID} .ossc-row {
+        min-width: 0;
+        padding: 10px 12px;
+        background: rgba(17,25,52,.94);
+      }
+      #${MODAL_ID} .ossc-label {
+        margin-bottom: 4px;
+        color: #92a2c3;
+        font-size: 10px;
+        font-weight: 800;
+        letter-spacing: .055em;
+        text-transform: uppercase;
+      }
+      #${MODAL_ID} .ossc-value {
+        color: #f1f5ff;
+        font-size: 13px;
+        line-height: 1.45;
+        overflow-wrap: anywhere;
+        word-break: break-word;
+      }
+      #${MODAL_ID} .ossc-empty {
+        padding: 22px 14px;
+        color: #9eabc7;
+        text-align: center;
+        font-size: 13px;
+      }
+      #${MODAL_ID} .ossc-footer {
+        display: flex;
+        justify-content: flex-end;
+        padding: 12px 16px;
+        border-top: 1px solid rgba(255,255,255,.08);
+      }
+      #${MODAL_ID} .ossc-done {
+        padding: 9px 17px;
+        border: 1px solid rgba(255,215,0,.35);
+        border-radius: 9px;
+        color: #14172b;
+        background: linear-gradient(135deg, #ffed9b, #ffd43b);
+        font-weight: 850;
+        cursor: pointer;
+      }
+      @media (max-width: 560px) {
+        #${MODAL_ID} { padding: 8px; }
+        #${MODAL_ID} .ossc-dialog { width: 100%; max-height: 94vh; border-radius: 13px; }
+        #${MODAL_ID} .ossc-body { padding: 10px; }
+        #${MODAL_ID} .ossc-grid { grid-template-columns: 1fr; }
+        #${MODAL_ID} .ossc-row { padding: 9px 11px; }
+      }
+    `;
+    document.head.appendChild(style);
+  }
+
+  function parseHeaders(pgn) {
+    const rows = [];
+    const pattern = /^\s*\[([A-Za-z][A-Za-z0-9_]*)\s+"((?:[^"\\]|\\.)*)"\]\s*$/gm;
+    let match;
+
+    while ((match = pattern.exec(String(pgn || ""))) !== null) {
+      rows.push({
+        tag: match[1],
+        value: match[2].replace(/\\"/g, '"').replace(/\\\\/g, "\\")
+      });
+    }
+
+    return rows;
+  }
+
+  const LABELS = {
+    White: "White player",
+    Black: "Black player",
+    WhiteElo: "White Elo",
+    BlackElo: "Black Elo",
+    WhiteRating: "White rating",
+    BlackRating: "Black rating",
+    WhiteTitle: "White title",
+    BlackTitle: "Black title",
+    WhiteFideId: "White FIDE ID",
+    BlackFideId: "Black FIDE ID",
+    WhiteFideID: "White FIDE ID",
+    BlackFideID: "Black FIDE ID",
+    Event: "Event",
+    OriginalEvent: "Event",
+    Tournament: "Tournament",
+    Site: "Location / site",
+    EventCountry: "Event country",
+    Country: "Country",
+    Date: "Game date",
+    UTCDate: "UTC date",
+    UTCTime: "UTC time",
+    EventDate: "Event dates",
+    EventRounds: "Event rounds",
+    Round: "Round",
+    Board: "Board",
+    Result: "Result",
+    Annotator: "Annotator",
+    TimeControl: "Time control",
+    ECO: "ECO code",
+    Opening: "Opening",
+    Variant: "Variant",
+    Termination: "Termination",
+    BroadcastName: "Broadcast name",
+    BroadcastURL: "Broadcast URL",
+    GameURL: "Game URL",
+    PlyCount: "Ply count",
+    EventCountry: "Event country",
+    EventType: "Event type",
+    Section: "Section",
+    Stage: "Stage",
+    UTCOffset: "UTC offset"
+  };
+
+  function humanizeTag(tag) {
+    if (LABELS[tag]) return LABELS[tag];
+    return String(tag)
+      .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+      .replace(/Fide Id/gi, "FIDE ID")
+      .replace(/Eco/gi, "ECO")
+      .replace(/Utc/gi, "UTC");
+  }
+
+  function closeMenu() {
+    if (activeMenu) {
+      activeMenu.remove();
+      activeMenu = null;
+    }
+  }
+
+  function closeInfoModal() {
+    if (activeModal) {
+      activeModal.remove();
+      activeModal = null;
+    }
+  }
+
+  // The isolated menu never reaches into the Study module's private state.
+  // The caller supplies the live chapter object and a scoped rename callback.
+  function renameChapter(chapter, index, card, onRename) {
+    if (!chapter || typeof chapter !== "object") return;
+
+    const nextName = prompt("Rename chapter:", chapter.title || "");
+    if (nextName === null || !nextName.trim()) return;
+
+    const cleanName = nextName.trim();
+
+    if (typeof onRename === "function") {
+      onRename(cleanName, chapter);
+    } else {
+      // Safe fallback for callers that do not provide a renderer callback.
+      chapter.title = cleanName;
+      const title = card?.querySelector?.(".study-chapter-title");
+      if (title) title.textContent = cleanName;
+    }
+  }
+
+  function appendInfoSection(body, heading, entries) {
+    if (!entries.length) return;
+
+    const section = document.createElement("section");
+    section.className = "ossc-section";
+
+    const title = document.createElement("div");
+    title.className = "ossc-section-title";
+    title.textContent = heading;
+    section.appendChild(title);
+
+    const grid = document.createElement("div");
+    grid.className = "ossc-grid";
+
+    entries.forEach(entry => {
+      const row = document.createElement("div");
+      row.className = "ossc-row";
+
+      const label = document.createElement("div");
+      label.className = "ossc-label";
+      label.textContent = humanizeTag(entry.tag);
+
+ const value = document.createElement("div");
+value.className = "ossc-value";
+
+const tagName = String(entry.tag || "").toLowerCase();
+const rawValue = String(entry.value || "").trim();
+
+// ============================================
+// 🔗 CLICKABLE BROADCAST & GAME URLS
+// ============================================
+
+if (
+  tagName === "broadcasturl" ||
+  tagName === "gameurl"
+) {
+
+  try {
+
+    const parsedURL = new URL(rawValue);
+
+    // Only allow secure web links.
+    if (
+      parsedURL.protocol === "https:" ||
+      parsedURL.protocol === "http:"
+    ) {
+
+      const link = document.createElement("a");
+
+      link.href = parsedURL.href;
+      link.textContent = rawValue;
+
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+
+      link.style.color = "#55DFFF";
+      link.style.textDecoration = "underline";
+      link.style.textUnderlineOffset = "3px";
+      link.style.cursor = "pointer";
+      link.style.overflowWrap = "anywhere";
+
+      link.addEventListener("mouseenter", () => {
+        link.style.color = "#FFE873";
+      });
+
+      link.addEventListener("mouseleave", () => {
+        link.style.color = "#55DFFF";
+      });
+
+      value.appendChild(link);
+
+    } else {
+      value.textContent = rawValue;
+    }
+
+  } catch (error) {
+
+    value.textContent = rawValue;
+
+  }
+
+} else {
+
+  value.textContent = entry.value;
+
+}
+
+      row.append(label, value);
+      grid.appendChild(row);
+    });
+
+    section.appendChild(grid);
+    body.appendChild(section);
+  }
+
+  function showGameInformation(chapter) {
+    if (!chapter || typeof chapter !== "object") return;
+
+    closeInfoModal();
+
+    const headers = parseHeaders(chapter.pgn);
+    const body = document.createElement("div");
+    body.className = "ossc-body";
+
+    const ignored = new Set([
+      "chaptername", "source", "fen", "setup"
+    ]);
+
+    // A saved Olympus Study uses Event for the containing Study name.
+    // OriginalEvent stores the PGN's original game/event label.
+    const hasOriginalEvent = headers.some(
+      item => item.tag.toLowerCase() === "originalevent"
+    );
+
+    const cleanHeaders = headers
+      .filter(item => !ignored.has(item.tag.toLowerCase()))
+      .filter(item => {
+        // Hide the synthetic Study-container Event; show only a real game Event.
+        if (
+          item.tag.toLowerCase() === "event" &&
+          /^Study\s*:/i.test(item.value)
+        ) return false;
+        return !!item.value && !/^(?:\?|-)$/i.test(item.value.trim());
+      })
+      .map(item => ({
+        tag:
+          item.tag.toLowerCase() === "originalevent" ? "Event" :
+          item.tag.toLowerCase() === "originalsource" ? "Original source" :
+          item.tag,
+        value: item.value
+      }));
+
+    const playerTags = cleanHeaders.filter(item =>
+      /^(white|black)(|elo|rating|title|fideid|fid)$/i.test(item.tag)
+    );
+    const otherTags = cleanHeaders.filter(item => !playerTags.includes(item));
+
+    if (!cleanHeaders.length) {
+      const empty = document.createElement("div");
+      empty.className = "ossc-empty";
+      empty.textContent = "This chapter does not contain additional PGN header information.";
+      body.appendChild(empty);
+    } else {
+      appendInfoSection(body, "Players & ratings", playerTags);
+      appendInfoSection(body, "Game & tournament information", otherTags);
+    }
+
+    const backdrop = document.createElement("div");
+    backdrop.id = MODAL_ID;
+    backdrop.className = "ossc-open";
+
+    const dialog = document.createElement("section");
+    dialog.className = "ossc-dialog";
+    dialog.setAttribute("role", "dialog");
+    dialog.setAttribute("aria-modal", "true");
+
+    const header = document.createElement("header");
+    header.className = "ossc-header";
+
+    const headingWrap = document.createElement("div");
+    const heading = document.createElement("h2");
+    heading.className = "ossc-heading";
+    heading.textContent = "♟ Game Information";
+
+    const subheading = document.createElement("div");
+    subheading.className = "ossc-subheading";
+    subheading.textContent = chapter.title || `Chapter ${index + 1}`;
+
+    headingWrap.append(heading, subheading);
+
+    const closeButton = document.createElement("button");
+    closeButton.type = "button";
+    closeButton.className = "ossc-close";
+    closeButton.setAttribute("aria-label", "Close game information");
+    closeButton.textContent = "×";
+    closeButton.addEventListener("click", closeInfoModal);
+
+    header.append(headingWrap, closeButton);
+
+    const footer = document.createElement("footer");
+    footer.className = "ossc-footer";
+    const done = document.createElement("button");
+    done.type = "button";
+    done.className = "ossc-done";
+    done.textContent = "Close";
+    done.addEventListener("click", closeInfoModal);
+    footer.appendChild(done);
+
+    dialog.append(header, body, footer);
+    backdrop.appendChild(dialog);
+    backdrop.addEventListener("click", event => {
+      if (event.target === backdrop) closeInfoModal();
+    });
+
+    document.body.appendChild(backdrop);
+    activeModal = backdrop;
+    closeMenu();
+    closeButton.focus();
+  }
+
+  function showContextMenu(event, index, card, chapter, onRename) {
+    // Chapter data is passed from the Study module's own lexical scope.
+    // This isolated menu must not reference private Study-module globals.
+    if (!chapter || typeof chapter !== "object") return;
+
+    event.preventDefault();
+    closeMenu();
+
+    const menu = document.createElement("div");
+    menu.id = MENU_ID;
+    menu.setAttribute("role", "menu");
+
+    const rename = document.createElement("button");
+    rename.type = "button";
+    rename.setAttribute("role", "menuitem");
+    rename.innerHTML = '<span class="ossc-menu-icon">✏️</span><span>Rename chapter</span>';
+    rename.addEventListener("click", () => {
+      closeMenu();
+      renameChapter(chapter, index, card, onRename);
+    });
+
+    const divider = document.createElement("div");
+    divider.className = "ossc-menu-divider";
+
+    const info = document.createElement("button");
+    info.type = "button";
+    info.setAttribute("role", "menuitem");
+    info.innerHTML = '<span class="ossc-menu-icon">ℹ️</span><span>Game information</span>';
+    info.addEventListener("click", () => showGameInformation(chapter));
+
+    menu.append(rename, divider, info);
+    document.body.appendChild(menu);
+    activeMenu = menu;
+
+    const x = Math.max(8, Math.min(event.clientX, window.innerWidth - 210));
+    const y = Math.max(8, Math.min(event.clientY, window.innerHeight - 105));
+    menu.style.left = `${x}px`;
+    menu.style.top = `${y}px`;
+
+    requestAnimationFrame(() => {
+      if (!activeMenu) return;
+      const rect = menu.getBoundingClientRect();
+      if (rect.right > window.innerWidth - 8) {
+        menu.style.left = `${Math.max(8, window.innerWidth - rect.width - 8)}px`;
+      }
+      if (rect.bottom > window.innerHeight - 8) {
+        menu.style.top = `${Math.max(8, window.innerHeight - rect.height - 8)}px`;
+      }
+    });
+  }
+
+  document.addEventListener("pointerdown", event => {
+    if (activeMenu && !activeMenu.contains(event.target)) closeMenu();
+  }, true);
+
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape") {
+      closeMenu();
+      closeInfoModal();
+    }
+  });
+
+  window.addEventListener("scroll", closeMenu, true);
+
+  window.olympusShowStudyChapterMenu = showContextMenu;
+
+  addStyles();
 })();
 </script>
 
