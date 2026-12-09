@@ -18227,7 +18227,7 @@ body:not(.admin-view) #openStudyPgnCardBtn {
   transition: all 0.2s ease;
 }
 
-/* Four compact, single-row shortcuts for administrators only. */
+/* Compact single-row Study shortcuts for administrators. */
 body.admin-view .study-top-actions {
   gap: 6px;
   width: 100%;
@@ -18280,6 +18280,19 @@ border-color: rgba(255,107,107,0.5);
 #clearStudyBtn:hover {
   background: rgba(255,77,77,0.15);
   box-shadow: 0 0 10px rgba(255,77,77,0.4);
+}
+
+/* 🔵 FIDE player directory shortcut — isolated from the other Study controls. */
+#olympusFideButton {
+  color: #74e4ee;
+  border-color: rgba(75, 205, 220, .52);
+  background: linear-gradient(135deg, rgba(27, 110, 130, .14), rgba(44, 67, 127, .16));
+  letter-spacing: .04em;
+  font-weight: 850;
+}
+#olympusFideButton:hover {
+  background: rgba(58, 190, 210, .17);
+  box-shadow: 0 0 10px rgba(58, 190, 210, .24);
 }
 
 /* ===============================
@@ -43016,6 +43029,23 @@ body.admin-view #lpDrawHelpWrapper {
 #study-section .osp-side-mark { flex: 0 0 auto; color: #d8deee; font-size: 12px; }
 #study-section .osp-player-title { flex: 0 0 auto; color: #ffd65a; font-weight: 950; }
 #study-section .osp-player-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* Clickable Study player name */
+#study-section .osp-player-name-clickable {
+  cursor: pointer;
+  transition: color .18s ease, text-shadow .18s ease;
+}
+
+#study-section .osp-player-name-clickable:hover {
+  color: #75e7f4 !important;
+  text-decoration: none !important;
+  text-shadow: 0 0 8px rgba(66,229,255,.25);
+}
+
+#study-section .osp-player-name-clickable:focus-visible {
+  outline: 2px solid #42e5ff;
+  outline-offset: 3px;
+  border-radius: 3px;
+}
 #study-section .osp-meta-line {
   display: flex;
   align-items: center;
@@ -53715,15 +53745,20 @@ async function getFullArticle(url, teaserText) {
 
 <div class="study-top-actions">
   <button id="staticNewChapterBtn" class="btn-secondary btn-small">
-    ➕ New 
+     New 
   </button>
 
 <button id="staticSaveStudyBtn" class="btn-secondary btn-small admin-only">
-    💾 Save
+    Save
 </button>
     <!-- 🧹 CLEAR STUDY -->
   <button id="clearStudyBtn" class="btn-secondary btn-small">
-    🧹 Clear
+     Clear
+  </button>
+
+  <!-- Isolated FIDE player browser shortcut. -->
+  <button id="olympusFideButton" class="btn-secondary btn-small" type="button" title="Search FIDE players, view ratings and copy FIDE IDs">
+    FIDE
   </button>
 
   <button
@@ -53733,7 +53768,7 @@ async function getFullArticle(url, teaserText) {
     title="Open this saved Study in Assignments → PGN Database"
     aria-label="Open this saved Study in the PGN Database"
   >
-    📦 Library
+     Library
   </button>
 </div>
 
@@ -290883,10 +290918,15 @@ state.dom.notationWrap.classList.toggle(
       button.setAttribute("aria-label", "Filter Study chapters");
       button.setAttribute("aria-pressed", "false");
       button.addEventListener("click", openModal);
-      clearButton.insertAdjacentElement("afterend", button);
+      const fideButton = document.getElementById("olympusFideButton");
+      (fideButton || clearButton).insertAdjacentElement("afterend", button);
       state.button = button;
-    } else if (state.button.previousElementSibling !== clearButton) {
-      clearButton.insertAdjacentElement("afterend", state.button);
+    } else {
+      const fideButton = document.getElementById("olympusFideButton");
+      const anchor = fideButton || clearButton;
+      if (state.button.previousElementSibling !== anchor) {
+        anchor.insertAdjacentElement("afterend", state.button);
+      }
     }
 
     if (!state.summary) {
@@ -304368,10 +304408,80 @@ if (
   });
 
   const profileCache = new Map();
+  const fideSearchCache = new Map();
+  const fideRatingsCache = new Map();
+  const FIDE_DISK_CACHE_PREFIX = "olympus-fide-directory-v1:";
+  const FIDE_PROFILE_TTL = 7 * 24 * 60 * 60 * 1000;
+  const FIDE_SEARCH_TTL = 7 * 24 * 60 * 60 * 1000;
+  const FIDE_HISTORY_TTL = 14 * 24 * 60 * 60 * 1000;
   let apiQueue = Promise.resolve();
   let rateLimitUntil = 0;
   let updateToken = 0;
   let pendingTimer = null;
+
+  function readFideDiskCache(key) {
+    try {
+      const raw = localStorage.getItem(FIDE_DISK_CACHE_PREFIX + key);
+      if (!raw) return null;
+      const cached = JSON.parse(raw);
+      if (!cached || !cached.expiresAt || cached.expiresAt <= Date.now()) {
+        localStorage.removeItem(FIDE_DISK_CACHE_PREFIX + key);
+        return null;
+      }
+      return cached.data ?? null;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  function writeFideDiskCache(key, data, ttl) {
+    try {
+      localStorage.setItem(
+        FIDE_DISK_CACHE_PREFIX + key,
+        JSON.stringify({ savedAt: Date.now(), expiresAt: Date.now() + ttl, data })
+      );
+
+      // Keep the directory cache bounded; stale/oldest cache entries go first.
+      const keys = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const storageKey = localStorage.key(i);
+        if (storageKey && storageKey.startsWith(FIDE_DISK_CACHE_PREFIX)) {
+          try {
+            const entry = JSON.parse(localStorage.getItem(storageKey) || "null");
+            keys.push({ key: storageKey, savedAt: Number(entry?.savedAt) || 0 });
+          } catch (_) {
+            keys.push({ key: storageKey, savedAt: 0 });
+          }
+        }
+      }
+      if (keys.length > 55) {
+        keys.sort((a, b) => a.savedAt - b.savedAt);
+        keys.slice(0, keys.length - 55).forEach(item => localStorage.removeItem(item.key));
+      }
+    } catch (error) {
+      // Private browsing / storage quota must never interrupt Study features.
+    }
+  }
+
+  function queuedFideJson(url) {
+    const request = apiQueue.then(async () => {
+      const pause = Math.max(0, rateLimitUntil - Date.now());
+      if (pause) await sleep(pause);
+      const response = await fetch(url, {
+        method: "GET",
+        headers: { "Accept": "application/json" },
+        cache: "force-cache"
+      });
+      if (response.status === 429) {
+        rateLimitUntil = Date.now() + 60000;
+        throw new Error("FIDE data service rate limit. Please retry in about one minute.");
+      }
+      if (!response.ok) throw new Error("FIDE data service returned HTTP " + response.status);
+      return response.json();
+    });
+    apiQueue = request.then(() => undefined, () => undefined);
+    return request;
+  }
 
   function sleep(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
@@ -305097,11 +305207,56 @@ function openStudyPhotoPreview(src, alt, fallbackSrc) {
       nameLine.appendChild(titleNode);
     }
 
-    const nameNode = document.createElement("span");
-    nameNode.className = "osp-player-name";
-    nameNode.textContent = name;
-    nameNode.title = name;
-    nameLine.appendChild(nameNode);
+const nameNode = document.createElement("span");
+
+nameNode.className =
+  "osp-player-name osp-player-name-clickable";
+
+nameNode.textContent = name;
+
+nameNode.title = "Click to open FIDE player profile";
+nameNode.setAttribute("role", "button");
+nameNode.tabIndex = 0;
+
+// Open the player's FIDE profile.
+function openThisPlayerProfile(event) {
+
+  event.preventDefault();
+  event.stopPropagation();
+
+  const openProfile =
+    window.olympusFideDirectory?.openPlayerFromStudy;
+
+  if (typeof openProfile === "function") {
+
+    openProfile(
+      player.fideId,
+      name
+    );
+
+  } else {
+
+    console.warn("Olympus FIDE directory is not ready.");
+
+  }
+}
+
+nameNode.addEventListener(
+  "click",
+  openThisPlayerProfile
+);
+
+nameNode.addEventListener("keydown", event => {
+
+  if (event.key === "Enter" || event.key === " ") {
+
+    openThisPlayerProfile(event);
+
+  }
+
+});
+
+nameLine.appendChild(nameNode);
     info.appendChild(nameLine);
 
     const metaLine = document.createElement("div");
@@ -305176,7 +305331,15 @@ function openStudyPhotoPreview(src, alt, fallbackSrc) {
 
   function getFideProfile(id) {
     if (!id) return Promise.resolve(null);
+    id = String(id).trim();
     if (profileCache.has(id)) return profileCache.get(id);
+
+    const diskProfile = readFideDiskCache("profile:" + id);
+    if (diskProfile) {
+      const cachedPromise = Promise.resolve(diskProfile);
+      profileCache.set(id, cachedPromise);
+      return cachedPromise;
+    }
 
     const request = apiQueue.then(async () => {
       const pause = Math.max(0, rateLimitUntil - Date.now());
@@ -305200,6 +305363,7 @@ function openStudyPhotoPreview(src, alt, fallbackSrc) {
 
         const record = await response.json();
         if (!record || String(record.id) !== String(id)) return null;
+        writeFideDiskCache("profile:" + id, record, FIDE_PROFILE_TTL);
         return record;
       } catch (error) {
         console.warn("Olympus Study: FIDE profile lookup unavailable for", id, error);
@@ -305209,6 +305373,72 @@ function openStudyPhotoPreview(src, alt, fallbackSrc) {
 
     apiQueue = request.then(() => undefined, () => undefined);
     profileCache.set(id, request);
+    return request;
+  }
+
+  // Search the public FIDE dataset by name or FIDE ID.
+  // Exact queries are stored locally to avoid repeated network requests.
+  function searchFidePlayers(query) {
+    const cleanQuery = String(query || "").trim().replace(/\s+/g, " ");
+    if (cleanQuery.length < 2) return Promise.resolve([]);
+    const cacheKey = cleanQuery.toLocaleLowerCase();
+    if (fideSearchCache.has(cacheKey)) return fideSearchCache.get(cacheKey);
+
+    const diskResults = readFideDiskCache("search:" + encodeURIComponent(cacheKey));
+    if (Array.isArray(diskResults)) {
+      const cachedPromise = Promise.resolve(diskResults);
+      fideSearchCache.set(cacheKey, cachedPromise);
+      return cachedPromise;
+    }
+
+    const request = queuedFideJson(
+  API_BASE.replace(/\/+$/, "") +
+  "?q=" +
+  encodeURIComponent(cleanQuery)
+)
+      .then(records => {
+        const list = Array.isArray(records) ? records : [];
+        writeFideDiskCache("search:" + encodeURIComponent(cacheKey), list, FIDE_SEARCH_TTL);
+        return list;
+      })
+      .catch(error => {
+        console.warn("Olympus Study: FIDE name search failed", error);
+        fideSearchCache.delete(cacheKey);
+        return null;
+      });
+
+    fideSearchCache.set(cacheKey, request);
+    return request;
+  }
+
+  // Rating-history endpoint is fetched only after a player profile is opened.
+  function getFideRatings(id) {
+    if (!id) return Promise.resolve(null);
+    id = String(id).trim();
+    if (fideRatingsCache.has(id)) return fideRatingsCache.get(id);
+
+    const diskRatings = readFideDiskCache("ratings:" + id);
+    if (diskRatings) {
+      const cachedPromise = Promise.resolve(diskRatings);
+      fideRatingsCache.set(id, cachedPromise);
+      return cachedPromise;
+    }
+
+    const request = queuedFideJson(API_BASE + encodeURIComponent(id) + "/ratings")
+      .then(ratings => {
+        if (ratings && typeof ratings === "object") {
+          writeFideDiskCache("ratings:" + id, ratings, FIDE_HISTORY_TTL);
+          return ratings;
+        }
+        return null;
+      })
+      .catch(error => {
+        console.warn("Olympus Study: FIDE rating history unavailable for", id, error);
+        fideRatingsCache.delete(id);
+        return null;
+      });
+
+    fideRatingsCache.set(id, request);
     return request;
   }
 
@@ -305320,10 +305550,18 @@ function openStudyPhotoPreview(src, alt, fallbackSrc) {
   }
 
   window.olympusStudyPlayerHeaders = Object.freeze({
-  update,
-  clear,
-  resolveFideProfile: getFideProfile
-});
+    update,
+    clear,
+    resolveFideProfile: getFideProfile,
+    searchFidePlayers,
+    getFideRatings,
+    getPlayerPhoto,
+    photoIsReusable,
+    flagForFederation,
+    countryNameForFederation,
+    safeUrl,
+    largeUrl
+  });
 
   // Recover an active chapter if the Study importer selected it before this
   // isolated add-on finished loading.
@@ -305332,6 +305570,1630 @@ function openStudyPhotoPreview(src, alt, fallbackSrc) {
   }
 })();
 </script>
+<script id="olympus-study-fide-directory-script">
+/* ======================================================================
+   OLYMPUS STUDY — ISOLATED FIDE PLAYER DIRECTORY
+   - Reuses the existing Lichess FIDE profile/search/rating/photo engine.
+   - Search/profile/history caches are stored in localStorage with expiry.
+   - Ranking presets use the public FIDE Ratings list mirror because the
+     Lichess FIDE API provides player search/profile/history, not top lists.
+   - All UI, styles, state and event handlers are namespaced and isolated.
+   ====================================================================== */
+(() => {
+  "use strict";
+
+  const BUTTON_ID = "olympusFideButton";
+  const ROOT_ID = "olympusFideDirectory";
+  const CACHE_PREFIX = "olympus-fide-directory-ui-v1:";
+  const RANK_API = "https://fideratings.com/api/top/";
+  const RANK_CACHE_TTL = 7 * 24 * 60 * 60 * 1000;
+  const UI_STATE_KEY = "olympus-fide-directory-state-v1";
+
+  const button = document.getElementById(BUTTON_ID);
+  if (!button || button.dataset.fideDirectoryBound === "1") return;
+  button.dataset.fideDirectoryBound = "1";
+
+  const engine = () => window.olympusStudyPlayerHeaders || null;
+  const state = {
+    overlay: null,
+    listView: null,
+    detailView: null,
+    searchInput: null,
+    resultList: null,
+    status: null,
+    searchTimer: null,
+    searchToken: 0,
+    profileToken: 0,
+    currentPlayers: [],
+    currentPlayer: null,
+    activePreset: "",
+    ratingType: "standard",
+    lastQuery: "",
+    recents: [],
+    listScrollTop: 0,
+    loading: false,
+    photoObserver: null,
+    lastFocus: null
+  };
+
+  function readCache(key) {
+    try {
+      const raw = localStorage.getItem(CACHE_PREFIX + key);
+      if (!raw) return null;
+      const item = JSON.parse(raw);
+      if (!item || !item.expiresAt || item.expiresAt <= Date.now()) {
+        localStorage.removeItem(CACHE_PREFIX + key);
+        return null;
+      }
+      return item.data ?? null;
+    } catch (_) { return null; }
+  }
+
+  function writeCache(key, data, ttl = RANK_CACHE_TTL) {
+    try {
+      localStorage.setItem(CACHE_PREFIX + key, JSON.stringify({
+        savedAt: Date.now(),
+        expiresAt: Date.now() + ttl,
+        data
+      }));
+      const entries = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith(CACHE_PREFIX)) {
+          try {
+            const record = JSON.parse(localStorage.getItem(k) || "null");
+            entries.push({ key: k, time: Number(record?.savedAt) || 0 });
+          } catch (_) { entries.push({ key: k, time: 0 }); }
+        }
+      }
+      if (entries.length > 35) {
+        entries.sort((a, b) => a.time - b.time);
+        entries.slice(0, entries.length - 35).forEach(x => localStorage.removeItem(x.key));
+      }
+    } catch (_) { /* Storage is optional; network still works. */ }
+  }
+
+  function loadUiState() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(UI_STATE_KEY) || "null");
+      if (!saved || typeof saved !== "object") return;
+      state.lastQuery = String(saved.lastQuery || "");
+      state.activePreset = String(saved.activePreset || "");
+  state.ratingType = ["all", "standard", "rapid", "blitz"].includes(saved.ratingType)
+  ? saved.ratingType : "standard";
+      state.recents = Array.isArray(saved.recents)
+        ? saved.recents.filter(x => typeof x === "string").slice(0, 8) : [];
+    } catch (_) {}
+  }
+
+  function saveUiState() {
+    try {
+      localStorage.setItem(UI_STATE_KEY, JSON.stringify({
+        lastQuery: state.lastQuery,
+        activePreset: state.activePreset,
+        ratingType: state.ratingType,
+        recents: state.recents.slice(0, 8)
+      }));
+    } catch (_) {}
+  }
+
+  function escapeText(value) {
+    return String(value == null ? "" : value);
+  }
+
+function formatRating(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0
+    ? String(Math.round(n))
+    : "—";
+}
+
+  function playerAge(year) {
+    const y = Number(year);
+    return Number.isFinite(y) && y > 1800 && y <= new Date().getFullYear()
+      ? new Date().getFullYear() - y : "—";
+  }
+
+  function normalizePlayer(raw, index = 0, ratingType = "standard") {
+    const p = raw && typeof raw === "object" ? raw : {};
+    const id = p.id ?? p.fideid ?? p.fideId ?? p.fide_id ?? p.FIDE_ID ?? "";
+    const year = p.year ?? p.birth_year ?? p.birthYear ?? p.born ?? p.BORN ?? "";
+    const federation = p.federation ?? p.fed ?? p.country ?? p.FED ?? "";
+    const rating = p.rating ?? p.elo ?? p.standard_elo ?? p.standard ??
+      (ratingType === "rapid" ? p.rapid_elo ?? p.rapid :
+       ratingType === "blitz" ? p.blitz_elo ?? p.blitz : p.standard_elo ?? p.standard);
+    return {
+      id: String(id || ""),
+      name: String(p.name ?? p.player_name ?? p.NAME ?? "Unknown player"),
+      title: String(p.title ?? p.tit ?? p.TIT ?? ""),
+      federation: String(federation || ""),
+      year: year ? Number(year) : "",
+      gender: String(p.gender ?? p.sex ?? p.SEX ?? ""),
+      standard: p.standard ?? p.standard_elo ?? (ratingType === "standard" ? rating : null),
+      rapid: p.rapid ?? p.rapid_elo ?? (ratingType === "rapid" ? rating : null),
+      blitz: p.blitz ?? p.blitz_elo ?? (ratingType === "blitz" ? rating : null),
+      listRating: rating,
+      rank: Number(p.rank ?? p.world_rank ?? p.position ?? p.pos ?? index + 1),
+      photo: p.photo && typeof p.photo === "object" ? p.photo : null,
+      inactive: !!p.inactive
+    };
+  }
+
+  function unwrapRankingRows(payload) {
+    if (Array.isArray(payload)) return payload;
+    if (!payload || typeof payload !== "object") return [];
+    const candidates = [
+      payload.players, payload.rows, payload.results, payload.items, payload.list,
+      payload.top, payload.ranking, payload.data?.players,
+      payload.data?.rows, payload.data?.results, payload.data?.items,
+      payload.data?.list, payload.data?.top, payload.data
+    ];
+    return candidates.find(Array.isArray) || [];
+  }
+
+async function fetchRankingPreset(
+  view,
+  limit,
+  ratingType = state.ratingType
+) {
+  const key = `rank:${view}:${ratingType}:${limit}`;
+
+  const cached = readCache(key);
+  if (Array.isArray(cached)) return cached;
+
+  // ALL: Combine Classical, Rapid and Blitz ranking lists.
+  if (ratingType === "all") {
+
+    const [classicalRows, rapidRows, blitzRows] =
+      await Promise.all([
+        fetchRankingPreset(view, limit, "standard"),
+        fetchRankingPreset(view, limit, "rapid"),
+        fetchRankingPreset(view, limit, "blitz")
+      ]);
+
+    const merged = new Map();
+
+    function mergeRatingRows(rows, type) {
+      rows.forEach(player => {
+
+        const id = String(player.id || "");
+        if (!id) return;
+
+        let existing = merged.get(id);
+
+        if (!existing) {
+          existing = {
+            ...player,
+            standard: null,
+            rapid: null,
+            blitz: null,
+            rank: null
+          };
+        }
+
+        const rating =
+          player.listRating ?? player[type];
+
+        existing[type] =
+          rating ?? existing[type];
+
+        existing.name =
+          existing.name || player.name;
+
+        existing.title =
+          existing.title || player.title;
+
+        existing.federation =
+          existing.federation || player.federation;
+
+        existing.year =
+          existing.year || player.year;
+
+        existing.photo =
+          existing.photo || player.photo;
+
+        // There is no single common rank across
+        // three different rating categories.
+        existing.rank = null;
+
+        merged.set(id, existing);
+      });
+    }
+
+    mergeRatingRows(classicalRows, "standard");
+    mergeRatingRows(rapidRows, "rapid");
+    mergeRatingRows(blitzRows, "blitz");
+
+    const combinedRows = Array.from(merged.values());
+
+    writeCache(key, combinedRows, RANK_CACHE_TTL);
+
+    return combinedRows;
+  }
+
+  // NORMAL SINGLE-RATING MODE
+  const url =
+    RANK_API +
+    encodeURIComponent(view) +
+    `?type=${encodeURIComponent(ratingType)}&limit=${encodeURIComponent(limit)}`;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12000);
+
+  try {
+    const response = await fetch(url, {
+      method: "GET",
+      headers: { "Accept": "application/json" },
+      signal: controller.signal,
+      cache: "force-cache"
+    });
+
+    if (!response.ok) {
+      throw new Error(
+        "Ranking service returned HTTP " + response.status
+      );
+    }
+
+    const payload = await response.json();
+
+    const rows = unwrapRankingRows(payload)
+      .map((row, index) =>
+        normalizePlayer(row, index, ratingType)
+      )
+      .filter(row =>
+        row.id && row.name !== "Unknown player"
+      )
+      .slice(0, limit);
+
+    if (!rows.length) {
+      throw new Error(
+        "The ranking service returned no player rows."
+      );
+    }
+
+    writeCache(key, rows, RANK_CACHE_TTL);
+
+    return rows;
+
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+  function buildStyles() {
+    if (document.getElementById(ROOT_ID + "Styles")) return;
+    const style = document.createElement("style");
+    style.id = ROOT_ID + "Styles";
+    style.textContent = `
+      #${ROOT_ID} {
+        position: fixed; inset: 0; z-index: 1008000;
+        display: none; align-items: center; justify-content: center;
+        padding: 14px; background: rgba(3, 6, 17, .82);
+        backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+        color: #edf1ff; font-family: inherit;
+      }
+      #${ROOT_ID}.ofd-open { display: flex; }
+      #${ROOT_ID} * { box-sizing: border-box; }
+      #${ROOT_ID} .ofd-dialog {
+        width: min(1120px, 97vw); max-height: min(93vh, 940px);
+        min-height: min(610px, 86vh); display: flex; flex-direction: column;
+        overflow: hidden; border-radius: 16px;
+        border: 1px solid rgba(120, 177, 231, .28);
+        background: radial-gradient(circle at 4% 0%, rgba(35, 139, 143, .18), transparent 36%),
+                    linear-gradient(150deg, #151b31 0%, #101526 54%, #0b1120 100%);
+        box-shadow: 0 28px 90px rgba(0,0,0,.72), 0 0 35px rgba(50,160,180,.10);
+      }
+      #${ROOT_ID} .ofd-header {
+        flex: 0 0 auto; display:flex; align-items:center; justify-content:space-between;
+        gap:14px; padding:15px 20px; border-bottom:1px solid rgba(255,255,255,.09);
+        background:linear-gradient(100deg,rgba(37,54,89,.78),rgba(17,25,49,.82));
+      }
+      #${ROOT_ID} .ofd-heading { margin:0; color:#eef4ff; font-size:23px; font-weight:650; letter-spacing:.01em; }
+      #${ROOT_ID} .ofd-subtitle { margin-top:4px; color:#9caac7; font-size:12px; }
+      #${ROOT_ID} .ofd-close {
+        flex:0 0 36px; width:36px; height:36px; display:grid; place-items:center;
+        padding:0; border:1px solid rgba(255,255,255,.12); border-radius:10px;
+        color:#e6edff; background:rgba(255,255,255,.055); font-size:24px; line-height:1;
+      }
+      #${ROOT_ID} .ofd-close:hover { color:#ffb0bb; background:rgba(255,85,110,.13); }
+      #${ROOT_ID} .ofd-body { min-height:0; flex:1 1 auto; overflow:auto; padding:15px 18px 18px;
+        scrollbar-width:thin; scrollbar-color:rgba(104,190,207,.55) rgba(255,255,255,.04); }
+      #${ROOT_ID} .ofd-body::-webkit-scrollbar { width:9px; }
+      #${ROOT_ID} .ofd-body::-webkit-scrollbar-thumb { background:rgba(104,190,207,.45); border-radius:10px; }
+      #${ROOT_ID} .ofd-body::-webkit-scrollbar-track { background:rgba(255,255,255,.035); }
+      #${ROOT_ID} .ofd-toolbar { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:14px; }
+      #${ROOT_ID} .ofd-search-wrap { display:flex; flex:1 1 360px; min-width:220px; gap:0; }
+      #${ROOT_ID} input, #${ROOT_ID} select { font:inherit; }
+      #${ROOT_ID} .ofd-search {
+        min-width:0; flex:1; height:44px; margin:0!important; padding:0 14px!important;
+        border:1px solid rgba(255,255,255,.13)!important; border-right:0!important;
+        border-radius:9px 0 0 9px!important; background:#0a101c!important; color:#fff!important;
+        box-shadow:none!important; font-size:15px!important;
+      }
+      #${ROOT_ID} .ofd-search:focus { border-color:rgba(65,161,232,.85)!important; }
+      #${ROOT_ID} .ofd-search-btn { height:44px; min-width:55px; border:1px solid #368fe0; border-radius:0 9px 9px 0;
+        color:#fff; background:linear-gradient(135deg,#248bdc,#3978d4); font-size:17px; }
+      #${ROOT_ID} .ofd-type-select { height:40px; min-width:145px; margin:0!important; padding:0 11px!important;
+        border:1px solid rgba(255,255,255,.13)!important; border-radius:9px!important;
+        background:#0c1425!important; color:#eaf0ff!important; font-size:13px!important; }
+      #${ROOT_ID} .ofd-presets { display:flex; gap:7px; flex-wrap:wrap; margin:0 0 13px; }
+      #${ROOT_ID} .ofd-preset {
+        min-height:33px; padding:7px 10px; border:1px solid rgba(113,177,220,.24); border-radius:8px;
+        color:#b9cde9; background:rgba(61,105,150,.13); font-size:12px; font-weight:750;
+      }
+      #${ROOT_ID} .ofd-preset:hover, #${ROOT_ID} .ofd-preset.ofd-active {
+        color:#101b2b; border-color:#82dce7; background:linear-gradient(135deg,#9ee5e8,#67c7da);
+      }
+      #${ROOT_ID} .ofd-status { min-height:22px; margin:5px 0 9px; color:#8fa0bf; font-size:12px; }
+      #${ROOT_ID} .ofd-status.ofd-error { color:#ff9ca9; }
+      #${ROOT_ID} .ofd-status.ofd-good { color:#8de0b8; }
+      #${ROOT_ID} .ofd-progress { display:none; height:3px; margin:-3px 0 12px; overflow:hidden; border-radius:10px; background:rgba(255,255,255,.07); }
+      #${ROOT_ID} .ofd-progress.ofd-show { display:block; }
+      #${ROOT_ID} .ofd-progress::after { content:""; display:block; width:35%; height:100%; border-radius:inherit;
+        background:linear-gradient(90deg,#48d2ce,#69a8f3); animation:ofd-indeterminate 1.05s ease-in-out infinite; }
+      @keyframes ofd-indeterminate { from { transform:translateX(-110%); } to { transform:translateX(310%); } }
+      #${ROOT_ID} .ofd-list-head { display:grid; grid-template-columns:minmax(250px,2.5fr) repeat(4,minmax(70px,.72fr)) minmax(85px,.8fr);
+        gap:10px; align-items:center; padding:8px 13px; color:#8c9bb4; border-bottom:1px solid rgba(255,255,255,.10);
+        font-size:12px; font-weight:700; text-align:center; }
+      #${ROOT_ID} .ofd-list-head span:first-child { text-align:left; padding-left:76px; }
+      #${ROOT_ID} .ofd-results { display:flex; flex-direction:column; gap:3px; }
+      #${ROOT_ID} .ofd-player-row { display:grid; grid-template-columns:minmax(250px,2.5fr) repeat(4,minmax(70px,.72fr)) minmax(85px,.8fr);
+        gap:10px; align-items:center; min-height:72px; padding:8px 13px; border:1px solid transparent;
+        border-radius:7px; background:rgba(4,10,19,.42); color:#dce4f1; text-align:center; }
+      #${ROOT_ID} .ofd-player-row:nth-child(even) { background:rgba(255,255,255,.045); }
+      #${ROOT_ID} .ofd-player-row:hover { border-color:rgba(83,180,203,.30); background:rgba(42,102,130,.16); }
+      #${ROOT_ID} .ofd-player-main { display:flex; align-items:center; min-width:0; gap:12px; text-align:left; }
+      #${ROOT_ID} .ofd-thumb { width:51px; height:51px; flex:0 0 51px; object-fit:cover; border-radius:8px;
+        background:#26354a; border:1px solid rgba(255,255,255,.12); }
+      #${ROOT_ID} .ofd-avatar { display:grid; place-items:center; color:#8998a9; font-size:25px; }
+      /* Hide fallback avatar whenever a real player photo is available */
+#${ROOT_ID} .ofd-avatar[hidden] {
+  display: none !important;
+}
+      #${ROOT_ID} .ofd-player-name { display:block; overflow:hidden; color:#e5ebf6; font-size:14px; font-weight:800; text-overflow:ellipsis; white-space:nowrap; cursor:pointer; }
+      #${ROOT_ID} .ofd-player-name:hover { color:#89dbe8; }
+      #${ROOT_ID} .ofd-player-sub { display:flex; gap:6px; align-items:center; margin-top:4px; color:#a9b5c8; font-size:11px; }
+      #${ROOT_ID} .ofd-title { color:#e7bb55; font-weight:900; }
+      #${ROOT_ID} .ofd-number { color:#d1d9e8; font-size:13px; font-variant-numeric:tabular-nums; }
+      #${ROOT_ID} .ofd-copy-mini { justify-self:center; min-height:29px; padding:5px 8px; border:1px solid rgba(255,255,255,.13);
+        border-radius:7px; background:rgba(255,255,255,.055); color:#8fdae9; font-size:11px; font-weight:800; }
+      #${ROOT_ID} .ofd-copy-mini:hover { background:rgba(61,180,204,.15); }
+      #${ROOT_ID} .ofd-empty { padding:40px 12px; text-align:center; color:#8795ae; font-size:14px; }
+      #${ROOT_ID} .ofd-cache-note { margin-top:12px; color:#72819b; font-size:10px; line-height:1.45; }
+      #${ROOT_ID} .ofd-recents { display:flex; align-items:center; gap:7px; flex-wrap:wrap; margin:-4px 0 12px; color:#8999b6; font-size:11px; }
+      #${ROOT_ID} .ofd-recent { padding:4px 8px; border:1px solid rgba(255,255,255,.10); border-radius:20px; color:#b8c8e2;
+        background:rgba(255,255,255,.035); font-size:11px; }
+        #${ROOT_ID} .ofd-clear-recents {
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  width:23px;
+  height:23px;
+  flex:0 0 23px;
+  margin-left:auto;
+  padding:0;
+  border:1px solid rgba(255,120,135,.28);
+  border-radius:50%;
+  background:rgba(255,90,110,.08);
+  color:#e5a6b0;
+  font-size:15px;
+  line-height:1;
+  cursor:pointer;
+}
+
+#${ROOT_ID} .ofd-clear-recents:hover {
+  background:rgba(255,90,110,.18);
+  border-color:rgba(255,120,135,.58);
+  color:#ffd5dc;
+}
+      #${ROOT_ID} .ofd-detail-top { display:flex; align-items:center; gap:12px; margin-bottom:14px; }
+      #${ROOT_ID} .ofd-back { min-height:36px; padding:7px 12px; border:1px solid rgba(255,255,255,.13); border-radius:8px;
+        background:rgba(255,255,255,.05); color:#d3e2f4; font-size:13px; font-weight:750; }
+      #${ROOT_ID} .ofd-detail-label { color:#91a2bd; font-size:12px; }
+      #${ROOT_ID} .ofd-hero { display:grid; grid-template-columns:210px minmax(0,1fr); gap:25px; align-items:center;
+        padding:18px; border:1px solid rgba(255,255,255,.08); border-radius:13px;
+        background:linear-gradient(120deg,rgba(18,81,91,.28),rgba(21,28,51,.52)); }
+      #${ROOT_ID} .ofd-portrait { width:100%; aspect-ratio:1/1; object-fit:cover; border-radius:9px; background:#26354a;
+        border:1px solid rgba(255,255,255,.12); cursor:zoom-in; }
+      #${ROOT_ID} .ofd-photo-credit { margin-top:5px; color:#7f8ba1; text-align:center; font-size:10px; font-style:italic; }
+      #${ROOT_ID} .ofd-name-line { margin:0 0 15px; color:#e8edf8; font-size:30px; font-weight:500; line-height:1.2; }
+      #${ROOT_ID} .ofd-profile-title { color:#d7a63d; font-size:30px; font-weight:900; margin-right:8px; }
+      #${ROOT_ID} .ofd-follow { display:inline-flex; align-items:center; gap:6px; margin:0 0 16px; padding:8px 12px;
+        border:1px solid rgba(219,174,86,.22); border-radius:8px; color:#dfc18a; background:rgba(130,89,39,.12); font-size:12px; }
+      #${ROOT_ID} .ofd-details-grid { display:grid; grid-template-columns:150px minmax(0,1fr); gap:13px 18px; max-width:610px; }
+      #${ROOT_ID} .ofd-detail-key { color:#a9b5c7; font-size:13px; }
+      #${ROOT_ID} .ofd-detail-val { color:#dce5f4; font-size:15px; }
+      #${ROOT_ID} .ofd-id-value { display:flex; align-items:center; gap:9px; flex-wrap:wrap; color:#69baff; font-size:18px; }
+      #${ROOT_ID} .ofd-copy-id { padding:5px 9px; border:1px solid rgba(75,169,232,.38); border-radius:7px;
+        color:#8bd4ff; background:rgba(45,130,190,.13); font-size:11px; font-weight:850; }
+      #${ROOT_ID} .ofd-ratings { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; margin:14px 0; }
+      #${ROOT_ID} .ofd-rating-card { min-width:0; min-height:100px; padding:14px; border:1px solid rgba(255,255,255,.09);
+        border-radius:10px; background:linear-gradient(145deg,rgba(30,56,70,.65),rgba(26,30,50,.78)); }
+      #${ROOT_ID} .ofd-rating-name { color:#aebbc9; font-size:13px; text-transform:uppercase; letter-spacing:.06em; }
+      #${ROOT_ID} .ofd-rating-value { margin-top:9px; color:#e4e9f1; font-size:26px; font-weight:850; font-variant-numeric:tabular-nums; }
+      #${ROOT_ID} .ofd-charts-title { margin:18px 0 10px; color:#d5e0f0; font-size:16px; font-weight:800; }
+      #${ROOT_ID} .ofd-charts { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; }
+      #${ROOT_ID} .ofd-chart-card { min-width:0; padding:11px 11px 8px; border:1px solid rgba(255,255,255,.08);
+        border-radius:10px; background:rgba(15,26,39,.72); }
+      #${ROOT_ID} .ofd-chart-head { display:flex; align-items:center; justify-content:space-between; gap:6px; margin-bottom:7px; }
+      #${ROOT_ID} .ofd-chart-label { color:#aab9c9; font-size:12px; font-weight:800; text-transform:uppercase; }
+      #${ROOT_ID} .ofd-chart-current { color:#e1e8f1; font-size:15px; font-weight:900; }
+      #${ROOT_ID} .ofd-chart-svg { display:block; width:100%; height:auto; overflow:visible; }
+      #${ROOT_ID} .ofd-chart-tooltip { min-height:18px; margin-top:1px; color:#93dbe6; font-size:11px; font-variant-numeric:tabular-nums; }
+      #${ROOT_ID} .ofd-chart-empty { display:grid; place-items:center; height:95px; color:#74839a; font-size:12px; }
+      #${ROOT_ID} .ofd-footer-note { margin:12px 1px 0; color:#75839a; font-size:10px; line-height:1.45; }
+      #${ROOT_ID} .ofd-photo-viewer { position:fixed; inset:0; z-index:1; display:none; place-items:center; padding:20px; background:rgba(0,0,0,.86); }
+      #${ROOT_ID} .ofd-photo-viewer.ofd-show { display:grid; }
+      #${ROOT_ID} .ofd-photo-viewer img { max-width:min(84vw,780px); max-height:82vh; object-fit:contain; border-radius:12px; }
+      @media (max-width:760px) {
+        #${ROOT_ID} { padding:6px; }
+        #${ROOT_ID} .ofd-dialog { width:100%; max-height:96vh; min-height:0; border-radius:12px; }
+        #${ROOT_ID} .ofd-header { padding:12px 13px; }
+        #${ROOT_ID} .ofd-heading { font-size:19px; }
+        #${ROOT_ID} .ofd-body { padding:11px 10px 14px; }
+        #${ROOT_ID} .ofd-list-head { display:none; }
+        #${ROOT_ID} .ofd-player-row { grid-template-columns:minmax(0,1fr) repeat(3,48px) 64px; gap:6px; padding:8px; }
+        #${ROOT_ID} .ofd-player-row .ofd-age, #${ROOT_ID} .ofd-player-row .ofd-rank { display:none; }
+        #${ROOT_ID} .ofd-player-main { gap:8px; }
+        #${ROOT_ID} .ofd-thumb { width:44px; height:44px; flex-basis:44px; }
+        #${ROOT_ID} .ofd-player-name { font-size:12px; }
+        #${ROOT_ID} .ofd-player-sub { font-size:10px; }
+        #${ROOT_ID} .ofd-number { font-size:11px; }
+        #${ROOT_ID} .ofd-hero { grid-template-columns:110px minmax(0,1fr); gap:13px; padding:10px; }
+        #${ROOT_ID} .ofd-name-line, #${ROOT_ID} .ofd-profile-title { font-size:21px; }
+        #${ROOT_ID} .ofd-details-grid { grid-template-columns:98px minmax(0,1fr); gap:9px 9px; }
+        #${ROOT_ID} .ofd-detail-key { font-size:11px; }
+        #${ROOT_ID} .ofd-detail-val { font-size:12px; }
+        #${ROOT_ID} .ofd-id-value { font-size:14px; }
+        #${ROOT_ID} .ofd-ratings { gap:6px; }
+        #${ROOT_ID} .ofd-rating-card { padding:9px; min-height:76px; }
+        #${ROOT_ID} .ofd-rating-name { font-size:10px; }
+        #${ROOT_ID} .ofd-rating-value { font-size:20px; }
+        #${ROOT_ID} .ofd-charts { grid-template-columns:1fr; }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        #${ROOT_ID} .ofd-progress::after { animation:none; width:100%; }
+      }
+    `;
+    document.head.appendChild(style);
+  }
+
+  function makeElement(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function makeShell() {
+    if (state.overlay) return;
+    buildStyles();
+    const overlay = makeElement("div");
+    overlay.id = ROOT_ID;
+    overlay.setAttribute("aria-hidden", "true");
+    overlay.innerHTML = `
+      <section class="ofd-dialog" role="dialog" aria-modal="true" aria-labelledby="olFideTitle">
+        <header class="ofd-header">
+          <div><h2 class="ofd-heading" id="olFideTitle">FIDE players</h2><div class="ofd-subtitle">Search players · view profiles · copy FIDE IDs</div></div>
+          <button class="ofd-close" type="button" aria-label="Close FIDE directory">×</button>
+        </header>
+        <div class="ofd-body">
+          <section class="ofd-list-view">
+            <div class="ofd-toolbar">
+              <div class="ofd-search-wrap">
+                <input class="ofd-search" type="search" placeholder="Search player name or FIDE ID…" autocomplete="off" aria-label="Search FIDE players">
+                <button class="ofd-search-btn" type="button" title="Search">⌕</button>
+              </div>
+          <select class="ofd-type-select" aria-label="Ranking type">
+  <option value="all">All</option>
+  <option value="standard">Classical</option>
+  <option value="rapid">Rapid</option>
+  <option value="blitz">Blitz</option>
+</select>
+            </div>
+            <div class="ofd-presets" aria-label="FIDE ranking presets">
+              <button type="button" class="ofd-preset" data-view="open" data-limit="10">Top 10 Open</button>
+              <button type="button" class="ofd-preset" data-view="open" data-limit="100">Top 100 Open</button>
+              <button type="button" class="ofd-preset" data-view="women" data-limit="10">Top 10 Women</button>
+              <button type="button" class="ofd-preset" data-view="women" data-limit="100">Top 100 Women</button>
+              <button type="button" class="ofd-preset" data-view="juniors" data-limit="10">Top 10 Juniors</button>
+              <button type="button" class="ofd-preset" data-view="girls" data-limit="100">Top 100 Girls</button>
+            </div>
+            <div class="ofd-recents"></div>
+            <div class="ofd-status" role="status" aria-live="polite">Type at least two characters, or choose a ranking preset.</div>
+            <div class="ofd-progress"></div>
+            <div class="ofd-list-head"><span>Name</span><span>Classical</span><span>Rapid</span><span>Blitz</span><span>Age</span><span>FIDE ID</span></div>
+            <div class="ofd-results"><div class="ofd-empty">Search for a FIDE player or choose a preset above.</div></div>
+            <div class="ofd-cache-note">Searches, ranking lists and profiles are cached in this browser to reduce repeat requests. Ranking presets use FIDE rating-list data via an independent mirror.</div>
+          </section>
+          <section class="ofd-detail-view" hidden>
+            <div class="ofd-detail-top"><button type="button" class="ofd-back">← Back to results</button><span class="ofd-detail-label">FIDE player profile</span></div>
+            <div class="ofd-detail-content"><div class="ofd-empty">Loading player profile…</div></div>
+          </section>
+        </div>
+      </section>
+      <div class="ofd-photo-viewer" aria-hidden="true"><img alt="Expanded player portrait"></div>
+    `;
+    document.body.appendChild(overlay);
+    state.overlay = overlay;
+    state.listView = overlay.querySelector(".ofd-list-view");
+    state.detailView = overlay.querySelector(".ofd-detail-view");
+    state.searchInput = overlay.querySelector(".ofd-search");
+    state.resultList = overlay.querySelector(".ofd-results");
+    state.status = overlay.querySelector(".ofd-status");
+
+if ("IntersectionObserver" in window) {
+
+  state.photoObserver = new IntersectionObserver(entries => {
+
+    entries.forEach(async entry => {
+
+      if (!entry.isIntersecting) return;
+
+      const target = entry.target;
+
+      // Stop observing once this element enters the viewport.
+      state.photoObserver?.unobserve(target);
+
+      // Identify the required lookup.
+      const photoId = target.dataset.fideLazyPhotoId || "";
+      const ageId = target.dataset.fideLazyAgeId || "";
+
+      const id = photoId || ageId;
+
+      if (!id) return;
+
+      const api = engine();
+
+      if (!api?.resolveFideProfile) {
+        if (ageId && target.isConnected) {
+          target.textContent = "—";
+        }
+        return;
+      }
+
+      try {
+
+        // Reuse the existing cached FIDE player profile.
+        const profile = await api.resolveFideProfile(id);
+
+        if (!target.isConnected) return;
+
+        // =========================================
+        // 1. UPDATE PLAYER AGE
+        // =========================================
+
+        if (ageId) {
+
+          const birthYear =
+            profile?.year ??
+            profile?.birthYear ??
+            profile?.birth_year ??
+            profile?.born ??
+            "";
+
+          if (birthYear) {
+            target.textContent = String(playerAge(birthYear));
+          } else {
+            target.textContent = "—";
+          }
+
+          delete target.dataset.fideLazyAgeId;
+        }
+
+        // =========================================
+        // 2. UPDATE PLAYER PHOTOGRAPH
+        // =========================================
+
+  // =========================================
+// PLAYER PHOTO — SAME RESOLVER AS PROFILE
+// =========================================
+
+if (photoId) {
+
+  let foundPhoto = null;
+
+  // First try the existing Lichess profile photograph.
+  if (
+    profile?.photo &&
+    api.photoIsReusable?.(profile)
+  ) {
+    foundPhoto = profile.photo;
+  }
+
+  // If unavailable, use the existing multi-source photo resolver.
+  // It checks its memory/localStorage cache before fetching.
+  if (!foundPhoto && typeof api.getPlayerPhoto === "function") {
+
+    foundPhoto = await api.getPlayerPhoto({
+      name:
+        target.dataset.fideLazyPhotoName ||
+        profile?.name ||
+        "",
+
+      fideId: id
+    });
+  }
+
+  // Replace the placeholder only when a valid image is found.
+  if (target.isConnected && foundPhoto?.small) {
+
+    const url = api.safeUrl?.(foundPhoto.small);
+
+    if (url) {
+
+      const img = makeElement("img", "ofd-thumb");
+
+      img.src = url;
+
+      img.alt =
+        target.dataset.fideLazyPhotoName || "FIDE player";
+
+      img.loading = "lazy";
+      img.decoding = "async";
+      img.referrerPolicy = "no-referrer";
+
+      img.addEventListener("error", () => {
+
+        if (img.isConnected) {
+          img.replaceWith(
+            makeElement(
+              "div",
+              "ofd-thumb ofd-avatar",
+              "♟"
+            )
+          );
+        }
+
+      }, { once: true });
+
+      target.replaceWith(img);
+    }
+  }
+}
+
+      } catch (error) {
+
+        console.warn(
+          "Olympus FIDE: Lazy player lookup failed:",
+          error
+        );
+
+        // Keep the photo placeholder if photo lookup fails.
+        // Show a dash if age lookup fails.
+        if (ageId && target.isConnected) {
+          target.textContent = "—";
+        }
+
+      }
+
+    });
+
+  }, {
+    root: overlay.querySelector(".ofd-body"),
+    rootMargin: "130px 0px"
+  });
+
+}
+
+    overlay.querySelector(".ofd-close").addEventListener("click", closeDirectory);
+    overlay.querySelector(".ofd-back").addEventListener("click", backToResults);
+    overlay.querySelector(".ofd-search-btn").addEventListener("click", () => runSearch(true));
+    state.searchInput.addEventListener("input", () => {
+      state.lastQuery = state.searchInput.value.trim();
+      state.activePreset = "";
+      updatePresetHighlight();
+      clearTimeout(state.searchTimer);
+      if (state.lastQuery.length < 2) {
+        setStatus("Type at least two characters, or choose a ranking preset.");
+        setRows([]);
+        saveUiState();
+        return;
+      }
+      state.searchTimer = setTimeout(() => runSearch(false), 260);
+    });
+    state.searchInput.addEventListener("keydown", event => {
+      if (event.key === "Enter") { event.preventDefault(); runSearch(true); }
+    });
+    overlay.querySelector(".ofd-type-select").addEventListener("change", event => {
+      state.ratingType = event.target.value;
+      saveUiState();
+      if (state.activePreset) {
+        const [view, limit] = state.activePreset.split(":");
+        runPreset(view, Number(limit), true);
+      }
+    });
+    overlay.querySelectorAll(".ofd-preset").forEach(preset => {
+      preset.addEventListener("click", () => runPreset(preset.dataset.view, Number(preset.dataset.limit)));
+    });
+    overlay.querySelector(".ofd-recents").addEventListener("click", event => {
+      const clearButton = event.target.closest("[data-clear-recents]");
+
+if (clearButton) {
+  event.preventDefault();
+  event.stopPropagation();
+
+  state.recents = [];
+
+  saveUiState();
+  updateRecents();
+
+  setStatus("Recent searches cleared from this browser.", "good");
+  return;
+}
+      const chip = event.target.closest("[data-recent-query]");
+      if (!chip) return;
+      state.searchInput.value = chip.dataset.recentQuery;
+      runSearch(true);
+    });
+    state.resultList.addEventListener("click", event => {
+      const copyButton = event.target.closest("[data-copy-fide-id]");
+      if (copyButton) {
+        event.stopPropagation();
+        copyText(copyButton.dataset.copyFideId, copyButton);
+        return;
+      }
+      const row = event.target.closest("[data-player-index]");
+      if (row) openPlayer(state.currentPlayers[Number(row.dataset.playerIndex)]);
+    });
+    overlay.querySelector(".ofd-detail-content").addEventListener("click", event => {
+      const copyButton = event.target.closest("[data-copy-fide-id]");
+      if (copyButton) copyText(copyButton.dataset.copyFideId, copyButton);
+      const portrait = event.target.closest("[data-expand-photo]");
+      if (portrait) openPhotoViewer(portrait.dataset.expandPhoto);
+    });
+    const photoViewer = overlay.querySelector(".ofd-photo-viewer");
+    photoViewer.addEventListener("click", () => photoViewer.classList.remove("ofd-show"));
+    overlay.addEventListener("click", event => {
+      if (event.target === overlay) closeDirectory();
+    });
+    document.addEventListener("keydown", onGlobalKeydown, true);
+  }
+
+  function onGlobalKeydown(event) {
+    if (!state.overlay?.classList.contains("ofd-open")) return;
+    if (event.key === "Escape") {
+      const viewer = state.overlay.querySelector(".ofd-photo-viewer");
+      if (viewer?.classList.contains("ofd-show")) viewer.classList.remove("ofd-show");
+      else closeDirectory();
+    }
+  }
+
+  function setStatus(message, kind = "") {
+    if (!state.status) return;
+    state.status.textContent = message;
+    state.status.classList.toggle("ofd-error", kind === "error");
+    state.status.classList.toggle("ofd-good", kind === "good");
+  }
+
+  function setLoading(isLoading) {
+    state.loading = isLoading;
+    const progress = state.overlay?.querySelector(".ofd-progress");
+    if (progress) progress.classList.toggle("ofd-show", isLoading);
+  }
+
+  function updateRecents() {
+    const wrap = state.overlay.querySelector(".ofd-recents");
+    wrap.replaceChildren();
+    if (!state.recents.length) return;
+    wrap.appendChild(makeElement("span", "", "Recent:"));
+    state.recents.forEach(query => {
+      const chip = makeElement("button", "ofd-recent", query);
+      chip.type = "button";
+      chip.dataset.recentQuery = query;
+      wrap.appendChild(chip);
+    });
+    // Clear all recent searches
+const clearButton = makeElement(
+  "button",
+  "ofd-clear-recents",
+  "×"
+);
+
+clearButton.type = "button";
+clearButton.dataset.clearRecents = "1";
+clearButton.title = "Clear recent searches";
+clearButton.setAttribute(
+  "aria-label",
+  "Clear recent searches"
+);
+
+wrap.appendChild(clearButton);
+  }
+
+  function setRows(players, message = "") {
+    state.photoObserver?.disconnect();
+    state.currentPlayers = Array.isArray(players) ? players : [];
+    state.resultList.replaceChildren();
+    if (!state.currentPlayers.length) {
+      const empty = makeElement("div", "ofd-empty", message || "No matching FIDE players were found.");
+      state.resultList.appendChild(empty);
+      return;
+    }
+    const fragment = document.createDocumentFragment();
+    const lazyPhotoNodes = [];
+    const lazyAgeNodes = [];
+    state.currentPlayers.forEach((player, index) => {
+      const row = makeElement("div", "ofd-player-row");
+      row.dataset.playerIndex = String(index);
+      row.tabIndex = 0;
+      row.setAttribute("role", "button");
+      row.setAttribute("aria-label", `Open ${player.name} FIDE profile`);
+
+      const main = makeElement("div", "ofd-player-main");
+      const photoUrl = permittedPhotoUrl(player);
+      if (photoUrl) {
+        const img = makeElement("img", "ofd-thumb");
+        img.src = photoUrl;
+        img.alt = player.name;
+        img.loading = "lazy";
+        img.referrerPolicy = "no-referrer";
+        main.appendChild(img);
+      } else {
+        const avatar = makeElement("div", "ofd-thumb ofd-avatar", "♟");
+        avatar.dataset.fideLazyPhotoId = player.id;
+        avatar.dataset.fideLazyPhotoName = player.name;
+        lazyPhotoNodes.push(avatar);
+        main.appendChild(avatar);
+      }
+      const copy = makeElement("div", "ofd-player-copy");
+      const nameLine = makeElement("span", "ofd-player-name");
+      if (player.title) {
+        const title = makeElement("span", "ofd-title", player.title + " ");
+        nameLine.appendChild(title);
+      }
+      nameLine.appendChild(document.createTextNode(player.name));
+      const sub = makeElement("div", "ofd-player-sub");
+      const engineObj = engine();
+      const flag = engineObj?.flagForFederation?.(player.federation) || "";
+      const country = engineObj?.countryNameForFederation?.(player.federation) || player.federation || "Federation unavailable";
+      if (flag) sub.appendChild(makeElement("span", "", flag));
+      sub.appendChild(makeElement("span", "", country));
+      if (player.rank) sub.appendChild(makeElement("span", "", `· #${player.rank}`));
+      copy.append(nameLine, sub);
+      main.appendChild(copy);
+      row.appendChild(main);
+      row.appendChild(makeElement("div", "ofd-number", formatRating(player.standard)));
+      row.appendChild(makeElement("div", "ofd-number", formatRating(player.rapid)));
+      row.appendChild(makeElement("div", "ofd-number", formatRating(player.blitz)));
+      // Age is fetched lazily when the player row approaches the viewport.
+const ageCell = makeElement(
+  "div",
+  "ofd-number ofd-age",
+  player.year ? String(playerAge(player.year)) : "…"
+);
+
+if (!player.year && player.id) {
+  ageCell.dataset.fideLazyAgeId = player.id;
+  lazyAgeNodes.push(ageCell);
+}
+
+row.appendChild(ageCell);
+      const copyId = makeElement("button", "ofd-copy-mini", "Copy ID");
+      copyId.type = "button";
+      copyId.dataset.copyFideId = player.id;
+      copyId.title = "Copy FIDE ID";
+      row.appendChild(copyId);
+      row.addEventListener("keydown", event => {
+        if (event.key === "Enter" || event.key === " ") {
+          if (event.target.closest("button")) return;
+          event.preventDefault();
+          openPlayer(player);
+        }
+      });
+      fragment.appendChild(row);
+    });
+    state.resultList.appendChild(fragment);
+   if (state.photoObserver) {
+  lazyPhotoNodes.forEach(node => {
+    state.photoObserver.observe(node);
+  });
+
+  lazyAgeNodes.forEach(node => {
+    state.photoObserver.observe(node);
+  });
+}
+  }
+
+  function permittedPhotoUrl(player) {
+    const api = engine();
+    if (!player?.photo?.small || !api?.photoIsReusable?.(player)) return "";
+    return api.safeUrl?.(player.photo.small) || "";
+  }
+
+  function rememberQuery(query) {
+    const q = String(query || "").trim();
+    if (q.length < 2) return;
+    state.recents = [q, ...state.recents.filter(x => x.toLowerCase() !== q.toLowerCase())].slice(0, 8);
+    state.lastQuery = q;
+    saveUiState();
+    updateRecents();
+  }
+
+  async function runSearch(force) {
+    const query = state.searchInput.value.trim();
+    state.lastQuery = query;
+    state.activePreset = "";
+    saveUiState();
+    updatePresetHighlight();
+    if (query.length < 2) {
+      setStatus("Enter at least two characters to search FIDE players.");
+      return;
+    }
+    const token = ++state.searchToken;
+    setLoading(true);
+    setStatus("Searching FIDE database…");
+    try {
+      const api = engine();
+      if (!api?.searchFidePlayers) throw new Error("The existing FIDE profile engine is not ready. Reload the Study tab and try again.");
+      const results = await api.searchFidePlayers(query);
+      if (token !== state.searchToken) return;
+      if (results === null) throw new Error("FIDE search is temporarily unavailable. Check your connection and try again.");
+      const players = results.map((p, i) => normalizePlayer(p, i, "standard"))
+        .filter(p => p.id && p.name !== "Unknown player");
+      setRows(players, "No matching player found. Try a shorter or different spelling.");
+      rememberQuery(query);
+      setStatus(`${players.length} player${players.length === 1 ? "" : "s"} found for “${query}”. Select a player to open the full profile.`, "good");
+    } catch (error) {
+      if (token === state.searchToken) {
+        setRows([], error.message || "FIDE search failed.");
+        setStatus(error.message || "FIDE search failed.", "error");
+      }
+    } finally {
+      if (token === state.searchToken) setLoading(false);
+    }
+  }
+
+  function updatePresetHighlight() {
+    if (!state.overlay) return;
+    state.overlay.querySelectorAll(".ofd-preset").forEach(preset => {
+      const key = `${preset.dataset.view}:${preset.dataset.limit}`;
+      preset.classList.toggle("ofd-active", key === state.activePreset);
+    });
+  }
+
+  async function runPreset(view, limit, fromTypeChange = false) {
+    const token = ++state.searchToken;
+    state.activePreset = `${view}:${limit}`;
+    state.searchInput.value = "";
+    state.lastQuery = "";
+    saveUiState();
+    updatePresetHighlight();
+    setLoading(true);
+    const typeName =
+  state.ratingType === "all"
+    ? "All ratings"
+    : state.ratingType === "standard"
+      ? "Classical"
+      : state.ratingType === "rapid"
+        ? "Rapid"
+        : "Blitz";
+    const groupName = ({ open: "Open", women: "Women", juniors: "Junior", girls: "Girls" })[view] || "Open";
+    setStatus(`Loading Top ${limit} ${groupName} · ${typeName}…`);
+    try {
+      const rows = await fetchRankingPreset(view, limit);
+      if (token !== state.searchToken) return;
+      const players = rows.map((p, i) => ({
+        ...p,
+        standard: p.standard ?? (state.ratingType === "standard" ? p.listRating : null),
+        rapid: p.rapid ?? (state.ratingType === "rapid" ? p.listRating : null),
+        blitz: p.blitz ?? (state.ratingType === "blitz" ? p.listRating : null)
+      }));
+      setRows(players, "No players were returned for this ranking preset.");
+      setStatus(`Top ${players.length} ${groupName} · ${typeName} rating list. Select a player for their complete FIDE profile.`, "good");
+    } catch (error) {
+      if (token === state.searchToken) {
+        setRows([], "Ranking list unavailable.");
+        setStatus("Ranking preset unavailable: " + (error.message || "network error") + ". Name search remains available.", "error");
+      }
+    } finally {
+      if (token === state.searchToken) setLoading(false);
+    }
+  }
+
+  function createProfileInfoRow(grid, label, value) {
+    grid.appendChild(makeElement("div", "ofd-detail-key", label));
+    grid.appendChild(makeElement("div", "ofd-detail-val", value || "—"));
+  }
+
+  function createRatingCard(label, value) {
+    const card = makeElement("div", "ofd-rating-card");
+    card.appendChild(makeElement("div", "ofd-rating-name", label));
+    card.appendChild(makeElement("div", "ofd-rating-value", formatRating(value)));
+    return card;
+  }
+
+  function decodeRatingPoint(raw) {
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n <= 0) return null;
+    const dateCode = Math.floor(n / 10000);
+    const rating = n % 10000;
+    const year = Math.floor(dateCode / 100);
+    const month = dateCode % 100;
+    if (year < 1900 || month < 1 || month > 12 || rating < 0 || rating > 4000) return null;
+    return { year, month, rating, label: new Date(year, month - 1, 1).toLocaleDateString("en", { month: "short", year: "numeric" }) };
+  }
+
+
+function addRatingChart(container, label, rawSeries, color) {
+  const card = makeElement("section", "ofd-chart-card");
+  const head = makeElement("div", "ofd-chart-head");
+
+  head.appendChild(makeElement("div", "ofd-chart-label", label));
+
+  const series = (Array.isArray(rawSeries) ? rawSeries : [])
+    .map(decodeRatingPoint)
+    .filter(Boolean)
+    .sort((a, b) =>
+      (a.year * 100 + a.month) - (b.year * 100 + b.month)
+    );
+
+  const current = series.length
+    ? series[series.length - 1].rating
+    : null;
+
+  head.appendChild(
+    makeElement("div", "ofd-chart-current", formatRating(current))
+  );
+
+  card.appendChild(head);
+
+  if (!series.length) {
+    card.appendChild(
+      makeElement("div", "ofd-chart-empty", "No rating history available")
+    );
+    container.appendChild(card);
+    return;
+  }
+
+  const width = 460;
+  const height = 154;
+  const left = 33;
+  const right = 10;
+  const top = 10;
+  const bottom = 24;
+
+  const plotW = width - left - right;
+  const plotH = height - top - bottom;
+
+  const values = series.map(point => point.rating);
+  const minRaw = Math.min(...values);
+  const maxRaw = Math.max(...values);
+
+  const span = Math.max(40, maxRaw - minRaw);
+  const min = minRaw - Math.max(15, span * 0.08);
+  const max = maxRaw + Math.max(15, span * 0.08);
+
+  const x = i =>
+    left + (series.length <= 1
+      ? plotW / 2
+      : i * plotW / (series.length - 1));
+
+  const y = value =>
+    top + (max - value) * plotH / (max - min);
+
+  const svgNS = "http://www.w3.org/2000/svg";
+
+  const svg = document.createElementNS(svgNS, "svg");
+  svg.setAttribute("class", "ofd-chart-svg");
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", `${label} historical rating chart`);
+  svg.style.cursor = "crosshair";
+  svg.style.touchAction = "pan-y";
+
+  // =========================================
+  // HORIZONTAL GRID LINES
+  // =========================================
+
+  for (let tick = 0; tick < 4; tick++) {
+    const yy = top + tick * plotH / 3;
+
+    const line = document.createElementNS(svgNS, "line");
+    line.setAttribute("x1", left);
+    line.setAttribute("x2", width - right);
+    line.setAttribute("y1", yy);
+    line.setAttribute("y2", yy);
+    line.setAttribute("stroke", "rgba(190,205,225,.12)");
+    line.setAttribute("stroke-width", "1");
+
+    svg.appendChild(line);
+
+    const text = document.createElementNS(svgNS, "text");
+    text.setAttribute("x", left - 5);
+    text.setAttribute("y", yy + 3);
+    text.setAttribute("fill", "#8797ae");
+    text.setAttribute("font-size", "9");
+    text.setAttribute("text-anchor", "end");
+    text.textContent = Math.round(max - tick * (max - min) / 3);
+
+    svg.appendChild(text);
+  }
+
+  // =========================================
+  // RATING LINE
+  // =========================================
+
+  let pathData = "";
+
+  series.forEach((point, i) => {
+    pathData += `${i ? " L" : "M"}${x(i).toFixed(2)},${y(point.rating).toFixed(2)}`;
+  });
+
+  const area = document.createElementNS(svgNS, "path");
+
+  area.setAttribute(
+    "d",
+    `${pathData} L${x(series.length - 1)},${height - bottom} L${x(0)},${height - bottom} Z`
+  );
+
+  area.setAttribute("fill", color);
+  area.setAttribute("fill-opacity", ".12");
+
+  svg.appendChild(area);
+
+  const path = document.createElementNS(svgNS, "path");
+
+  path.setAttribute("d", pathData);
+  path.setAttribute("fill", "none");
+  path.setAttribute("stroke", color);
+  path.setAttribute("stroke-width", "2.4");
+  path.setAttribute("stroke-linecap", "round");
+  path.setAttribute("stroke-linejoin", "round");
+
+  svg.appendChild(path);
+
+  // =========================================
+  // LIVE TOOLTIP
+  // =========================================
+
+  const tooltip = makeElement(
+    "div",
+    "ofd-chart-tooltip",
+    "Move your cursor anywhere over this card to inspect ratings."
+  );
+
+  // =========================================
+  // VERTICAL CROSSHAIR
+  // =========================================
+
+  const crosshair = document.createElementNS(svgNS, "line");
+
+  crosshair.setAttribute("y1", top);
+  crosshair.setAttribute("y2", height - bottom);
+  crosshair.setAttribute("stroke", "#ffffff");
+  crosshair.setAttribute("stroke-width", "1.2");
+  crosshair.setAttribute("stroke-dasharray", "4 3");
+  crosshair.setAttribute("opacity", "0");
+  crosshair.style.pointerEvents = "none";
+
+  svg.appendChild(crosshair);
+
+  // Highlight the nearest actual rating point.
+  const activeDot = document.createElementNS(svgNS, "circle");
+
+  activeDot.setAttribute("r", "4.5");
+  activeDot.setAttribute("fill", color);
+  activeDot.setAttribute("stroke", "#ffffff");
+  activeDot.setAttribute("stroke-width", "1.8");
+  activeDot.setAttribute("opacity", "0");
+  activeDot.style.pointerEvents = "none";
+
+  svg.appendChild(activeDot);
+
+  // =========================================
+  // SHOW SELECTED RATING
+  // =========================================
+
+  function showPoint(index, cursorX) {
+    const point = series[index];
+
+    if (!point) return;
+
+    const selectedX = x(index);
+    const lineX = cursorX ?? selectedX;
+
+    crosshair.setAttribute("x1", lineX);
+    crosshair.setAttribute("x2", lineX);
+    crosshair.setAttribute("opacity", "0.9");
+
+    activeDot.setAttribute("cx", selectedX);
+    activeDot.setAttribute("cy", y(point.rating));
+    activeDot.setAttribute("opacity", "1");
+
+    tooltip.textContent =
+      `${point.label}  ·  Rating: ${String(Math.round(point.rating))}`;
+  }
+
+  // =========================================
+  // MOVE CROSSHAIR ANYWHERE INSIDE CARD
+  // =========================================
+
+  card.addEventListener("pointermove", event => {
+
+    const rect = svg.getBoundingClientRect();
+
+    if (!rect.width) return;
+
+    // Convert browser pointer position into SVG coordinates.
+    const pointerX =
+      (event.clientX - rect.left) * (width / rect.width);
+
+    // Keep the crosshair inside the actual plotting area.
+    const clampedX = Math.max(
+      left,
+      Math.min(width - right, pointerX)
+    );
+
+    // Find the nearest month's rating.
+    const ratio = (clampedX - left) / plotW;
+
+    const index = series.length <= 1
+      ? 0
+      : Math.round(ratio * (series.length - 1));
+
+    // Crosshair follows the pointer continuously.
+    // The highlighted rating snaps to the nearest data point.
+    showPoint(index, clampedX);
+
+  });
+
+  // Hide crosshair when leaving the entire card.
+  card.addEventListener("pointerleave", () => {
+    crosshair.setAttribute("opacity", "0");
+    activeDot.setAttribute("opacity", "0");
+
+    tooltip.textContent =
+      "Move your cursor anywhere over this card to inspect ratings.";
+  });
+
+  // Keep keyboard accessibility for individual data points.
+  series.forEach((point, i) => {
+
+    const circle = document.createElementNS(svgNS, "circle");
+
+    circle.setAttribute("cx", x(i));
+    circle.setAttribute("cy", y(point.rating));
+    circle.setAttribute(
+      "r",
+      series.length > 100 ? "2.1" : "2.8"
+    );
+    circle.setAttribute("fill", color);
+    circle.setAttribute("stroke", "#101827");
+    circle.setAttribute("stroke-width", "1");
+    circle.setAttribute("tabindex", "0");
+    circle.setAttribute(
+      "aria-label",
+      `${point.label}, ${point.rating}`
+    );
+
+    circle.addEventListener("focus", () => {
+      showPoint(i);
+    });
+
+    circle.addEventListener("blur", () => {
+      crosshair.setAttribute("opacity", "0");
+      activeDot.setAttribute("opacity", "0");
+    });
+
+    svg.appendChild(circle);
+  });
+
+  // =========================================
+  // DATE LABELS
+  // =========================================
+
+  const first = makeElement("div", "", series[0].label);
+  first.style.cssText =
+    "display:inline-block;width:50%;color:#74849c;font-size:9px;";
+
+  const last = makeElement(
+    "div",
+    "",
+    series[series.length - 1].label
+  );
+
+  last.style.cssText =
+    "display:inline-block;width:50%;color:#74849c;font-size:9px;text-align:right;";
+
+  card.append(svg, first, last, tooltip);
+
+  container.appendChild(card);
+}
+
+
+  function openPhotoViewer(url) {
+    const viewer = state.overlay.querySelector(".ofd-photo-viewer");
+    const img = viewer.querySelector("img");
+    img.src = url;
+    viewer.classList.add("ofd-show");
+  }
+
+  async function openPlayer(player) {
+    if (!player || !player.id) return;
+    state.currentPlayer = player;
+    state.listScrollTop = state.overlay.querySelector(".ofd-body").scrollTop;
+    state.listView.hidden = true;
+    state.detailView.hidden = false;
+    const content = state.detailView.querySelector(".ofd-detail-content");
+    content.replaceChildren(makeElement("div", "ofd-empty", "Loading FIDE player profile and rating history…"));
+    setLoading(true);
+    const token = ++state.profileToken;
+    const api = engine();
+
+    try {
+      if (!api?.resolveFideProfile || !api?.getFideRatings) {
+        throw new Error("The existing FIDE profile engine is not ready. Reload the page and try again.");
+      }
+      const [profileResult, historyResult] = await Promise.all([
+        api.resolveFideProfile(player.id),
+        api.getFideRatings(player.id)
+      ]);
+      if (token !== state.profileToken) return;
+      const profile = { ...player, ...(profileResult || {}) };
+      const year = profile.year ?? profile.birthYear ?? profile.birth_year;
+      const title = String(profile.title || "").trim();
+      const federation = String(profile.federation || "").trim();
+      const name = String(profile.name || player.name || "Unknown player");
+      const photoAllowed = profile.photo && api.photoIsReusable?.(profile);
+
+      content.replaceChildren();
+      const hero = makeElement("div", "ofd-hero");
+      const imageColumn = makeElement("div", "ofd-image-column");
+      const portrait = makeElement("img", "ofd-portrait");
+      portrait.alt = name;
+      portrait.loading = "lazy";
+      portrait.referrerPolicy = "no-referrer";
+      portrait.src = photoAllowed ? (profile.photo.medium || profile.photo.small) : "";
+      portrait.style.display = photoAllowed ? "block" : "none";
+      const avatar = makeElement("div", "ofd-thumb ofd-avatar", "♟");
+      avatar.style.cssText = "width:100%;aspect-ratio:1/1;height:auto;border-radius:9px;font-size:70px;";
+      avatar.hidden = !!photoAllowed;
+      const credit = makeElement("div", "ofd-photo-credit", photoAllowed ? (profile.photo.credit || "") : "");
+      if (photoAllowed) portrait.dataset.expandPhoto = profile.photo.medium || profile.photo.small;
+      portrait.addEventListener("error", () => { portrait.hidden = true; avatar.hidden = false; });
+      imageColumn.append(portrait, avatar, credit);
+
+      const info = makeElement("div", "ofd-profile-info");
+      const nameLine = makeElement("h2", "ofd-name-line");
+      if (title) nameLine.appendChild(makeElement("span", "ofd-profile-title", title));
+      nameLine.appendChild(document.createTextNode(name));
+      info.appendChild(nameLine);
+      info.appendChild(makeElement("div", "ofd-follow", "★  FIDE player profile"));
+      const details = makeElement("div", "ofd-details-grid");
+      const engineFlag = api.flagForFederation?.(federation) || "";
+      const country = api.countryNameForFederation?.(federation) || federation || "—";
+      createProfileInfoRow(details, "Federation", `${engineFlag ? engineFlag + "  " : ""}${country}`);
+      const idRowLabel = makeElement("div", "ofd-detail-key", "FIDE profile ID");
+      const idValue = makeElement("div", "ofd-detail-val ofd-id-value");
+      idValue.appendChild(makeElement("span", "", player.id));
+      const copyId = makeElement("button", "ofd-copy-id", "Copy ID");
+      copyId.type = "button"; copyId.dataset.copyFideId = player.id;
+      idValue.appendChild(copyId);
+      details.append(idRowLabel, idValue);
+      createProfileInfoRow(details, "Age", String(playerAge(year)));
+      createProfileInfoRow(details, "Birth year", String(year || "—"));
+      createProfileInfoRow(details, "Gender", profile.gender === "M" ? "Male" : profile.gender === "F" ? "Female" : profile.gender || "—");
+      info.appendChild(details);
+      hero.append(imageColumn, info);
+      content.appendChild(hero);
+
+      const ratings = makeElement("div", "ofd-ratings");
+      ratings.append(
+        createRatingCard("🐢 Classical", profile.standard),
+        createRatingCard("🐇 Rapid", profile.rapid),
+        createRatingCard("⚡ Blitz", profile.blitz)
+      );
+      content.appendChild(ratings);
+
+      const chartsTitle = makeElement("h3", "ofd-charts-title", "Rating history");
+      content.appendChild(chartsTitle);
+      const charts = makeElement("div", "ofd-charts");
+      const history = historyResult || {};
+      addRatingChart(charts, "Classical", history.standard, "#d9a84f");
+      addRatingChart(charts, "Rapid", history.rapid, "#52c6cf");
+      addRatingChart(charts, "Blitz", history.blitz, "#7f9bea");
+      content.appendChild(charts);
+      content.appendChild(makeElement("div", "ofd-footer-note", "Profile, current ratings and rating-history data come from the existing Lichess FIDE dataset. Historical chart points are monthly published FIDE rating-list values."));
+
+      // If no permitted portrait is supplied by the shared FIDE source, reuse
+      // the existing license-aware Wikimedia/Openverse photo resolver.
+      if (!photoAllowed && api.getPlayerPhoto) {
+        api.getPlayerPhoto({ name, fideId: player.id }).then(found => {
+          if (token !== state.profileToken || !found?.small) return;
+          const url = api.safeUrl?.(found.small);
+          if (!url) return;
+          portrait.src = url;
+          portrait.dataset.expandPhoto = url;
+          portrait.style.display = "block";
+          portrait.hidden = false;
+          avatar.hidden = true;
+          credit.textContent = found.credit || "";
+        }).catch(() => {});
+      }
+    } catch (error) {
+      if (token === state.profileToken) {
+        content.replaceChildren(makeElement("div", "ofd-empty", error.message || "Could not load this FIDE profile."));
+      }
+    } finally {
+      if (token === state.profileToken) setLoading(false);
+    }
+  }
+
+  function backToResults() {
+    state.profileToken++;
+    state.detailView.hidden = true;
+    state.listView.hidden = false;
+    const body = state.overlay.querySelector(".ofd-body");
+    body.scrollTop = state.listScrollTop;
+  }
+
+  async function copyText(text, buttonNode) {
+    const value = String(text || "").trim();
+    if (!value) return;
+    let success = false;
+    try {
+      await navigator.clipboard.writeText(value);
+      success = true;
+    } catch (_) {
+      try {
+        const textarea = document.createElement("textarea");
+        textarea.value = value;
+        textarea.style.position = "fixed";
+        textarea.style.opacity = "0";
+        document.body.appendChild(textarea);
+        textarea.select();
+        success = document.execCommand("copy");
+        textarea.remove();
+      } catch (_) {}
+    }
+    if (buttonNode) {
+      const previous = buttonNode.textContent;
+      buttonNode.textContent = success ? "Copied!" : "Copy failed";
+      setTimeout(() => { if (buttonNode.isConnected) buttonNode.textContent = previous; }, 1100);
+    }
+    setStatus(success ? `Copied FIDE ID ${value}.` : "Could not copy automatically. Select the ID and copy it manually.", success ? "good" : "error");
+  }
+
+  function openDirectory() {
+    makeShell();
+    state.lastFocus = document.activeElement;
+    state.overlay.classList.add("ofd-open");
+    state.overlay.setAttribute("aria-hidden", "false");
+    state.listView.hidden = false;
+    state.detailView.hidden = true;
+    state.searchInput.value = state.lastQuery;
+    state.overlay.querySelector(".ofd-type-select").value = state.ratingType;
+    updateRecents();
+    updatePresetHighlight();
+    if (state.lastQuery.length >= 2) {
+      runSearch(false);
+    } else if (state.activePreset) {
+      const [view, limit] = state.activePreset.split(":");
+      runPreset(view, Number(limit));
+    } else {
+      setStatus("Type at least two characters, or choose a ranking preset.");
+      setRows([]);
+    }
+    setTimeout(() => state.searchInput.focus(), 0);
+  }
+  // =====================================================
+// OPEN FIDE PROFILE DIRECTLY FROM STUDY PLAYER CARD
+// =====================================================
+
+async function openPlayerFromStudy(fideId, playerName) {
+
+  makeShell();
+
+  state.lastFocus = document.activeElement;
+
+  state.overlay.classList.add("ofd-open");
+  state.overlay.setAttribute("aria-hidden", "false");
+
+  state.listView.hidden = false;
+  state.detailView.hidden = true;
+
+  clearTimeout(state.searchTimer);
+
+  // Invalidate previous searches/profile requests.
+  state.searchToken++;
+  state.profileToken++;
+
+  const id = String(fideId || "").trim();
+  const name = String(playerName || "").trim();
+
+  state.activePreset = "";
+  state.lastQuery = name;
+
+  state.searchInput.value = name;
+
+  state.overlay.querySelector(".ofd-type-select").value =
+    state.ratingType;
+
+  updateRecents();
+  updatePresetHighlight();
+
+  // -------------------------------------------
+  // DIRECT PROFILE OPEN USING FIDE ID
+  // -------------------------------------------
+
+  if (id) {
+
+    const player = normalizePlayer(
+      { id, name },
+      0,
+      state.ratingType
+    );
+
+    setRows([player]);
+
+    setStatus(
+      "Opening FIDE profile for " + (name || id) + "..."
+    );
+
+    await openPlayer(player);
+    return;
+  }
+
+  // -------------------------------------------
+  // FALLBACK: SEARCH USING PLAYER NAME
+  // -------------------------------------------
+
+  if (name.length < 2) {
+    setRows([]);
+    setStatus("No FIDE ID or valid player name available.", "error");
+    return;
+  }
+
+  setRows([]);
+  setStatus("Searching FIDE profile for " + name + "...");
+
+  await runSearch(true);
+
+  const matches = state.currentPlayers || [];
+
+  const normalizedName = name.toLocaleLowerCase();
+
+  const exactMatch = matches.find(
+    player => player.name.toLocaleLowerCase() === normalizedName
+  );
+
+  if (exactMatch) {
+    await openPlayer(exactMatch);
+  } else if (matches.length === 1) {
+    await openPlayer(matches[0]);
+  } else if (matches.length > 1) {
+    setStatus(
+      "Multiple matching players found. Select the correct player.",
+      "good"
+    );
+  }
+}
+
+  function closeDirectory() {
+    if (!state.overlay) return;
+    state.searchToken++;
+    state.profileToken++;
+    clearTimeout(state.searchTimer);
+    state.overlay.classList.remove("ofd-open");
+    state.overlay.setAttribute("aria-hidden", "true");
+    setLoading(false);
+    if (state.lastFocus?.isConnected) state.lastFocus.focus();
+  }
+
+// Public bridge for the Study player header.
+window.olympusFideDirectory = Object.freeze({
+  openPlayerFromStudy
+});
+
+loadUiState();
+button.addEventListener("click", openDirectory);
+
+  // Keep the module lazy: the shell is built only on first click, and API
+  // requests occur only after a search, preset selection, or profile open.
+})();
+</script>
+
 <script id="olympus-study-player-header-visibility-script">
 (() => {
 
