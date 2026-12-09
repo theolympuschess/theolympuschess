@@ -122219,6 +122219,191 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
   renderAll();
 
 
+// =========================================================
+// EXPORT FULL OLYMPUS AI REVIEW AS AN ANNOTATED PGN
+// Exports move classifications, NAGs, evaluations,
+// accuracy and the engine's recommended move.
+// =========================================================
+
+function buildAnnotatedPgn() {
+
+  // Do not export analysis unless the review is complete.
+  if (
+    !game ||
+    !review ||
+    !evals ||
+    !Array.isArray(review.moves)
+  ) {
+    return "";
+  }
+
+  // Preserve the original PGN headers.
+  const headers = Object.assign({}, game.headers || {});
+
+  if (!headers.Event) {
+    headers.Event = "Olympus AI Game Review";
+  }
+
+  if (!headers.Annotator) {
+    headers.Annotator = "Olympus AI Review";
+  }
+
+  headers.Result = game.result || headers.Result || "*";
+
+  // Preserve custom starting positions.
+  if (game.startFen && game.startFen !== START_FEN) {
+    headers.SetUp = "1";
+    headers.FEN = game.startFen;
+  }
+
+  function escapeHeader(value) {
+    return String(value ?? "")
+      .replace(/\\/g, "\\\\")
+      .replace(/"/g, '\\"')
+      .replace(/[\r\n]/g, " ")
+      .trim();
+  }
+
+  const headerLines = Object.keys(headers)
+    .filter(tag => /^[A-Za-z][A-Za-z0-9_]*$/.test(tag))
+    .map(tag =>
+      `[${tag} "${escapeHeader(headers[tag])}"]`
+    );
+
+  // Study's existing NAG mapping.
+  const NAG = {
+    brilliant: "$3",
+    best: "$1",
+    good: "$1",
+    inaccuracy: "$6",
+    mistake: "$2",
+    blunder: "$4"
+  };
+
+  const LABELS = {
+    brilliant: "Brilliant",
+    best: "Best",
+    good: "Good",
+    inaccuracy: "Inaccuracy",
+    mistake: "Mistake",
+    blunder: "Blunder"
+  };
+
+  const tokens = [];
+
+  // =====================================================
+  // BUILD REVIEWED MOVETEXT
+  // =====================================================
+
+  for (let i = 0; i < game.plies.length; i++) {
+
+    const ply = game.plies[i];
+    const before = game.states[i];
+    const afterEval = evals[i + 1];
+
+    const info = review.moves[i] || {};
+
+    const fullMove =
+      Number(before?.full) || Math.floor(i / 2) + 1;
+
+    // Correct PGN move numbering, including FEN positions
+    // where Black may make the first move.
+    if (ply.color === "w") {
+      tokens.push(fullMove + ".");
+    } else if (
+      i === 0 ||
+      game.plies[i - 1]?.color === "b"
+    ) {
+      tokens.push(fullMove + "...");
+    }
+
+    // Actual played move.
+    tokens.push(ply.san);
+
+    // Determine classification.
+    const classification = String(
+      info.judgement ||
+      info.quality ||
+      (info.isBest ? "best" : "")
+    ).toLowerCase();
+
+    // Attach the matching standard PGN NAG.
+    if (NAG[classification]) {
+      tokens.push(NAG[classification]);
+    }
+
+    // -----------------------------------------
+    // Recover the engine's recommended move.
+    // -----------------------------------------
+
+    let bestSan = "";
+
+    if (info.best && before) {
+      const bestMove = uciToMove(before, info.best);
+
+      if (bestMove) {
+        bestSan = moveToSAN(
+          before,
+          bestMove,
+          legalMoves(before)
+        );
+      }
+    }
+
+    // -----------------------------------------
+    // Build detailed move comment.
+    // -----------------------------------------
+
+    const commentParts = [];
+
+    if (LABELS[classification]) {
+      commentParts.push(
+        "Olympus AI: " + LABELS[classification]
+      );
+    }
+
+    if (afterEval) {
+      commentParts.push(
+        "Eval after move (White POV): " +
+        formatEval(afterEval)
+      );
+    }
+
+    if (Number.isFinite(Number(info.accuracy))) {
+      commentParts.push(
+        "Move accuracy: " +
+        Number(info.accuracy).toFixed(1) + "%"
+      );
+    }
+
+    if (bestSan) {
+      commentParts.push(
+        "Engine best move: " + bestSan
+      );
+    }
+
+    // Store the analysis as a normal PGN comment.
+    const comment = commentParts
+      .join(" | ")
+      .replace(/[{}]/g, "")
+      .replace(/[\r\n]+/g, " ")
+      .trim();
+
+    if (comment) {
+      tokens.push("{" + comment + "}");
+    }
+  }
+
+  // Final game result.
+  tokens.push(headers.Result || "*");
+
+  return (
+    headerLines.join("\n") +
+    "\n\n" +
+    tokens.join(" ")
+  );
+}
+
   /* =========================================================
      OPTIONAL PUBLIC API
   ========================================================= */
@@ -122262,6 +122447,10 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
     goTo: function (p) {
       goTo(p);
     },
+
+    exportAnnotatedPgn: function () {
+  return buildAnnotatedPgn();
+},
 
     getState: function () {
       return {
@@ -301705,10 +301894,34 @@ height: 34px;
     var copyBtn = $("opcrvCopy"), studyBtn = $("opcrvStudy");
     if (!copyBtn || !studyBtn) return;
 
-    function pgnText() {
-      var box = $("ogrPgnInput");
-      return box ? String(box.value || "").trim() : "";
+function pgnText() {
+
+  // First attempt to obtain the completed AI review.
+  const reviewAPI = window.OlympusGameReview;
+
+  if (
+    reviewAPI &&
+    typeof reviewAPI.exportAnnotatedPgn === "function"
+  ) {
+
+    const annotatedPGN =
+      reviewAPI.exportAnnotatedPgn();
+
+    if (
+      annotatedPGN &&
+      String(annotatedPGN).trim()
+    ) {
+      return String(annotatedPGN).trim();
     }
+  }
+
+  // Fallback: original PGN when analysis has not been completed.
+  var box = $("ogrPgnInput");
+
+  return box
+    ? String(box.value || "").trim()
+    : "";
+}
 
     function flash(btn, text, cls) {
       var old = btn.getAttribute("data-label") || btn.textContent;
