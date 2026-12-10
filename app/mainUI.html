@@ -290152,7 +290152,7 @@ state.dom.notationWrap.classList.toggle(
     notationTab.type = "button";
     notationTab.setAttribute("role", "tab");
     notationTab.setAttribute("aria-selected", "true");
-    const referenceTab = el("button", "osr-pane-tab", "Reference");
+    const referenceTab = el("button", "osr-pane-tab", "Database");
     referenceTab.type = "button";
     referenceTab.setAttribute("role", "tab");
     referenceTab.setAttribute("aria-selected", "false");
@@ -290321,6 +290321,1040 @@ state.dom.notationWrap.classList.toggle(
   }
 })();
 // ================= END OLYMPUS STUDY REFERENCE =================
+
+// ============================================================================
+// OLYMPUS STUDY — DATABASE SUB-TAB (ISOLATED API-DRIVEN MODULE)
+// Adds a third tab after Reference. Fetches public Lichess and Chess.com
+// player archives on demand. No local game database is bundled.
+// ============================================================================
+(() => {
+  "use strict";
+
+  const ROOT = "study-section";
+  const TOKEN_KEY = "olympus.study.reference.lichessToken.v1";
+  const LICHESS = "https://lichess.org";
+  const CHESSCOM = "https://api.chess.com/pub";
+  const SEARCH_COLLAPSE_KEY = "olympus.study.database.searchCollapsed.v1";
+  const CACHE_TTL = {
+    lichessGames: 10 * 60 * 1000,
+    chessComGames: 12 * 60 * 60 * 1000
+  };
+  const cache = new Map();
+  const state = {
+    installed: false,
+    active: false,
+    source: "lichess",
+    requestId: 0,
+    controller: null,
+    busy: false,
+    page: 1,
+    hasMore: false,
+    allGames: [],
+    filteredGames: [],
+    seenGames: new Set(),
+    chessArchives: [],
+    chessArchiveIndex: 0,
+    lichessUntil: null,
+    observer: null,
+    dom: null,
+    statusMessage: ""
+  };
+
+  function token() {
+    try { return localStorage.getItem(TOKEN_KEY) || ""; }
+    catch (_) { return ""; }
+  }
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function cacheGet(key) {
+    const item = cache.get(key);
+    if (!item || Date.now() - item.time > item.ttl) {
+      cache.delete(key);
+      return null;
+    }
+    return item.value;
+  }
+
+  function cachePut(key, value, ttl) {
+    cache.set(key, { value, time: Date.now(), ttl });
+    while (cache.size > 50) cache.delete(cache.keys().next().value);
+  }
+
+  async function fetchText(url, accept, options = {}) {
+    const cached = options.cacheKey ? cacheGet(options.cacheKey) : null;
+    if (cached !== null) return cached;
+
+    const headers = { Accept: accept || "application/json" };
+    const authToken = options.auth === false ? "" : token();
+    if (authToken) headers.Authorization = "Bearer " + authToken;
+
+    const controller = options.controller || state.controller || new AbortController();
+    const timeout = setTimeout(() => {
+      try { controller?.abort(); } catch (_) {}
+    }, options.timeout || 25000);
+
+    try {
+      const response = await fetch(url, {
+        method: "GET",
+        mode: "cors",
+        credentials: "omit",
+        cache: "no-store",
+        headers,
+        signal: controller ? controller.signal : undefined
+      });
+      const body = await response.text();
+      if (!response.ok) {
+        const error = new Error("HTTP " + response.status + (body ? " · " + body.slice(0, 120) : ""));
+        error.status = response.status;
+        throw error;
+      }
+      if (options.cacheKey) cachePut(options.cacheKey, body, options.ttl || 60000);
+      return body;
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  function setStatus(message, kind = "") {
+    if (!state.dom) return;
+    state.dom.status.textContent = message || "";
+    state.dom.status.className = "osdb-status" + (kind ? " osdb-status-" + kind : "");
+  }
+
+  function setBusy(busy, message = "") {
+    state.busy = !!busy;
+    if (!state.dom) return;
+    state.dom.search.disabled = !!busy;
+    state.dom.more.disabled = !!busy || !state.hasMore;
+    state.dom.progress.hidden = !busy;
+    state.dom.progressLabel.textContent = busy ? (message || "Fetching games…") : "";
+  }
+
+  function updateSourceControls() {
+    if (!state.dom) return;
+
+    const source = state.dom.source.value;
+    state.source = source;
+
+    if (source === "lichess") {
+      state.dom.player.placeholder = "Enter Lichess username";
+      state.dom.sourceNote.textContent =
+        "Fetch public games from this Lichess account, newest first. Result, time-control and maximum-moves filters refine the fetched archive.";
+    } else {
+      state.dom.player.placeholder = "Enter Chess.com username";
+      state.dom.sourceNote.textContent =
+        "Fetch public monthly games from this Chess.com account, newest first. Result, time-control and maximum-moves filters refine each fetched archive.";
+    }
+  }
+
+  function parseTags(pgn) {
+    const tags = {};
+    const text = String(pgn || "");
+    const re = /^\[([A-Za-z0-9_]+)\s+"((?:\\.|[^"\\])*)"\]\s*$/gm;
+    let match;
+    while ((match = re.exec(text))) {
+      tags[match[1]] = match[2]
+        .replace(/\\"/g, '"')
+        .replace(/\\\\/g, "\\");
+    }
+    return tags;
+  }
+
+  // Count mainline half-moves from a PGN. Prefer the standard PlyCount
+  // header when present; otherwise ignore comments and side variations and
+  // count the mainline SAN tokens. This works for both Lichess and Chess.com.
+  function countMainlinePlies(pgn, tags = {}) {
+    const taggedPlyCount = Number(tags.PlyCount);
+    if (Number.isInteger(taggedPlyCount) && taggedPlyCount > 0) {
+      return taggedPlyCount;
+    }
+
+    let body = String(pgn || "").replace(/^\uFEFF/, "");
+    body = body.replace(/^\s*\[[A-Za-z][A-Za-z0-9_]*\s+"(?:\\.|[^"\\])*"\]\s*$/gm, " ");
+
+    let mainline = "";
+    let braceDepth = 0;
+    let variationDepth = 0;
+    let lineComment = false;
+
+    for (let i = 0; i < body.length; i++) {
+      const ch = body[i];
+
+      if (lineComment) {
+        if (ch === "\n" || ch === "\r") {
+          lineComment = false;
+          mainline += " ";
+        }
+        continue;
+      }
+
+      if (braceDepth > 0) {
+        if (ch === "{") braceDepth++;
+        else if (ch === "}") braceDepth--;
+        continue;
+      }
+
+      if (ch === "{") {
+        braceDepth = 1;
+        mainline += " ";
+        continue;
+      }
+      if (ch === ";") {
+        lineComment = true;
+        mainline += " ";
+        continue;
+      }
+      if (ch === "(") {
+        variationDepth++;
+        mainline += " ";
+        continue;
+      }
+      if (ch === ")") {
+        variationDepth = Math.max(0, variationDepth - 1);
+        mainline += " ";
+        continue;
+      }
+      if (variationDepth > 0) continue;
+
+      mainline += ch;
+    }
+
+    let plies = 0;
+    for (let token of mainline.split(/\s+/)) {
+      if (!token) continue;
+
+      // Remove move-number prefixes: 1.e4, 1...e5, or a standalone 12... .
+      token = token.replace(/^\d+\.(?:\.\.)?/, "");
+      if (!token) continue;
+
+      if (/^\$\d+$/.test(token)) continue;
+      if (/^(?:1-0|0-1|1\/2-1\/2|\*)$/.test(token)) continue;
+      if (/^(?:e\.p\.|ep|\.\.\.)$/i.test(token)) continue;
+      if (/^\d+\.{1,3}$/.test(token)) continue;
+
+      // Remove attached annotation glyphs and check/mate suffixes. The token
+      // itself is still one played move (e.g. Nf3!? or Qh7#).
+      token = token.replace(/[!?]+$/g, "").replace(/[+#]+$/g, "");
+      if (!token || /^(?:1-0|0-1|1\/2-1\/2|\*)$/.test(token)) continue;
+      if (/^[A-Za-z0-9O0][A-Za-z0-9O0=+#xX\-\/]*$/.test(token)) plies++;
+    }
+
+    return plies;
+  }
+
+  function splitPgnCollection(text) {
+    const raw = String(text || "").replace(/^\uFEFF/, "").trim();
+    if (!raw) return [];
+    const starts = [];
+    const re = /^\[Event\s+"/gm;
+    let match;
+    while ((match = re.exec(raw))) starts.push(match.index);
+    if (!starts.length) {
+      const fallback = /^\[White\s+"/gm;
+      while ((match = fallback.exec(raw))) starts.push(match.index);
+    }
+    if (!starts.length) return raw.startsWith("[") ? [raw] : [];
+    const chunks = [];
+    for (let i = 0; i < starts.length; i++) {
+      const chunk = raw.slice(starts[i], starts[i + 1] || raw.length).trim();
+      if (chunk.includes("[White ") || chunk.includes("[Black ")) chunks.push(chunk);
+    }
+    return chunks;
+  }
+
+  function parseDate(tags) {
+    const raw = String(tags.Date || tags.UTCDate || "").replace(/-/g, ".");
+    const parts = raw.split(".");
+    if (parts.length >= 1 && /^\d{4}$/.test(parts[0])) {
+      const y = Number(parts[0]);
+      const m = /^\d{2}$/.test(parts[1] || "") ? Number(parts[1]) : 1;
+      const d = /^\d{2}$/.test(parts[2] || "") ? Number(parts[2]) : 1;
+      return { raw, year: y, sort: Date.UTC(y, Math.max(0, m - 1), d) };
+    }
+    return { raw: "", year: 0, sort: 0 };
+  }
+
+  function normalizeResult(value) {
+    const v = String(value || "*").trim();
+    if (v === "1-0" || v === "0-1" || v === "1/2-1/2" || v === "*") return v;
+    return "*";
+  }
+
+  // PGN/Chess.com time controls are expressed in seconds, e.g. 180+2.
+  // Keep a normalized seconds+increment key for exact filtering.
+  function normalizeTimeControl(value) {
+    const raw = String(value || "").trim().replace(/\s+/g, "");
+    if (!raw || raw === "?" || raw === "-") return "";
+    const match = raw.match(/^(\d+)(?:\+(\d+))?$/);
+    if (match) return Number(match[1]) + "+" + Number(match[2] || 0);
+    return raw;
+  }
+
+  function formatTimeControl(value) {
+    const normalized = normalizeTimeControl(value);
+    const match = normalized.match(/^(\d+)\+(\d+)$/);
+    if (!match) return normalized;
+    const seconds = Number(match[1]);
+    const increment = Number(match[2]);
+    let base;
+    if (seconds >= 60 && seconds % 60 === 0) {
+      base = String(seconds / 60);
+    } else if (seconds < 60) {
+      base = seconds + "s";
+    } else {
+      base = Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
+    }
+    return base + "+" + increment;
+  }
+
+  function classifyTimeControl(value, timeClass) {
+    const explicit = String(timeClass || "").toLowerCase();
+    if (explicit === "daily" || explicit === "correspondence") return "daily";
+    if (["ultrabullet", "bullet", "blitz", "rapid", "classical"].includes(explicit)) return explicit;
+
+    const normalized = normalizeTimeControl(value);
+    const daily = normalized.match(/^\d+\/(\d+)$/);
+    if (daily) return "daily";
+
+    const match = normalized.match(/^(\d+)\+(\d+)$/);
+    if (!match) return "unknown";
+    const estimatedSeconds = Number(match[1]) + Number(match[2]) * 40;
+    if (estimatedSeconds < 30) return "ultrabullet";
+    if (estimatedSeconds < 180) return "bullet";
+    if (estimatedSeconds < 480) return "blitz";
+    if (estimatedSeconds < 1500) return "rapid";
+    return "classical";
+  }
+
+  function refreshTimeControlOptions() {
+    if (!state.dom || !state.dom.timeControl) return;
+    const select = state.dom.timeControl;
+    const selected = select.value;
+    const known = new Set(Array.from(select.options).map(option => option.value));
+    const discovered = new Map();
+
+    state.allGames.forEach(game => {
+      const value = normalizeTimeControl(game.timeControl);
+      if (value && !known.has("tc:" + value)) discovered.set(value, formatTimeControl(value));
+    });
+
+    Array.from(discovered.entries())
+      .sort((a, b) => a[1].localeCompare(b[1], undefined, { numeric: true }))
+      .forEach(([value, label]) => {
+        const option = el("option", "", label + " · exact");
+        option.value = "tc:" + value;
+        select.appendChild(option);
+      });
+
+    if (Array.from(select.options).some(option => option.value === selected)) {
+      select.value = selected;
+    } else {
+      select.value = "";
+    }
+  }
+
+  function gameKey(game) {
+    const t = game.tags || {};
+    return [t.Event, t.Date, t.Round, t.White, t.Black, t.Result, t.Site].join("|").toLowerCase();
+  }
+
+  function makeGameFromPgn(pgn, fallback = {}) {
+    const tags = parseTags(pgn);
+    const date = parseDate(tags);
+    const plyCount = countMainlinePlies(pgn, tags);
+    const moveCount = plyCount > 0 ? Math.ceil(plyCount / 2) : 0;
+    return {
+      pgn: String(pgn || "").trim(),
+      tags,
+      white: tags.White || fallback.white || "Unknown White",
+      black: tags.Black || fallback.black || "Unknown Black",
+      whiteElo: Number(tags.WhiteElo || tags.WhiteRating || fallback.whiteElo || 0) || 0,
+      blackElo: Number(tags.BlackElo || tags.BlackRating || fallback.blackElo || 0) || 0,
+      event: tags.Event || fallback.event || "Tournament game",
+      date: date.raw || fallback.date || "Date unavailable",
+      year: date.year || Number(fallback.year || 0),
+      sortDate: date.sort || Number(fallback.sortDate || 0),
+      opening: tags.Opening || fallback.opening || "",
+      eco: tags.ECO || fallback.eco || "",
+      result: normalizeResult(tags.Result || fallback.result),
+      plyCount,
+      moveCount,
+      timeControl: normalizeTimeControl(tags.TimeControl) || normalizeTimeControl(fallback.timeControl),
+      timeControlLabel: formatTimeControl(normalizeTimeControl(tags.TimeControl) || fallback.timeControl || ""),
+      timeClass: classifyTimeControl(
+        normalizeTimeControl(tags.TimeControl) || fallback.timeControl || "",
+        tags.TimeClass || fallback.timeClass || ""
+      ),
+      source: fallback.source || "External player archive",
+      sourceId: fallback.sourceId || "",
+      gameId: fallback.gameId || ""
+    };
+  }
+
+  function matchesFilters(game) {
+    const selectedResult = state.dom.result.value;
+    if (selectedResult && game.result !== selectedResult) return false;
+
+    const selectedTime = state.dom.timeControl ? state.dom.timeControl.value : "";
+    if (selectedTime.startsWith("class:") && game.timeClass !== selectedTime.slice(6)) return false;
+    if (selectedTime.startsWith("tc:") && normalizeTimeControl(game.timeControl) !== selectedTime.slice(3)) return false;
+
+    // Maximum full-move filter. For example, 20 includes games that ended
+    // on move 20 or earlier. A game without a readable move count cannot
+    // truthfully satisfy this filter, so it is excluded only when active.
+    const maxMoves = state.dom.maxMoves ? Number(state.dom.maxMoves.value) : 0;
+    if (Number.isFinite(maxMoves) && maxMoves > 0) {
+      if (!Number.isFinite(game.moveCount) || game.moveCount < 1 || game.moveCount > Math.floor(maxMoves)) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  function sortGames() {
+    state.allGames.sort((a, b) => (b.sortDate || 0) - (a.sortDate || 0));
+    state.filteredGames = state.allGames.filter(matchesFilters);
+  }
+
+  function renderGameCard(game) {
+    const card = el("article", "osdb-game-card");
+    const matchup = el("div", "osdb-matchup");
+    matchup.appendChild(el("span", "osdb-white-name", game.white + (game.whiteElo ? " (" + game.whiteElo + ")" : "")));
+    matchup.appendChild(el("span", "osdb-vs", "vs"));
+    matchup.appendChild(el("span", "osdb-black-name", game.black + (game.blackElo ? " (" + game.blackElo + ")" : "")));
+    card.appendChild(matchup);
+
+    const meta = el("div", "osdb-meta");
+    meta.appendChild(el("span", "osdb-result", game.result === "1-0" ? "1–0" : game.result === "0-1" ? "0–1" : game.result === "1/2-1/2" ? "½–½" : "*"));
+    meta.appendChild(el("span", "", game.date || "Date unavailable"));
+    if (game.timeControlLabel) {
+      meta.appendChild(el("span", "osdb-time-control", game.timeControlLabel));
+    }
+    meta.appendChild(el(
+      "span",
+      "osdb-move-count",
+      game.moveCount > 0
+        ? game.moveCount + (game.moveCount === 1 ? " move" : " moves")
+        : "Moves unavailable"
+    ));
+    const platformLabel = String(game.source || "").toLowerCase().includes("lichess") ? "Lichess" : "Chess.com";
+    meta.appendChild(el("span", "osdb-event", platformLabel));
+    if (game.eco) meta.appendChild(el("span", "osdb-opening", game.eco + (game.opening ? " · " + game.opening : "")));
+    else if (game.opening) meta.appendChild(el("span", "osdb-opening", game.opening));
+    card.appendChild(meta);
+
+    const bottom = el("div", "osdb-card-bottom");
+    bottom.appendChild(el("span", "osdb-source-label", game.source || "External database"));
+    const add = el("button", "osdb-add", "＋ Study");
+    add.type = "button";
+    add.addEventListener("click", () => addGameToStudy(game, add));
+    bottom.appendChild(add);
+    card.appendChild(bottom);
+    return card;
+  }
+
+  function renderResults() {
+    if (!state.dom) return;
+    sortGames();
+    const list = state.dom.results;
+    list.replaceChildren();
+    const visible = state.filteredGames.slice(0, 250);
+    if (!visible.length) {
+      list.appendChild(el("div", "osdb-empty", state.allGames.length
+        ? "No games match the selected result, time-control and maximum-moves filters in the games fetched so far. Load older games or choose broader filters."
+        : "No games loaded yet. Choose Lichess or Chess.com, enter a username and search."));
+    } else {
+      visible.forEach(game => list.appendChild(renderGameCard(game)));
+    }
+    const maxMoves = state.dom.maxMoves ? Number(state.dom.maxMoves.value) : 0;
+    state.dom.resultCount.textContent = state.filteredGames.length + " matching games · " + state.allGames.length + " fetched" +
+      (Number.isFinite(maxMoves) && maxMoves > 0 ? " · finished within " + Math.floor(maxMoves) + " moves" : "");
+    state.dom.more.hidden = !state.hasMore;
+    state.dom.more.disabled = state.busy || !state.hasMore;
+  }
+
+  function addGames(games) {
+    let added = 0;
+    for (const game of games || []) {
+      if (!game || !game.pgn) continue;
+      const key = gameKey(game);
+      if (state.seenGames.has(key)) continue;
+      state.seenGames.add(key);
+      state.allGames.push(game);
+      added++;
+    }
+    refreshTimeControlOptions();
+    return added;
+  }
+
+  function pgnDateCursor(game) {
+    const tags = game.tags || {};
+    const date = String(tags.UTCDate || tags.Date || "");
+    const time = String(tags.UTCTime || "00:00:00");
+    const m = date.match(/^(\d{4})[.-](\d{2})[.-](\d{2})$/);
+    if (!m) return null;
+    const tm = time.match(/^(\d{2}):(\d{2}):(\d{2})$/) || [0, "0", "0", "0"];
+    return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(tm[1]), Number(tm[2]), Number(tm[3])) - 1;
+  }
+
+  async function fetchLichessPlayer(requestId, older = false) {
+    const username = state.dom.player.value.trim();
+    if (!username) throw new Error("Enter a Lichess username.");
+    const params = new URLSearchParams({
+      max: "100",
+      sort: "dateDesc",
+      opening: "true",
+      tags: "true",
+      clocks: "false",
+      evals: "false"
+    });
+    if (older && state.lichessUntil) {
+      params.set("until", String(state.lichessUntil));
+    }
+    const url = LICHESS + "/api/games/user/" + encodeURIComponent(username) + "?" + params.toString();
+    const body = await fetchText(url, "application/x-chess-pgn", {
+      cacheKey: "lichessGames:" + url,
+      ttl: CACHE_TTL.lichessGames,
+      timeout: 30000
+    });
+    if (requestId !== state.requestId) return;
+    const parsed = splitPgnCollection(body).map(pgn => makeGameFromPgn(pgn, { source: "Lichess" }));
+    addGames(parsed);
+    const cursors = parsed.map(pgnDateCursor).filter(Number.isFinite);
+    state.lichessUntil = cursors.length ? Math.min(...cursors) : null;
+    state.hasMore = parsed.length >= 90 && !!state.lichessUntil;
+    renderResults();
+    setStatus("Lichess account archive · loaded " + parsed.length + " games in this batch.", "good");
+  }
+
+  async function fetchChessComArchives(requestId) {
+    const username = state.dom.player.value.trim().toLowerCase();
+    if (!username) throw new Error("Enter a Chess.com username.");
+    const url = CHESSCOM + "/player/" + encodeURIComponent(username) + "/games/archives";
+    const body = await fetchText(url, "application/json", {
+      cacheKey: "chessComArchives:" + url,
+      ttl: CACHE_TTL.chessComGames,
+      auth: false,
+      timeout: 20000
+    });
+    if (requestId !== state.requestId) return;
+    const data = JSON.parse(body);
+    // Chess.com returns archive URLs oldest-first; reverse for newest-first browsing.
+    state.chessArchives = Array.isArray(data.archives) ? data.archives.slice().reverse() : [];
+    state.chessArchiveIndex = 0;
+    if (!state.chessArchives.length) throw new Error("No public Chess.com game archives were found for that username.");
+    await fetchChessComMonth(requestId);
+  }
+
+  async function fetchChessComMonth(requestId) {
+    if (requestId !== state.requestId) return;
+    if (state.chessArchiveIndex >= state.chessArchives.length) {
+      state.hasMore = false;
+      renderResults();
+      return;
+    }
+    const archiveUrl = state.chessArchives[state.chessArchiveIndex++];
+    const url = archiveUrl.replace(/\/$/, "");
+    const body = await fetchText(url, "application/json", {
+      cacheKey: "chessComMonth:" + url,
+      ttl: CACHE_TTL.chessComGames,
+      auth: false,
+      timeout: 25000
+    });
+    if (requestId !== state.requestId) return;
+    const data = JSON.parse(body);
+    const rows = Array.isArray(data.games) ? data.games : [];
+    const parsed = rows
+      .filter(row => row && row.pgn)
+      .map(row => makeGameFromPgn(row.pgn, {
+        source: "Chess.com",
+        timeControl: row.time_control || "",
+        timeClass: row.time_class || "",
+        sortDate: row.end_time ? Number(row.end_time) * 1000 : 0,
+        gameId: row.uuid || row.url || ""
+      }));
+    addGames(parsed);
+    state.hasMore = state.chessArchiveIndex < state.chessArchives.length;
+    renderResults();
+    setStatus("Chess.com archive · loaded " + parsed.length + " games from " + url.split("/").slice(-2).join("/") + ".", "good");
+  }
+
+  async function addGameToStudy(game, button) {
+    if (!game || button?.disabled) return;
+    button.disabled = true;
+    const original = button.textContent;
+    button.textContent = "Loading…";
+    try {
+      const pgn = game.pgn;
+      if (!pgn) throw new Error("This player-archive result does not contain a downloadable PGN.");
+      const tags = parseTags(pgn);
+      const white = tags.White || game.white || "White";
+      const black = tags.Black || game.black || "Black";
+      const date = tags.Date || game.date || "";
+      const platform = String(game.source || "").toLowerCase().includes("lichess")
+        ? "Lichess"
+        : "Chess.com";
+      const title = platform + " · " + white + " vs " + black + (date ? " · " + date : "");
+      if (typeof window.olympusAddStudyChapter !== "function") throw new Error("The Study chapter importer is not ready. Reopen Study and try again.");
+      const ok = window.olympusAddStudyChapter(title, String(pgn).trim());
+      if (!ok) throw new Error("The game was fetched, but Study could not create a chapter.");
+      button.textContent = "✓ Added";
+      button.classList.add("osdb-added");
+      setStatus("Added to Study: " + white + " vs " + black, "good");
+    } catch (error) {
+      button.disabled = false;
+      button.textContent = original;
+      setStatus(error.message || "Could not add the game to Study.", "error");
+    }
+  }
+
+  function abortCurrent() {
+    if (state.controller) {
+      try { state.controller.abort(); } catch (_) {}
+    }
+    state.controller = null;
+  }
+
+  function resetResults() {
+    state.allGames = [];
+    state.filteredGames = [];
+    state.seenGames.clear();
+    state.hasMore = false;
+    state.chessArchives = [];
+    state.chessArchiveIndex = 0;
+    state.lichessUntil = null;
+    state.dom.results.replaceChildren();
+  }
+
+  async function runSearch(isOlder = false) {
+    if (!state.dom || state.busy) return;
+
+    const username = state.dom.player.value.trim();
+    if (!username) {
+      setStatus(
+        "Enter a " + (state.dom.source.value === "lichess" ? "Lichess" : "Chess.com") + " username first.",
+        "error"
+      );
+      state.dom.player.focus();
+      return;
+    }
+
+    if (!isOlder) {
+      abortCurrent();
+      state.requestId++;
+      resetResults();
+    }
+
+    const requestId = state.requestId;
+    state.controller = new AbortController();
+    setBusy(true, isOlder ? "Loading older games…" : "Searching username archive…");
+    setStatus(
+      "Fetching " + (state.dom.source.value === "lichess" ? "Lichess" : "Chess.com") +
+      " games for " + username + "…"
+    );
+
+    try {
+      updateSourceControls();
+
+      if (state.source === "lichess") {
+        await fetchLichessPlayer(requestId, isOlder);
+      } else if (state.source === "chesscom") {
+        if (!isOlder) await fetchChessComArchives(requestId);
+        else await fetchChessComMonth(requestId);
+      }
+
+      if (requestId !== state.requestId) return;
+      sortGames();
+      renderResults();
+    } catch (error) {
+      if (error && error.name === "AbortError") return;
+      console.warn("Olympus Study Database:", error);
+      state.hasMore = false;
+      setStatus(error.message || "The player game archive could not be reached.", "error");
+      renderResults();
+    } finally {
+      if (requestId === state.requestId) {
+        setBusy(false);
+        state.controller = null;
+      }
+    }
+  }
+
+  function clearFilters() {
+    abortCurrent();
+    state.requestId++;
+    state.dom.player.value = "";
+    state.dom.result.value = "";
+    state.dom.timeControl.value = "";
+    state.dom.maxMoves.value = "";
+    resetResults();
+    renderResults();
+    setBusy(false);
+    setStatus("Search cleared. Choose a platform, enter a username and search.");
+    state.dom.player.focus();
+  }
+
+  function injectStyles() {
+    if (document.getElementById("olympus-study-database-css")) return;
+    const style = el("style");
+    style.id = "olympus-study-database-css";
+    style.textContent = `
+      #${ROOT} .osdb-panel { display:none; flex:1 1 0%; height:0; min-height:0; min-width:0; flex-direction:column; overflow:hidden; color:#e8ebf7; font-family:inherit; font-size:12px; }
+      #${ROOT} .osdb-panel.osdb-show { display:flex; }
+      #${ROOT} .osdb-controls { flex:0 0 auto; display:flex; flex-direction:column; gap:5px; padding:2px 0 6px; border-bottom:1px solid rgba(255,255,255,.08); }
+      #${ROOT} .osdb-collapse-row { display:flex; justify-content:flex-end; align-items:center; min-height:22px; }
+      #${ROOT} .osdb-collapse-btn { min-height:22px; padding:3px 8px; border-color:rgba(113,190,235,.22); color:#a9dff7; background:rgba(67,153,205,.08); font-size:9px; }
+      #${ROOT} .osdb-collapse-btn:hover { background:rgba(67,153,205,.17); }
+      #${ROOT} .osdb-search-body { display:flex; flex-direction:column; gap:5px; }
+      #${ROOT} .osdb-search-body[hidden] { display:none!important; }
+      #${ROOT} .osdb-controls.osdb-collapsed { padding-bottom:4px; }
+      #${ROOT} .osdb-row { display:flex; gap:5px; align-items:center; min-width:0; }
+      #${ROOT} .osdb-source { flex:1 1 auto; min-width:0; }
+      #${ROOT} .osdb-input, #${ROOT} .osdb-select { min-width:0; width:100%; height:33px; margin:0!important; padding:7px 9px!important; border:1px solid rgba(255,255,255,.13); border-radius:6px; outline:none; background:#171b35; color:#f4f5fb; font-family:inherit; font-size:12px; font-weight:600; line-height:1.2; box-shadow:none; }
+      #${ROOT} .osdb-input:focus, #${ROOT} .osdb-select:focus { border-color:rgba(255,215,0,.6); }
+      #${ROOT} .osdb-fields { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:5px; }
+      #${ROOT} .osdb-field { min-width:0; display:flex; flex-direction:column; gap:2px; color:#aeb8d1; font-size:11px; font-weight:800; }
+      #${ROOT} .osdb-actions { display:flex; gap:5px; align-items:center; }
+      #${ROOT} .osdb-btn { appearance:none; border:1px solid rgba(255,255,255,.14); border-radius:6px; padding:5px 9px; min-height:26px; background:rgba(255,255,255,.06); color:#dce5f6; font-size:10px; line-height:1.1; font-weight:900; cursor:pointer; }
+      #${ROOT} .osdb-btn-primary { background:linear-gradient(135deg,#f5d45c,#d9a92b); border-color:#f5d45c; color:#15182a; }
+      #${ROOT} .osdb-btn:disabled { opacity:.45; cursor:wait; }
+      #${ROOT} .osdb-note { color:#9eabc5; font-size:9px; font-weight:600; line-height:1.35; }
+      #${ROOT} .osdb-progress { display:flex; flex-direction:column; gap:3px; }
+      #${ROOT} .osdb-progress[hidden] { display:none!important; }
+      #${ROOT} .osdb-progress-label { color:#b9c6df; font-size:9px; }
+      #${ROOT} .osdb-progress-track { height:3px; border-radius:99px; background:rgba(255,255,255,.09); overflow:hidden; }
+      #${ROOT} .osdb-progress-track:after { content:""; display:block; width:35%; height:100%; background:linear-gradient(90deg,#4ab8ff,#f3d15b); animation:osdbProgress 1s ease-in-out infinite alternate; }
+      @keyframes osdbProgress { from { transform:translateX(0); } to { transform:translateX(190%); } }
+      #${ROOT} .osdb-scroll { flex:1 1 0%; height:0; min-height:0; overflow:auto; padding:5px 4px 8px 0; overscroll-behavior:contain; scrollbar-width:thin; scrollbar-color:rgba(190,201,222,.58) rgba(255,255,255,.04); }
+      #${ROOT} .osdb-status { margin-top:3px; color:#aeb8d1; font-size:9px; font-weight:700; line-height:1.35; }
+      #${ROOT} .osdb-status-good { color:#7fe0ad; }
+      #${ROOT} .osdb-status-error { color:#ff929b; }
+      #${ROOT} .osdb-count { margin:1px 0 5px; color:#9eabc5; font-size:9px; font-weight:800; }
+      #${ROOT} .osdb-results { display:flex; flex-direction:column; gap:4px; }
+      #${ROOT} .osdb-game-card { padding:7px 8px; border:1px solid rgba(255,255,255,.075); border-radius:7px; background:rgba(255,255,255,.035); }
+      #${ROOT} .osdb-game-card:nth-child(even) { background:rgba(255,255,255,.065); }
+      #${ROOT} .osdb-matchup { display:flex; align-items:baseline; flex-wrap:wrap; gap:4px; color:#f1f4fb; font-size:10px; font-weight:900; line-height:1.35; }
+      #${ROOT} .osdb-white-name { color:#fff; }
+      #${ROOT} .osdb-black-name { color:#fff; }
+      #${ROOT} .osdb-vs { color:#8895af; font-size:9px; font-weight:700; }
+      #${ROOT} .osdb-meta { display:flex; flex-wrap:wrap; align-items:center; gap:3px 7px; margin-top:3px; color:#b9c5dc; font-size:9px; font-weight:600; line-height:1.35; }
+      #${ROOT} .osdb-result { color:#ffe17b; font-weight:900; }
+      #${ROOT} .osdb-time-control { color:#91d9f5; font-weight:900; font-variant-numeric:tabular-nums; }
+      #${ROOT} .osdb-move-count { color:#a8e6b7; font-weight:900; font-variant-numeric:tabular-nums; }
+      #${ROOT} .osdb-event { color:#cdd7e9; }
+      #${ROOT} .osdb-opening { color:#86c9ed; }
+      #${ROOT} .osdb-card-bottom { display:flex; align-items:center; justify-content:space-between; gap:6px; margin-top:5px; }
+      #${ROOT} .osdb-source-label { color:#7f8ba5; font-size:8px; font-weight:700; }
+      #${ROOT} .osdb-add { appearance:none; border:1px solid rgba(255,215,0,.22); border-radius:5px; padding:4px 8px; background:rgba(255,215,0,.08); color:#ffe17b; font-size:9px; font-weight:900; cursor:pointer; }
+      #${ROOT} .osdb-add:hover { background:rgba(255,215,0,.17); }
+      #${ROOT} .osdb-add:disabled { opacity:.55; cursor:default; }
+      #${ROOT} .osdb-add.osdb-added { color:#79e0aa; border-color:rgba(90,220,150,.25); background:rgba(90,220,150,.08); }
+      #${ROOT} .osdb-empty { padding:12px 8px; border:1px dashed rgba(255,255,255,.13); border-radius:7px; color:#aeb8d1; text-align:center; font-size:10px; line-height:1.45; }
+      #${ROOT} .osdb-load-more { width:100%; margin-top:5px; }
+      @media(max-width:520px) { #${ROOT} .osdb-fields { grid-template-columns:1fr 1fr; } #${ROOT} .osdb-input,#${ROOT} .osdb-select { font-size:12px; } }
+    `;
+    document.head.appendChild(style);
+  }
+
+  function field(label, control) {
+    const wrap = el("label", "osdb-field");
+    wrap.appendChild(el("span", "", label));
+    wrap.appendChild(control);
+    return wrap;
+  }
+
+  function makeInput(placeholder, type = "text") {
+    const input = el("input", "osdb-input");
+    input.type = type;
+    input.placeholder = placeholder;
+    if (type === "number") {
+      input.min = "0";
+      input.max = "9999";
+      input.inputMode = "numeric";
+    } else {
+      input.autocomplete = "off";
+      input.spellcheck = false;
+    }
+    return input;
+  }
+
+  function makeSelect(options) {
+    const select = el("select", "osdb-select");
+    options.forEach(([value, label]) => {
+      const option = el("option", "", label);
+      option.value = value;
+      select.appendChild(option);
+    });
+    return select;
+  }
+
+  function buildPanel(tabs, referencePanel) {
+    const section = document.getElementById(ROOT);
+    const notationWrap = section.querySelector(".study-notation");
+    const notation = document.getElementById("studyNotation");
+    const notationTab = Array.from(tabs.querySelectorAll(".osr-pane-tab")).find(b => b.textContent.trim() === "Notation");
+    const referenceTab = Array.from(tabs.querySelectorAll(".osr-pane-tab")).find(b => b.textContent.trim() === "Database");
+    if (!notationTab || !referenceTab || !referencePanel || section.querySelector(".osdb-panel")) return false;
+
+    const tab = el("button", "osr-pane-tab", "Online");
+    tab.type = "button";
+    tab.setAttribute("role", "tab");
+    tab.setAttribute("aria-selected", "false");
+    tab.title = "Search published chess games and import them into Study";
+    referenceTab.insertAdjacentElement("afterend", tab);
+
+    const panel = el("div", "osdb-panel");
+    panel.id = "olympusStudyDatabasePanel";
+    panel.setAttribute("role", "tabpanel");
+
+    const controls = el("div", "osdb-controls");
+
+    // Compact search-panel collapse control. The form stays mounted so all
+    // entered filters are preserved while the results list remains visible.
+    const collapseRow = el("div", "osdb-collapse-row");
+    const collapseToggle = el("button", "osdb-btn osdb-collapse-btn", "⌃ Hide search filters");
+    collapseToggle.type = "button";
+    collapseToggle.setAttribute("aria-controls", "olympusStudyDatabaseSearchBody");
+    collapseRow.appendChild(collapseToggle);
+    controls.appendChild(collapseRow);
+
+    const searchBody = el("div", "osdb-search-body");
+    searchBody.id = "olympusStudyDatabaseSearchBody";
+
+    const topRow = el("div", "osdb-row");
+    const source = makeSelect([
+      ["lichess", "Lichess username"],
+      ["chesscom", "Chess.com username"]
+    ]);
+    source.className += " osdb-source";
+    topRow.appendChild(source);
+    const search = el("button", "osdb-btn osdb-btn-primary", "Search");
+    search.type = "button";
+    topRow.appendChild(search);
+    const clear = el("button", "osdb-btn", "Reset");
+    clear.type = "button";
+    topRow.appendChild(clear);
+    searchBody.appendChild(topRow);
+
+    const fields = el("div", "osdb-fields");
+    const player = makeInput("Enter Lichess username");
+    const result = makeSelect([
+      ["", "Any result · both players"],
+      ["1-0", "White wins · 1-0"],
+      ["0-1", "Black wins · 0-1"],
+      ["1/2-1/2", "Draw · ½-½"],
+      ["*", "Unfinished · *"]
+    ]);
+    const timeControl = makeSelect([
+      ["", "Any time control"],
+      ["class:ultrabullet", "UltraBullet · all"],
+      ["class:bullet", "Bullet · all"],
+      ["class:blitz", "Blitz · all"],
+      ["class:rapid", "Rapid · all"],
+      ["class:classical", "Classical · all"],
+      ["class:daily", "Daily / correspondence"],
+      ["tc:30+0", "30s+0"],
+      ["tc:60+0", "1+0"],
+      ["tc:60+1", "1+1"],
+      ["tc:120+0", "2+0"],
+      ["tc:120+1", "2+1"],
+      ["tc:180+0", "3+0"],
+      ["tc:180+1", "3+1"],
+      ["tc:180+2", "3+2"],
+      ["tc:300+0", "5+0"],
+      ["tc:300+3", "5+3"],
+      ["tc:600+0", "10+0"],
+      ["tc:600+5", "10+5"],
+      ["tc:900+10", "15+10"],
+      ["tc:1800+0", "30+0"],
+      ["tc:1800+20", "30+20"],
+      ["tc:3600+0", "60+0"]
+    ]);
+    const maxMoves = makeInput("e.g. 20", "number");
+    maxMoves.min = "1";
+    maxMoves.max = "9999";
+    maxMoves.step = "1";
+    maxMoves.title = "Show only games completed within this many full moves";
+
+    fields.append(
+      field("Username", player),
+      field("Game result", result),
+      field("Time control", timeControl),
+      field("Maximum moves (full moves)", maxMoves)
+    );
+    searchBody.appendChild(fields);
+
+    const sourceNote = el("div", "osdb-note");
+    searchBody.appendChild(sourceNote);
+    const progress = el("div", "osdb-progress");
+    progress.hidden = true;
+    const progressLabel = el("div", "osdb-progress-label", "Fetching games…");
+    const progressTrack = el("div", "osdb-progress-track");
+    progress.append(progressLabel, progressTrack);
+    searchBody.appendChild(progress);
+    const status = el("div", "osdb-status", "Search public game sources. Results are fetched on demand; nothing is downloaded into your repository.");
+    searchBody.appendChild(status);
+
+    controls.appendChild(searchBody);
+
+    let searchCollapsed = false;
+    try {
+      searchCollapsed = localStorage.getItem(SEARCH_COLLAPSE_KEY) === "1";
+    } catch (_) {}
+
+    function paintSearchCollapse() {
+      searchBody.hidden = searchCollapsed;
+      controls.classList.toggle("osdb-collapsed", searchCollapsed);
+      collapseToggle.textContent = searchCollapsed
+        ? "⌄ Show search filters"
+        : "⌃ Hide search filters";
+      collapseToggle.setAttribute("aria-expanded", String(!searchCollapsed));
+      collapseToggle.title = searchCollapsed
+        ? "Expand the complete Database search form"
+        : "Collapse the complete Database search form";
+    }
+
+    collapseToggle.addEventListener("click", () => {
+      searchCollapsed = !searchCollapsed;
+      paintSearchCollapse();
+      try {
+        localStorage.setItem(SEARCH_COLLAPSE_KEY, searchCollapsed ? "1" : "0");
+      } catch (_) {}
+    });
+
+    paintSearchCollapse();
+    panel.appendChild(controls);
+
+    const scroll = el("div", "osdb-scroll");
+    const resultCount = el("div", "osdb-count", "0 games");
+    const results = el("div", "osdb-results");
+    results.appendChild(el("div", "osdb-empty", "Choose Lichess or Chess.com, enter a username, then optionally filter by result, time control and maximum moves."));
+    const more = el("button", "osdb-btn osdb-load-more", "Load older games");
+    more.type = "button";
+    more.hidden = true;
+    scroll.append(resultCount, results, more);
+    panel.appendChild(scroll);
+    referencePanel.insertAdjacentElement("afterend", panel);
+
+    state.dom = {
+      section, notationWrap, notation, notationTab, referenceTab, tab,
+      referencePanel, panel, source, search, clear,
+      searchBody, collapseToggle,
+      player, result, timeControl, maxMoves,
+      sourceNote, progress, progressLabel, status, scroll, results, resultCount, more
+    };
+
+    // Remember the selected provider without persisting the username.
+    try {
+      const savedSource = localStorage.getItem("olympus.study.database.platform.v1");
+      if (savedSource === "lichess" || savedSource === "chesscom") {
+        source.value = savedSource;
+      }
+    } catch (_) {}
+    state.source = source.value;
+
+    source.addEventListener("change", () => {
+      updateSourceControls();
+      try {
+        localStorage.setItem("olympus.study.database.platform.v1", source.value);
+      } catch (_) {}
+    });
+    search.addEventListener("click", () => runSearch(false));
+    clear.addEventListener("click", clearFilters);
+    result.addEventListener("change", () => renderResults());
+    timeControl.addEventListener("change", () => renderResults());
+    maxMoves.addEventListener("input", () => renderResults());
+    maxMoves.addEventListener("change", () => renderResults());
+    maxMoves.addEventListener("keydown", event => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        runSearch(false);
+      }
+    });
+    more.addEventListener("click", () => runSearch(true));
+    if ("IntersectionObserver" in window) {
+      state.observer = new IntersectionObserver(entries => {
+        entries.forEach(entry => {
+          if (entry.isIntersecting && state.active && state.hasMore && !state.busy && state.filteredGames.length > 0) {
+            runSearch(true);
+          }
+        });
+      }, { root: scroll, rootMargin: "140px 0px" });
+      state.observer.observe(more);
+    }
+    player.addEventListener("keydown", event => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        runSearch(false);
+      }
+    });
+    tab.addEventListener("click", () => {
+      // Let the existing Reference module clear its private selected state.
+      notationTab.click();
+      state.active = true;
+      notation.style.display = "none";
+      notationWrap.classList.add("osr-reference-active");
+      referencePanel.style.display = "none";
+      panel.classList.add("osdb-show");
+      tab.classList.add("active");
+      tab.setAttribute("aria-selected", "true");
+      notationTab.classList.remove("active");
+      notationTab.setAttribute("aria-selected", "false");
+      referenceTab.classList.remove("active");
+      referenceTab.setAttribute("aria-selected", "false");
+      if (!state.allGames.length && !state.busy) setStatus("Database ready. Choose a platform, enter a username and optionally set a maximum move count.");
+    });
+    referenceTab.addEventListener("click", () => {
+      state.active = false;
+      panel.classList.remove("osdb-show");
+      tab.classList.remove("active");
+      tab.setAttribute("aria-selected", "false");
+    });
+    notationTab.addEventListener("click", () => {
+      state.active = false;
+      panel.classList.remove("osdb-show");
+      tab.classList.remove("active");
+      tab.setAttribute("aria-selected", "false");
+    });
+
+    updateSourceControls();
+    return true;
+  }
+
+  function install() {
+    if (state.installed) return true;
+    const section = document.getElementById(ROOT);
+    const tabs = section && section.querySelector(".osr-pane-tabs");
+    const referencePanel = section && section.querySelector("#olympusStudyReferencePanel");
+    if (!section || !tabs || !referencePanel) return false;
+    injectStyles();
+    const ok = buildPanel(tabs, referencePanel);
+    if (ok) {
+      state.installed = true;
+      return true;
+    }
+    return false;
+  }
+
+  const observer = new MutationObserver(() => {
+    if (install()) observer.disconnect();
+  });
+  observer.observe(document.documentElement, { childList: true, subtree: true });
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", install, { once: true });
+  } else {
+    install();
+  }
+})();
+// ================= END OLYMPUS STUDY DATABASE =================
+
 
 
 // ============================================================================
