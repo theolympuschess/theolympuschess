@@ -153462,7 +153462,7 @@ function __obgRefreshLiveButton() {
     const vh = window.innerHeight || document.documentElement.clientHeight;
     // Sit at the bottom of the board, but always stay inside the screen.
     let left = rect.left + rect.width / 2;
-    let top = rect.top + rect.height - 52;
+    let top = rect.top + rect.height - 5;
     left = Math.max(bw / 2 + 8, Math.min(left, vw - bw / 2 - 8));
     top = Math.max(8, Math.min(top, vh - bh - 12));
     __obgLiveBtn.style.left = left + "px";
@@ -153550,6 +153550,7 @@ window.olympusStudyBroadcastBridge = {
       }
       __obgRefreshLiveButton();
       try { window.__obgTurnGlowRefresh && window.__obgTurnGlowRefresh(); } catch (_) {}
+      try { window.__obgOffGameRefresh && window.__obgOffGameRefresh(); } catch (_) {}
       return true;
     } catch (err) {
       console.warn("[OBG-LIVE] bridge applyLivePgn failed", err);
@@ -153744,14 +153745,14 @@ window.olympusStudyBroadcastBridge = {
       "#study-section .osp-player{transition:box-shadow .6s ease}" +
       "#study-section .osp-player .osp-avatar,#study-section .osp-player .osp-avatar-placeholder{transition:box-shadow .6s ease,border-color .6s ease}" +
       "#study-section .osp-player.obg-turn{" +
-        "box-shadow:0 3px 10px rgba(0,0,0,.22),inset 0 1px 0 rgba(255,255,255,.035),0 0 0 1px rgba(92,214,120,.42),0 0 16px rgba(76,210,110,.36);" +
+        "box-shadow:0 3px 10px rgba(0,0,0,.22),inset 0 1px 0 rgba(255,255,255,.035),0 0 0 1px rgba(92,214,120,.8),0 0 28px rgba(76,210,110,.7);" +
         "animation:obgTurnFlash .9s ease-out 1}" +
       "#study-section .osp-player.obg-turn .osp-avatar,#study-section .osp-player.obg-turn .osp-avatar-placeholder{" +
-        "border-color:rgba(110,225,135,.8);box-shadow:0 0 6px rgba(76,210,110,.6)}" +
+        "border-color:rgba(110,225,135,.95);box-shadow:0 0 8px rgba(76,210,110,.9)}" +
       "@keyframes obgTurnFlash{" +
         "0%{box-shadow:0 3px 10px rgba(0,0,0,.22),inset 0 1px 0 rgba(255,255,255,.035),0 0 0 1px rgba(92,214,120,0),0 0 0 rgba(76,210,110,0)}" +
-        "40%{box-shadow:0 3px 10px rgba(0,0,0,.22),inset 0 1px 0 rgba(255,255,255,.035),0 0 0 1px rgba(92,214,120,.7),0 0 26px rgba(76,210,110,.65)}" +
-        "100%{box-shadow:0 3px 10px rgba(0,0,0,.22),inset 0 1px 0 rgba(255,255,255,.035),0 0 0 1px rgba(92,214,120,.42),0 0 16px rgba(76,210,110,.36)}}" +
+        "40%{box-shadow:0 3px 10px rgba(0,0,0,.22),inset 0 1px 0 rgba(255,255,255,.035),0 0 0 1px rgba(92,214,120,1),0 0 42px rgba(76,210,110,.95)}" +
+        "100%{box-shadow:0 3px 10px rgba(0,0,0,.22),inset 0 1px 0 rgba(255,255,255,.035),0 0 0 1px rgba(92,214,120,.8),0 0 28px rgba(76,210,110,.7)}}" +
       "@media (prefers-reduced-motion:reduce){#study-section .osp-player.obg-turn{animation:none}" +
         "#study-section .osp-player,#study-section .osp-player .osp-avatar,#study-section .osp-player .osp-avatar-placeholder{transition:none}}";
     document.head.appendChild(st);
@@ -153779,6 +153780,87 @@ window.olympusStudyBroadcastBridge = {
   }
 
   window.__obgTurnGlowRefresh = refresh;
+  setInterval(refresh, 250);
+})();
+
+// ============================================
+// PATCH: dim the Study board when the viewed position is NOT part of the
+// real broadcast game (a position you created yourself), like Lichess.
+// Back on a played move -> normal brightness. Only broadcast chapters are
+// affected; every other chapter is left exactly as before.
+// Pure CSS class on #studyBoard + read-only checks, nothing else is touched.
+// ============================================
+(function __obgOffGameDim() {
+  const cache = new WeakMap();   // chapter -> { pgn, sans }
+
+  function ensureStyle() {
+    if (document.getElementById("obg-offgame-style")) return;
+    const st = document.createElement("style");
+    st.id = "obg-offgame-style";
+    st.textContent =
+      "#studyBoard .board-b72b1{transition:border-color 200ms ease,filter .25s ease}" +
+      "#studyBoard.obg-offgame .board-b72b1{filter:brightness(.95) saturate(.92)}" +
+      "@media (prefers-reduced-motion:reduce){#studyBoard .board-b72b1{transition:none}}";
+    document.head.appendChild(st);
+  }
+
+  // SAN list of the real game (the chapter PGN's main line). null = could not read.
+  function gameSans(chapter) {
+    const pgn = String(chapter.pgn || "");
+    const hit = cache.get(chapter);
+    if (hit && hit.pgn === pgn) return hit.sans;
+    const sans = [];
+    const savedRoot = studyMoveTreeRoot, savedNode = studyCurrentNode;
+    try {
+      buildStudyTreeFromPgn(pgn, extractFenFromPgn(pgn));
+      for (let n = studyMoveTreeRoot; n && n.children && n.children.length;) {
+        n = n.children[0];
+        if (n.move) sans.push(n.move.san);
+      }
+    } catch (_) {
+      return null;                         // unreadable PGN: never dim
+    } finally {
+      studyMoveTreeRoot = savedRoot; studyCurrentNode = savedNode;
+    }
+    cache.set(chapter, { pgn, sans });
+    return sans;
+  }
+
+  function isOffGame() {
+    const idx = studyState.currentChapterIndex;
+    const chapter = (idx === null || idx === undefined) ? null : studyState.chapters[idx];
+    if (!chapter || !/\[OlympusBroadcastId\s+"/.test(String(chapter.pgn || ""))) return false;
+    const node = studyCurrentNode;
+    if (!node) return false;
+    const sans = gameSans(chapter);
+    if (!sans) return false;
+    const path = [];
+    for (let n = node; n && n.parent; n = n.parent) path.push(n.move ? n.move.san : null);
+    if (path.length > sans.length) return true;
+    path.reverse();
+    for (let i = 0; i < path.length; i++) if (path[i] !== sans[i]) return true;
+    return false;                          // on a move that was really played
+  }
+
+  function refresh() {
+    try {
+      const board = document.getElementById("studyBoard");
+      if (!board) return;
+      ensureStyle();
+      board.classList.toggle("obg-offgame", isOffGame());
+    } catch (_) {}
+  }
+
+  let queued = false;
+  function queue() {
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(() => { queued = false; refresh(); });
+  }
+  ["click", "mouseup", "pointerup", "touchend", "keydown", "keyup"].forEach(ev =>
+    document.addEventListener(ev, queue, true));
+
+  window.__obgOffGameRefresh = refresh;
   setInterval(refresh, 250);
 })();
 
