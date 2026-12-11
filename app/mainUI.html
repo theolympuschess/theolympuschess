@@ -153350,22 +153350,67 @@ function __obgMergeLive(existingRoot, freshRoot) {
         comment: nn.comment || null, annotation: nn.annotation || null
       };
       e.children.unshift(match);      // live move stays on the main line
+    } else if (e.children[0] !== match) {
+      // A manual variation that now equals the live move is merged into the
+      // main line (promoted) instead of staying a side line / duplicating.
+      e.children.splice(e.children.indexOf(match), 1);
+      e.children.unshift(match);
     }
     e = match; n = nn;
   }
   return e;
 }
 
+// A broadcast chapter that is still being played (Result "*" or no result yet).
+function __obgIsLiveChapter(chapter) {
+  if (!chapter) return false;
+  const pgn = String(chapter.pgn || "");
+  const isBroadcast = __obgLiveInfo.has(chapter) || /\[OlympusBroadcastId\s+"/.test(pgn);
+  if (!isBroadcast) return false;
+  const m = /\[Result\s+"([^"]*)"\]/.exec(pgn);
+  return !m || m[1] === "*";                       // finished games have no live position
+}
+
+// Make sure a live chapter always knows its live tip, even after a reload or
+// when the tree was rebuilt (so the "Back to live game" badge never goes missing).
+function __obgEnsureInfo(chapter, root) {
+  let info = __obgLiveInfo.get(chapter);
+  if (info && info.tip && __obgIsAttached(info.tip, root)) return info;
+  if (!info) { info = { tip: null }; __obgLiveInfo.set(chapter, info); }
+  const pgn = String(chapter.pgn || "");
+  if (info.rebuiltPgn !== pgn || info.rebuiltRoot !== root) {   // try once per pgn/root
+    info.rebuiltPgn = pgn; info.rebuiltRoot = root;
+    try {
+      const savedRoot = studyMoveTreeRoot, savedNode = studyCurrentNode;
+      buildStudyTreeFromPgn(pgn, extractFenFromPgn(pgn));
+      const freshRoot = studyMoveTreeRoot;
+      studyMoveTreeRoot = savedRoot; studyCurrentNode = savedNode;
+      info.tip = __obgMergeLive(root, freshRoot);
+    } catch (_) { info.tip = null; }
+  }
+  if (!info.tip || !__obgIsAttached(info.tip, root)) info.tip = __obgMainlineTip(root);
+  return info;
+}
+
+// Signature of everything the two player cards display (players, ratings,
+// ids, result, chapter title). Used so live moves do not rebuild the cards.
+function __obgHeaderSig(chapter) {
+  const pgn = String((chapter && chapter.pgn) || "").replace(/\r/g, "");
+  const head = pgn.split(/\n\s*\n/)[0] || "";
+  const tags = head.match(/^\[(?:White|Black|Result)[A-Za-z]*\s+"(?:\\.|[^"\\])*"\]/gim) || [];
+  return tags.join("|") + "#" + String((chapter && chapter.title) || "");
+}
+const __obgCards = { chapter: null, sig: null };
+
 function __obgSelectedLive() {
   const idx = studyState.currentChapterIndex;
   if (idx === null || idx === undefined) return null;
   const chapter = studyState.chapters[idx];
-  const info = chapter && __obgLiveInfo.get(chapter);
-  if (!info || !info.tip) return null;
-  if (!/\[Result\s+"\*"\]/.test(chapter.pgn || "")) return null;   // finished
+  if (!__obgIsLiveChapter(chapter)) return null;   // finished / not a broadcast
   const root = studyState.chapterTrees && studyState.chapterTrees[idx];
   if (!root) return null;
-  if (!__obgIsAttached(info.tip, root)) info.tip = __obgMainlineTip(root);
+  const info = __obgEnsureInfo(chapter, root);
+  if (!info || !info.tip) return null;
   return { chapter, info, root };
 }
 
@@ -153398,20 +153443,45 @@ function __obgRefreshLiveButton() {
         "#obgBackToLive:hover{filter:brightness(1.12)}";
       document.head.appendChild(st);
       __obgLiveBtn.addEventListener("click", e => { e.preventDefault(); e.stopPropagation(); __obgGoLive(); });
-      document.body.appendChild(__obgLiveBtn);
     }
+    // Never lose the badge if something removed it from the page.
+    if (!__obgLiveBtn.isConnected) document.body.appendChild(__obgLiveBtn);
+
     const live = __obgSelectedLive();
     const board = document.getElementById("studyBoard");
     const rect = board ? board.getBoundingClientRect() : null;
-    const visible = !!(live && rect && rect.width > 40 && rect.height > 40 &&
-                       studyCurrentNode !== live.info.tip);
+    const boardShown = !!(board && rect && rect.width > 40 && rect.height > 40 &&
+                          board.getClientRects().length > 0);
+    const visible = !!(live && boardShown && studyCurrentNode !== live.info.tip);
     if (!visible) { __obgLiveBtn.style.display = "none"; return; }
-    __obgLiveBtn.style.left = (rect.left + rect.width / 2) + "px";
-    __obgLiveBtn.style.top = (rect.top + rect.height - 52) + "px";
+
     __obgLiveBtn.style.display = "inline-flex";
+    const bw = __obgLiveBtn.offsetWidth || 170;
+    const bh = __obgLiveBtn.offsetHeight || 34;
+    const vw = window.innerWidth || document.documentElement.clientWidth;
+    const vh = window.innerHeight || document.documentElement.clientHeight;
+    // Sit at the bottom of the board, but always stay inside the screen.
+    let left = rect.left + rect.width / 2;
+    let top = rect.top + rect.height - 52;
+    left = Math.max(bw / 2 + 8, Math.min(left, vw - bw / 2 - 8));
+    top = Math.max(8, Math.min(top, vh - bh - 12));
+    __obgLiveBtn.style.left = left + "px";
+    __obgLiveBtn.style.top = top + "px";
   } catch (_) {}
 }
-setInterval(__obgRefreshLiveButton, 400);
+let __obgRefreshQueued = false;
+function __obgQueueRefresh() {
+  if (__obgRefreshQueued) return;
+  __obgRefreshQueued = true;
+  requestAnimationFrame(() => { __obgRefreshQueued = false; __obgRefreshLiveButton(); });
+}
+// Refresh right after any click / key / drag / scroll so the badge appears the
+// instant you leave the live position (the timer is only a safety net).
+["click", "mouseup", "pointerup", "touchend", "keydown", "keyup"].forEach(ev =>
+  document.addEventListener(ev, __obgQueueRefresh, true));
+window.addEventListener("scroll", __obgQueueRefresh, { capture: true, passive: true });
+window.addEventListener("resize", __obgQueueRefresh);
+setInterval(__obgRefreshLiveButton, 250);
 
 window.olympusStudyBroadcastBridge = {
   getChapters() {
@@ -153456,7 +153526,17 @@ window.olympusStudyBroadcastBridge = {
       if (studyState.currentChapterIndex !== index) return true;
 
       window.__olympusStudySelectedChapter = chapter;
-      window.olympusStudyPlayerHeaders?.update(chapter);
+      // Rebuild the player cards only when their content really changed
+      // (players / ratings / result). Rebuilding on every move made the avatars
+      // and clocks flash.
+      {
+        const sig = __obgHeaderSig(chapter);
+        const cardsReady = !!document.querySelector("#olympusStudyPlayerHeaders .osp-player-info");
+        if (!cardsReady || __obgCards.chapter !== chapter || __obgCards.sig !== sig) {
+          window.olympusStudyPlayerHeaders?.update(chapter);
+          __obgCards.chapter = chapter; __obgCards.sig = sig;
+        }
+      }
       if (studyMoveTreeRoot !== root) { studyMoveTreeRoot = root; studyCurrentNode = root; }
 
       // Follow the live game only if the viewer is sitting on the previous
@@ -153469,6 +153549,7 @@ window.olympusStudyBroadcastBridge = {
         renderStudyNotationTree();
       }
       __obgRefreshLiveButton();
+      try { window.__obgTurnGlowRefresh && window.__obgTurnGlowRefresh(); } catch (_) {}
       return true;
     } catch (err) {
       console.warn("[OBG-LIVE] bridge applyLivePgn failed", err);
@@ -153585,6 +153666,34 @@ window.olympusStudyBroadcastBridge = {
     return el;
   }
 
+  // The PGN only holds each clock as it was at the LAST MOVE. To start the running
+  // clock from the true value when a game is opened mid-move, ask Lichess how long
+  // the side to move has been thinking (round JSON "thinkTime") once per position.
+  // If anything is missing or fails, behaviour is unchanged.
+  const thinkSynced = new WeakMap();   // chapter -> pgn already synced
+  function syncThinkTime(chapter, c) {
+    try {
+      if (c.finished) return;
+      const pgn = String(chapter.pgn || "");
+      if (thinkSynced.get(chapter) === pgn) return;
+      thinkSynced.set(chapter, pgn);
+      const round = (/\[OlympusBroadcastRoundId\s+"([^"]+)"\]/.exec(pgn) || [])[1];
+      const gid = (/\[OlympusBroadcastGameId\s+"([^"]+)"\]/.exec(pgn) || [])[1];
+      if (!round || !gid || typeof fetch !== "function") return;
+      fetch("https://lichess.org/api/broadcast/-/-/" + encodeURIComponent(round), { headers: { Accept: "application/json" } })
+        .then(r => (r.ok ? r.json() : null))
+        .then(data => {
+          const games = data && Array.isArray(data.games) ? data.games : [];
+          const g = games.find(x => x && String(x.id) === gid);
+          const think = g ? Number(g.thinkTime) : NaN;
+          if (!Number.isFinite(think) || think < 0 || think > 86400) return;
+          if (cache.get(chapter) !== c || c.pgn !== chapter.pgn) return;   // newer move arrived
+          c.ts = Date.now() - think * 1000;
+        })
+        .catch(() => {});
+    } catch (_) {}
+  }
+
   function tick() {
     try {
       const idx = studyState.currentChapterIndex;
@@ -153600,6 +153709,7 @@ window.olympusStudyBroadcastBridge = {
         c = Object.assign(parseClocks(chapter.pgn), { pgn: chapter.pgn, ts: Date.now() });
         cache.set(chapter, c);
       }
+      syncThinkTime(chapter, c);
       const n = c.plies.length;
       const v = studyCurrentNode ? viewPly(studyCurrentNode) : n;
       const live = !c.finished && v >= n && n > 0;
@@ -153619,6 +153729,57 @@ window.olympusStudyBroadcastBridge = {
     } catch (_) {}
   }
   setInterval(tick, 250);
+})();
+
+// ============================================
+// PATCH: soft "your turn" glow on the player card of the side to move
+// in the open live broadcast game. CSS + one class toggle, nothing else.
+// ============================================
+(function __obgTurnGlow() {
+  function ensureStyle() {
+    if (document.getElementById("obg-turn-style")) return;
+    const st = document.createElement("style");
+    st.id = "obg-turn-style";
+    st.textContent =
+      "#study-section .osp-player{transition:box-shadow .6s ease}" +
+      "#study-section .osp-player .osp-avatar,#study-section .osp-player .osp-avatar-placeholder{transition:box-shadow .6s ease,border-color .6s ease}" +
+      "#study-section .osp-player.obg-turn{" +
+        "box-shadow:0 3px 10px rgba(0,0,0,.22),inset 0 1px 0 rgba(255,255,255,.035),0 0 0 1px rgba(92,214,120,.42),0 0 16px rgba(76,210,110,.36);" +
+        "animation:obgTurnFlash .9s ease-out 1}" +
+      "#study-section .osp-player.obg-turn .osp-avatar,#study-section .osp-player.obg-turn .osp-avatar-placeholder{" +
+        "border-color:rgba(110,225,135,.8);box-shadow:0 0 6px rgba(76,210,110,.6)}" +
+      "@keyframes obgTurnFlash{" +
+        "0%{box-shadow:0 3px 10px rgba(0,0,0,.22),inset 0 1px 0 rgba(255,255,255,.035),0 0 0 1px rgba(92,214,120,0),0 0 0 rgba(76,210,110,0)}" +
+        "40%{box-shadow:0 3px 10px rgba(0,0,0,.22),inset 0 1px 0 rgba(255,255,255,.035),0 0 0 1px rgba(92,214,120,.7),0 0 26px rgba(76,210,110,.65)}" +
+        "100%{box-shadow:0 3px 10px rgba(0,0,0,.22),inset 0 1px 0 rgba(255,255,255,.035),0 0 0 1px rgba(92,214,120,.42),0 0 16px rgba(76,210,110,.36)}}" +
+      "@media (prefers-reduced-motion:reduce){#study-section .osp-player.obg-turn{animation:none}" +
+        "#study-section .osp-player,#study-section .osp-player .osp-avatar,#study-section .osp-player .osp-avatar-placeholder{transition:none}}";
+    document.head.appendChild(st);
+  }
+
+  function apply(side) {
+    ["white", "black"].forEach(s => {
+      const card = document.querySelector('#olympusStudyPlayerHeaders .osp-player[data-osp-side="' + s + '"]');
+      if (card) card.classList.toggle("obg-turn", s === side);
+    });
+  }
+
+  function refresh() {
+    try {
+      let side = null;
+      const live = __obgSelectedLive();
+      const headers = document.getElementById("olympusStudyPlayerHeaders");
+      if (live && live.info.tip && headers && !headers.hidden) {
+        const turn = String(live.info.tip.fen || "").split(" ")[1];
+        side = turn === "w" ? "white" : (turn === "b" ? "black" : null);
+      }
+      ensureStyle();
+      apply(side);
+    } catch (_) {}
+  }
+
+  window.__obgTurnGlowRefresh = refresh;
+  setInterval(refresh, 250);
 })();
 
 window.hardResetStudyState = function() {
