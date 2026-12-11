@@ -153483,6 +153483,116 @@ window.addEventListener("scroll", __obgQueueRefresh, { capture: true, passive: t
 window.addEventListener("resize", __obgQueueRefresh);
 setInterval(__obgRefreshLiveButton, 250);
 
+// Broadcast-only visual scheduler. PGN/tree state is updated as soon as a
+// message arrives, while board + notation + clock are committed together in one
+// animation frame. Bursts of stream messages collapse to the latest position.
+let __obgLiveUiPending = null;
+let __obgLiveUiFrame = 0;
+let __obgLiveUiRevision = 0;
+
+function __obgQueueLiveUi(chapter, index, root, tip, follow) {
+  const pending = __obgLiveUiPending;
+  if (pending && pending.chapter === chapter) {
+    if (studyCurrentNode !== pending.baseNode) pending.follow = false;
+    pending.root = root;
+    pending.tip = tip;
+    pending.index = index;
+    pending.follow = pending.follow && !!follow && studyCurrentNode === pending.baseNode;
+  } else {
+    __obgLiveUiPending = {
+      chapter, index, root, tip,
+      baseNode: studyCurrentNode,
+      follow: !!follow
+    };
+  }
+  if (!__obgLiveUiFrame) {
+    __obgLiveUiFrame = requestAnimationFrame(__obgFlushLiveUi);
+  }
+}
+
+function __obgFlushLiveUi() {
+  __obgLiveUiFrame = 0;
+  const update = __obgLiveUiPending;
+  __obgLiveUiPending = null;
+  if (!update) return;
+  if (studyState.currentChapterIndex !== update.index ||
+      studyState.chapters[update.index] !== update.chapter) return;
+
+  const follow = update.follow && studyCurrentNode === update.baseNode;
+  studyMoveTreeRoot = update.root;
+  if (!__obgIsAttached(studyCurrentNode, update.root)) studyCurrentNode = update.root;
+
+  const notation = document.getElementById("studyNotation");
+  if (follow) {
+    const node = update.tip;
+    clearStudyMoveMarker();
+    if (node?.fen && studyChess && studyBoard) {
+      studyChess.load(node.fen);
+      // No piece-slide animation on the live path: the FEN, notation and turn
+      // must become visible in the same paint, even when several moves arrive.
+      studyBoard.position(node.fen, false);
+    }
+    studyCurrentNode = node;
+    if (notation) {
+      notation.__olyManualScrollAt = 0;
+      notation.__olyInstantLiveCenter = true;
+    }
+    window.__olyStudyNotationCenterPending = true;
+
+    // Preserve the normal move/capture/castle/check sound semantics, but play
+    // only the newest move if several updates were coalesced into this frame.
+    if (node?.move) {
+      try {
+        if (node.move.flags && (node.move.flags.includes("k") || node.move.flags.includes("q"))) playSound("castle");
+        else if (node.move.captured) playSound("capture");
+        else playSound("move");
+        if (studyChess.in_check()) playSound("check");
+      } catch (_) {}
+    }
+  } else {
+    window.__olyStudyNotationCenterPending = false;
+  }
+
+  // Render notation after the selected node is committed. This render skips
+  // non-critical opening/wiki/evaluation prefetch work while the live feed runs.
+  window.__obgFastLiveRender = true;
+  try {
+    if (typeof renderStudyNotationTree === "function") renderStudyNotationTree();
+  } finally {
+    window.__obgFastLiveRender = false;
+  }
+
+  // Chessboard.js has already synchronously placed the pieces (animation=false),
+  // so square highlights, notation current-move and clocks can be painted now.
+  if (follow && studyCurrentNode === update.tip) {
+    try {
+      if (update.tip?.move) highlightLastMove(update.tip.move.from, update.tip.move.to);
+      showStudyMoveMarker(update.tip);
+    } catch (error) {
+      console.warn("[OBG-LIVE] live highlight refresh failed", error);
+    }
+  }
+
+  try { window.__obgClockRefresh && window.__obgClockRefresh(); } catch (_) {}
+  try { __obgRefreshLiveButton(); } catch (_) {}
+  try { window.__obgTurnGlowRefresh && window.__obgTurnGlowRefresh(); } catch (_) {}
+  try { window.__obgOffGameRefresh && window.__obgOffGameRefresh(); } catch (_) {}
+
+  // Engine analysis is deliberately deferred until after the visual commit.
+  // A newer move invalidates queued work, so Stockfish never analyses a stale ply.
+  const revision = ++__obgLiveUiRevision;
+  if (follow && typeof studyEngineEnabled !== "undefined" && studyEngineEnabled &&
+      typeof analyzeStudyPosition === "function") {
+    const analyseLatest = () => {
+      if (revision !== __obgLiveUiRevision) return;
+      if (studyState.currentChapterIndex !== update.index || studyCurrentNode !== update.tip) return;
+      try { analyzeStudyPosition(); } catch (error) { console.warn("[OBG-LIVE] deferred engine analysis failed", error); }
+    };
+    if (typeof window.requestIdleCallback === "function") window.requestIdleCallback(analyseLatest, { timeout: 500 });
+    else setTimeout(analyseLatest, 90);
+  }
+}
+
 window.olympusStudyBroadcastBridge = {
   getChapters() {
     return (studyState && Array.isArray(studyState.chapters)) ? studyState.chapters : [];
@@ -153493,7 +153603,8 @@ window.olympusStudyBroadcastBridge = {
       if (!chapter) return false;
       chapter.pgn = trackedPgn;
 
-      // Parse the live PGN into a scratch tree without disturbing globals.
+      // Parse into a scratch tree; restore the user's active Study pointers
+      // immediately afterward so a background chapter never steals the board.
       const savedRoot = studyMoveTreeRoot;
       const savedNode = studyCurrentNode;
       buildStudyTreeFromPgn(trackedPgn, extractFenFromPgn(trackedPgn));
@@ -153522,35 +153633,23 @@ window.olympusStudyBroadcastBridge = {
         updateStudyChapterLabel(chapterElement, chapter, index);
       }
 
-      // Another chapter is open: the tree is updated, the board is untouched.
-      if (studyState.currentChapterIndex !== index) return true;
-
-      window.__olympusStudySelectedChapter = chapter;
-      // Rebuild the player cards only when their content really changed
-      // (players / ratings / result). Rebuilding on every move made the avatars
-      // and clocks flash.
-      {
+      // Rebuild player header cards only when the displayed metadata changes.
+      if (studyState.currentChapterIndex === index) {
+        window.__olympusStudySelectedChapter = chapter;
         const sig = __obgHeaderSig(chapter);
         const cardsReady = !!document.querySelector("#olympusStudyPlayerHeaders .osp-player-info");
         if (!cardsReady || __obgCards.chapter !== chapter || __obgCards.sig !== sig) {
           window.olympusStudyPlayerHeaders?.update(chapter);
-          __obgCards.chapter = chapter; __obgCards.sig = sig;
+          __obgCards.chapter = chapter;
+          __obgCards.sig = sig;
         }
-      }
-      if (studyMoveTreeRoot !== root) { studyMoveTreeRoot = root; studyCurrentNode = root; }
 
-      // Follow the live game only if the viewer is sitting on the previous
-      // live move (or this is the first update). Otherwise leave the board
-      // alone; the "Back to live game" button takes them back.
-      const following = !prevTip || studyCurrentNode === prevTip;
-      if (following && studyCurrentNode !== tip) {
-        goToStudyTreeNode(tip);            // board + move sound + highlights + notation
-      } else if (typeof renderStudyNotationTree === "function") {
-        renderStudyNotationTree();
+        const pending = __obgLiveUiPending;
+        const waitingForFrame = !!(pending && pending.chapter === chapter && pending.follow &&
+          studyCurrentNode === pending.baseNode);
+        const following = !prevTip || studyCurrentNode === prevTip || waitingForFrame;
+        __obgQueueLiveUi(chapter, index, root, tip, following);
       }
-      __obgRefreshLiveButton();
-      try { window.__obgTurnGlowRefresh && window.__obgTurnGlowRefresh(); } catch (_) {}
-      try { window.__obgOffGameRefresh && window.__obgOffGameRefresh(); } catch (_) {}
       return true;
     } catch (err) {
       console.warn("[OBG-LIVE] bridge applyLivePgn failed", err);
@@ -153622,7 +153721,7 @@ window.olympusStudyBroadcastBridge = {
     const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
     const two = n => String(n).padStart(2, "0");
     if (h > 0) return h + ":" + two(m) + ":" + two(Math.floor(s));
-    if (sec < 10) return "0:0" + s.toFixed(1);
+    if (sec < 10) return "0:0" + (Math.floor(sec * 10) / 10).toFixed(1);
     return m + ":" + two(Math.floor(s));
   }
 
@@ -153672,16 +153771,19 @@ window.olympusStudyBroadcastBridge = {
   // the side to move has been thinking (round JSON "thinkTime") once per position.
   // If anything is missing or fails, behaviour is unchanged.
   const thinkSynced = new WeakMap();   // chapter -> pgn already synced
-  function syncThinkTime(chapter, c) {
+  function syncThinkTime(chapter, c, attempt) {
     try {
       if (c.finished) return;
       const pgn = String(chapter.pgn || "");
-      if (thinkSynced.get(chapter) === pgn) return;
-      thinkSynced.set(chapter, pgn);
+      attempt = attempt || 0;
+      if (!attempt) {
+        if (thinkSynced.get(chapter) === pgn) return;
+        thinkSynced.set(chapter, pgn);
+      }
       const round = (/\[OlympusBroadcastRoundId\s+"([^"]+)"\]/.exec(pgn) || [])[1];
       const gid = (/\[OlympusBroadcastGameId\s+"([^"]+)"\]/.exec(pgn) || [])[1];
       if (!round || !gid || typeof fetch !== "function") return;
-      fetch("https://lichess.org/api/broadcast/-/-/" + encodeURIComponent(round), { headers: { Accept: "application/json" } })
+      fetch("https://lichess.org/api/broadcast/-/-/" + encodeURIComponent(round), { headers: { Accept: "application/json" }, cache: "no-store" })
         .then(r => (r.ok ? r.json() : null))
         .then(data => {
           const games = data && Array.isArray(data.games) ? data.games : [];
@@ -153689,7 +153791,19 @@ window.olympusStudyBroadcastBridge = {
           const think = g ? Number(g.thinkTime) : NaN;
           if (!Number.isFinite(think) || think < 0 || think > 86400) return;
           if (cache.get(chapter) !== c || c.pgn !== chapter.pgn) return;   // newer move arrived
+          // Only trust thinkTime if Lichess' answer is for the SAME position we show;
+          // a slightly older answer would make the running clock jump down. Retry shortly.
+          try {
+            const info = __obgLiveInfo.get(chapter);
+            const mine = info && info.tip ? String(info.tip.fen || "").split(/\s+/).slice(0, 2).join(" ") : "";
+            const theirs = g && g.fen ? String(g.fen).split(/\s+/).slice(0, 2).join(" ") : "";
+            if (mine && theirs && mine !== theirs) {
+              if (attempt < 4) setTimeout(() => syncThinkTime(chapter, c, attempt + 1), 600);
+              return;
+            }
+          } catch (_) {}
           c.ts = Date.now() - think * 1000;
+          tick();
         })
         .catch(() => {});
     } catch (_) {}
@@ -153707,7 +153821,11 @@ window.olympusStudyBroadcastBridge = {
       ensureStyle();
       let c = cache.get(chapter);
       if (!c || c.pgn !== chapter.pgn) {
-        c = Object.assign(parseClocks(chapter.pgn), { pgn: chapter.pgn, ts: Date.now() });
+        const fresh = parseClocks(chapter.pgn);
+        // Same position, only a late clock comment changed: keep the running baseline
+        // so the clock does not jump. A new move restarts it from "now".
+        const keep = !!(c && !c.finished && !fresh.finished && c.plies.length === fresh.plies.length && Number.isFinite(c.ts));
+        c = Object.assign(fresh, { pgn: chapter.pgn, ts: keep ? c.ts : Date.now() });
         cache.set(chapter, c);
       }
       syncThinkTime(chapter, c);
@@ -153729,7 +153847,9 @@ window.olympusStudyBroadcastBridge = {
       });
     } catch (_) {}
   }
-  setInterval(tick, 250);
+  window.__obgClockRefresh = tick;                       // called right after every live update
+  setInterval(tick, 100);                                // tenths of a second stay exact
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(); });
 })();
 
 // ============================================
@@ -155801,6 +155921,11 @@ studyBoard.position(studyCurrentNode.fen, false);
 // 🔁 Render notation from memory
 renderStudyNotationTree();
 
+// 🔴 LIVE broadcast chapters only: open directly on the current live position
+// (same action as "Back to live game"). It does nothing for finished broadcasts,
+// imported PGNs or manual chapters, which still open on the first position.
+__obgGoLive();
+
 console.log("📘 Chapter selected (memory mode):", ch.title);
 });
 
@@ -157345,8 +157470,12 @@ function renderStudyNotationTree() {
 
   const container = document.getElementById("studyNotation");
   if (!container) return;
-  refreshStudyOpeningName();
-  refreshStudyWikiPanel();
+  // Live broadcast updates use a frame-synchronised fast path. Do not make
+  // the board wait for optional opening/wiki lookups on every incoming move.
+  if (window.__obgFastLiveRender !== true) {
+    refreshStudyOpeningName();
+    refreshStudyWikiPanel();
+  }
 
   // Keep the scroll position while the list is rebuilt (no jump to top).
   // A newly selected chapter starts at the top; ordinary notation refreshes
@@ -157642,7 +157771,8 @@ function renderStudyNotationTree() {
   // Load only evaluations already saved in the local engine cache for this
   // chapter. This is throttled and does not launch Stockfish or cloud searches.
   try {
-    if (typeof OlyAutoAnno !== "undefined" && OlyAutoAnno.prefetchStudyTree) {
+    if (window.__obgFastLiveRender !== true &&
+        typeof OlyAutoAnno !== "undefined" && OlyAutoAnno.prefetchStudyTree) {
       OlyAutoAnno.prefetchStudyTree(studyMoveTreeRoot);
     }
   } catch (e) {}
@@ -157674,7 +157804,8 @@ function renderStudyNotationTree() {
 
     if (!currentMove) {
       if (studyCurrentNode === studyMoveTreeRoot) {
-        container.scrollTo({ top: 0, behavior: "smooth" });
+        container.scrollTo({ top: 0, behavior: container.__olyInstantLiveCenter ? "auto" : "smooth" });
+        container.__olyInstantLiveCenter = false;
       }
       return;
     }
@@ -157696,10 +157827,12 @@ function renderStudyNotationTree() {
     const finalScroll = Math.max(0, Math.min(maxScroll, desiredScroll));
 
     // Scroll ONLY the notation panel (never the page)
-    container.scrollTo({ top: finalScroll, behavior: "smooth" });
+    container.scrollTo({ top: finalScroll, behavior: container.__olyInstantLiveCenter ? "auto" : "smooth" });
+    container.__olyInstantLiveCenter = false;
   }
 
-  setTimeout(centreCurrentMove, 10);
+  if (window.__obgFastLiveRender === true) requestAnimationFrame(centreCurrentMove);
+  else setTimeout(centreCurrentMove, 10);
 }
 
 
@@ -309507,6 +309640,10 @@ function normalizeBroadcastTitle(...values) {
       ),
       whiteRating: numericValue(game?.whiteRating, game?.whiteElo, game?.white?.rating, whitePlayer?.rating, whitePlayer?.elo),
       blackRating: numericValue(game?.blackRating, game?.blackElo, game?.black?.rating, blackPlayer?.rating, blackPlayer?.elo),
+      whiteFideId: textValue(game?.whiteFideId, game?.white?.fideId, whitePlayer?.fideId, whitePlayer?.user?.fideId),
+      blackFideId: textValue(game?.blackFideId, game?.black?.fideId, blackPlayer?.fideId, blackPlayer?.user?.fideId),
+      boardNo: numericValue(game?.boardNo, game?.boardNumber, game?.board_number, game?.table, game?.board) ||
+        Number((textValue(game?.round, round?.name).match(/\.(\d+)\s*$/) || [])[1]) || (index + 1),
       result: resultValue(game),
       date,
       eco: textValue(game?.eco, game?.opening?.eco, game?.ECO),
@@ -309532,8 +309669,20 @@ function normalizeBroadcastTitle(...values) {
     if (result === "1/2-1/2") return "obg-result-draw";
     return "obg-result-live";
   }
-  function createBroadcastPlayerIdentity(name, title) {
+  function createBroadcastPlayerIdentity(name, title, photo, photoCredit) {
   const identity = el("span", "obg-player-identity");
+
+  if (photo) {
+    const img = el("img", "obg-player-photo");
+    img.src = photo;
+    img.alt = "";
+    img.loading = "lazy";
+    img.decoding = "async";
+    img.referrerPolicy = "no-referrer";
+    if (photoCredit) img.title = "Photo: " + photoCredit;
+    img.addEventListener("error", () => img.remove(), { once: true });
+    identity.appendChild(img);
+  }
 
   identity.appendChild(
     el("span", "obg-player-name", name)
@@ -309684,18 +309833,19 @@ function normalizeBroadcastTitle(...values) {
     const top = el("div", "obg-game-top");
     const result = el("span", "obg-result " + resultClass(game.result), resultLabel(game.result));
     const roundLabel = el("span", "obg-round-label", textValue(round?.name, "Broadcast round"));
-    top.append(result, roundLabel);
+    const boardLabel = el("span", "obg-board-label", "Board " + (Number(game.boardNo) > 0 ? game.boardNo : (Number(game.index) + 1)));
+    top.append(result, roundLabel, boardLabel);
     const matchup = el("div", "obg-matchup");
     const white = el("div", "obg-player obg-player-white");
         white.append(
       el("span", "obg-player-color", "WHITE"),
-      createBroadcastPlayerIdentity(game.white, game.whiteTitle),
+      createBroadcastPlayerIdentity(game.white, game.whiteTitle, game.whitePhoto, game.whitePhotoCredit),
       el("span", "obg-player-rating", game.whiteRating ? game.whiteRating : "—")
     );
     const black = el("div", "obg-player obg-player-black");
       black.append(
       el("span", "obg-player-color", "BLACK"),
-      createBroadcastPlayerIdentity(game.black, game.blackTitle),
+      createBroadcastPlayerIdentity(game.black, game.blackTitle, game.blackPhoto, game.blackPhotoCredit),
       el("span", "obg-player-rating", game.blackRating ? game.blackRating : "—")
     );
     matchup.append(white, black);
@@ -309717,6 +309867,19 @@ function normalizeBroadcastTitle(...values) {
       addGameToStudy(game, round, add);
     });
     bottom.appendChild(add);
+    const liveNow = game.result === "*" && !round?.finished && (round?.ongoing === true || /live|playing/i.test(String(game.status || "")));
+    const watch = el("button", "obg-watch", liveNow ? "▶ Watch Live" : "▶ Watch Game");
+    watch.type = "button";
+    watch.title = liveNow ? "Open this live broadcast game in Study" : "Open this broadcast game in Study";
+    watch.addEventListener("click", event => {
+      event.preventDefault();
+      event.stopPropagation();
+      const open = window.olympusStudyBroadcastWatchGame;
+      if (typeof open === "function") open({ game, round: { id: round?.id, name: round?.name, ongoing: liveNow, finished: !!round?.finished } })
+        .catch(error => { console.warn("Olympus Broadcast Games: watch failed", error); setStatus(error.message || "Could not open this game.", "error"); });
+      else addGameToStudy(game, round, null);
+    });
+    bottom.appendChild(watch);
     card.append(top, matchup, meta, bottom);
     // The full game row is a quick-import surface; the explicit button remains
     // visible for clarity. Its click handler stops propagation to avoid a
@@ -309910,6 +310073,12 @@ function normalizeBroadcastTitle(...values) {
     );
     game.whiteRating = numericValue(tags.WhiteElo, tags.WhiteRating, game.whiteRating);
     game.blackRating = numericValue(tags.BlackElo, tags.BlackRating, game.blackRating);
+    game.whiteFideId = textValue(tags.WhiteFideId, tags.WhiteFIDEId, game.whiteFideId);
+    game.blackFideId = textValue(tags.BlackFideId, tags.BlackFIDEId, game.blackFideId);
+    const pgnBoard = numericValue(tags.Board, tags.BoardNo, tags.BoardNumber);
+    const roundBoard = Number((String(tags.Round || "").match(/\.(\d+)\s*$/) || [])[1]);
+    if (pgnBoard > 0) game.boardNo = pgnBoard;
+    else if (roundBoard > 0) game.boardNo = roundBoard;
     game.result = textValue(tags.Result, game.result);
     game.eco = textValue(tags.ECO, game.eco);
     game.opening = textValue(tags.Opening, tags.ECOOpening, game.opening);
@@ -309948,6 +310117,23 @@ function normalizeBroadcastTitle(...values) {
     });
   }
 
+  function broadcastPhotoData(photo) {
+    if (typeof photo === "string") return { url: /^https?:\/\//i.test(photo) ? photo : "", credit: "" };
+    if (!photo || typeof photo !== "object") return { url: "", credit: "" };
+    const url = [photo.medium, photo.small, photo.thumb, photo.url, photo.path].find(value => typeof value === "string" && /^https?:\/\//i.test(value)) || "";
+    return { url, credit: textValue(photo.credit, photo.attribution) };
+  }
+
+  function applyBroadcastPhotos(games, photos) {
+    if (!photos || typeof photos !== "object") return;
+    games.forEach(game => {
+      const white = broadcastPhotoData(photos[String(game.whiteFideId || "")]);
+      const black = broadcastPhotoData(photos[String(game.blackFideId || "")]);
+      if (white.url) { game.whitePhoto = white.url; game.whitePhotoCredit = white.credit; }
+      if (black.url) { game.blackPhoto = black.url; game.blackPhotoCredit = black.credit; }
+    });
+  }
+
   async function fetchRoundInfo(round, index) {
     const id = textValue(round?.id, round?.roundId);
     const cacheKey = "roundInfo:" + id;
@@ -309957,6 +310143,7 @@ function normalizeBroadcastTitle(...values) {
     const actualRound = data?.round || round;
     const games = Array.isArray(data?.games) ? data.games : (Array.isArray(round?.games) ? round.games : []);
     const normalizedGames = games.map((game, gameIndex) => normalizeGame(game, actualRound, gameIndex, state.selectedTournament));
+    const roundPhotos = data?.photos && typeof data.photos === "object" ? data.photos : {};
     const metaKey = "roundGamesMeta:" + id;
     const cachedMeta = readPersistentCache(metaKey);
     let restoredCount = 0;
@@ -309968,7 +310155,7 @@ function normalizeBroadcastTitle(...values) {
         [
   "white", "black",
   "whiteTitle", "blackTitle",
-  "whiteRating", "blackRating",
+  "whiteRating", "blackRating", "whiteFideId", "blackFideId", "boardNo",
   "result", "date", "eco", "opening",
   "moves", "status"
 ].forEach(key => {
@@ -309993,6 +310180,7 @@ function normalizeBroadcastTitle(...values) {
           blackTitle: game.blackTitle,
           id: game.id, white: game.white, black: game.black,
           whiteRating: game.whiteRating, blackRating: game.blackRating,
+          whiteFideId: game.whiteFideId, blackFideId: game.blackFideId, boardNo: game.boardNo,
           result: game.result, date: game.date, eco: game.eco,
           opening: game.opening, moves: game.moves, status: game.status
         }));
@@ -310004,10 +310192,18 @@ function normalizeBroadcastTitle(...values) {
       }
     }
 
+    // Lichess round photos are keyed by FIDE ID; apply after PGN enrichment so
+    // IDs missing from the compact JSON can still resolve to the official image.
+    applyBroadcastPhotos(normalizedGames, roundPhotos);
+    normalizedGames.forEach((game, gameIndex) => {
+      if (!(Number(game.boardNo) > 0)) game.boardNo = gameIndex + 1;
+    });
+
     return {
       round: actualRound,
       tour: data?.tour || state.selectedTourData,
       games: normalizedGames,
+      photos: roundPhotos,
       raw: data,
       index
     };
@@ -310192,7 +310388,8 @@ function normalizeBroadcastTitle(...values) {
     // present, do not duplicate it; deleting the chapter makes the button live.
     if (findStudyChapterIndexByBroadcastKey(gameKey) >= 0) {
       paintImportButton(button, gameKey);
-      if (game.result === "*") {
+      const liveNow = game.result === "*" && !round?.finished && (round?.ongoing === true || /live|playing/i.test(String(game.status || "")));
+      if (liveNow) {
         startLiveFollow(game, round, gameKey).catch(error => {
           console.warn("Olympus Broadcast Games: live follow could not start", error);
         });
@@ -310248,7 +310445,8 @@ function normalizeBroadcastTitle(...values) {
       // Start one persistent HTTPS PGN stream for this round. No polling timer
       // repeatedly downloads the round; Lichess pushes a fresh PGN when moves change.
       const result = textValue(tags.Result, game.result, "*");
-      if (result === "*") {
+      const liveNow = result === "*" && !round?.finished && (round?.ongoing === true || /live|playing/i.test(String(game.status || "")));
+      if (liveNow) {
         try {
           await startLiveFollow(game, round, gameKey);
         } catch (streamError) {
@@ -310271,18 +310469,66 @@ function normalizeBroadcastTitle(...values) {
   }
 
   // --------------------------------------------------------------------------
+  // Watch bridge used only by the isolated Broadcast Overview add-on.
+  // It delegates to the same existing PGN importer and live-follow pipeline.
+  // --------------------------------------------------------------------------
+  window.olympusStudyBroadcastWatchGame = async function (payload) {
+    if (!payload || !payload.game || !payload.round) throw new Error("Broadcast game information is incomplete.");
+    const source = payload.game;
+    const round = {
+      id: textValue(payload.round.id, source.raw?.roundId),
+      name: textValue(payload.round.name, "Broadcast round"),
+      ongoing: !!payload.round.ongoing,
+      finished: !!payload.round.finished
+    };
+    const game = {
+      ...source,
+      id: textValue(source.id),
+      white: textValue(source.white),
+      black: textValue(source.black),
+      result: payload.round.ongoing ? "*" : textValue(source.result, "*"),
+      raw: { ...(source.raw || {}), roundId: round.id }
+    };
+    if (!game.id || !round.id) throw new Error("Lichess did not provide a usable game or round ID.");
+    const gameKey = getBroadcastGameKey(game, round);
+    const existingIndex = findStudyChapterIndexByBroadcastKey(gameKey);
+    if (existingIndex >= 0) {
+      const chapterElement = document.querySelectorAll(".study-chapter")[existingIndex];
+      if (chapterElement) chapterElement.click();
+      if (round.ongoing && game.result === "*") await startLiveFollow(game, round, gameKey);
+      setStatus(round.ongoing && game.result === "*" ? "Opened the live game in Study." : "Opened the game in Study.", "good");
+      return true;
+    }
+    await addGameToStudy(game, round, null);
+    return findStudyChapterIndexByBroadcastKey(gameKey) >= 0;
+  };
+
+  // --------------------------------------------------------------------------
   // Lichess broadcast live PGN stream.
   // One open HTTPS stream per followed round; no interval polling.
   // --------------------------------------------------------------------------
   const MAX_LIVE_ROUND_STREAMS = 4;
+
+  // PATCH (timer sync): true when the buffered PGN already ends with its result
+  // token followed by a line break, i.e. Lichess has finished sending it. Such a
+  // PGN is applied immediately instead of waiting for the transport to go quiet.
+  function streamPgnIsTerminated(text) {
+    return /(?:^|\s)(?:1-0|0-1|1\/2-1\/2|\*)[ \t]*\r?\n\s*$/.test(String(text || ""));
+  }
 
   function streamPgnHasCompleteTail(text) {
     const value = String(text || "").trim();
     if (!value) return false;
     const divider = value.search(/\r?\n\s*\r?\n/);
     if (divider < 0) return false;
+    const header = value.slice(0, divider);
     const moves = value.slice(divider).trim();
-    return /(?:^|\s)(?:1-0|0-1|1\/2-1\/2|\*)$/.test(moves);
+    const hasMovetextResult = /(?:^|\s)(?:1-0|0-1|1\/2-1\/2|\*)$/.test(moves);
+    if (hasMovetextResult) return true;
+    // Lichess live snapshots commonly carry [Result "*"] in the header while
+    // the in-progress movetext ends at the latest SAN. The 60ms debounce in
+    // feed() is the framing boundary; do not wait for the game to finish.
+    return /\[Result\s+"\*"\]/i.test(header) && countMainlinePlies(value) > 0;
   }
 
   function extractCompleteStreamPgns(stream, flushTail = false) {
@@ -310400,6 +310646,45 @@ function normalizeBroadcastTitle(...values) {
     if (moveMeta) moveMeta.textContent = game.moves ? game.moves + (game.moves === 1 ? " move" : " moves") : game.status;
   }
 
+  function liveMainlineSignature(pgn) {
+    let text = String(pgn || "").replace(/^\s*\[[^\n]*\]\s*$/gm, " ");
+    text = text.replace(/\{[^}]*\}/g, " ").replace(/;[^\n]*/g, " ");
+    let previous = "";
+    while (previous !== text) { previous = text; text = text.replace(/\([^()]*\)/g, " "); }
+    return text.split(/\s+/).map(token => token.replace(/^\d+\.(?:\.\.)?/, "").replace(/[!?]+$/g, ""))
+      .filter(token => /^(?:O-O(?:-O)?|0-0(?:-0)?|[KQRBN]?[a-h1-8]?(?:x)?[a-h][1-8](?:=[QRBN])?[+#]?|[a-h][1-8][a-h][1-8][qrbn]?)$/i.test(token))
+      .join(" ");
+  }
+
+  function livePgnIsStaleOrDuplicate(incoming, current, source) {
+    if (!current) return false;
+    const incomingPlies = countMainlinePlies(incoming);
+    const currentPlies = countMainlinePlies(current);
+    if (incomingPlies < currentPlies) return true;
+
+    const incomingTags = parsePgnTags(incoming);
+    const currentTags = parsePgnTags(current);
+    const incomingResult = textValue(incomingTags.Result, "*");
+    const currentResult = textValue(currentTags.Result, "*");
+    if (currentResult !== "*" && incomingResult === "*") return true;
+    if (incomingPlies > currentPlies) return false;
+    if (currentResult === "*" && incomingResult !== "*") return false;
+
+    const incomingMoves = liveMainlineSignature(incoming);
+    const currentMoves = liveMainlineSignature(current);
+    if (incomingMoves !== currentMoves) {
+      // Stream order is authoritative for same-ply broadcast corrections. A
+      // periodic HTTP snapshot may have been captured before the stream update.
+      return source !== "stream";
+    }
+
+    const incomingClocks = (String(incoming).match(/\[%clk\s+[^\]]+\]/gi) || []);
+    const currentClocks = (String(current).match(/\[%clk\s+[^\]]+\]/gi) || []);
+    if (incomingClocks.length > currentClocks.length) return false;
+    if (incomingResult !== currentResult) return false;
+    return true;
+  }
+
   function matchLiveTarget(stream, pgn) {
     const tags = parsePgnTags(pgn);
     const site = [tags.Site, tags.URL, tags.GameId, tags.ChapterId].filter(Boolean).join(" ").toLowerCase();
@@ -310413,13 +310698,16 @@ function normalizeBroadcastTitle(...values) {
     return null;
   }
 
-  function processLiveStreamPgn(stream, pgn) {
+  function processLiveStreamPgn(stream, pgn, source = "stream") {
     const target = matchLiveTarget(stream, pgn);
     if (!target) {
       const t0 = parsePgnTags(pgn);
       console.log("[OBG-LIVE] PGN received but matched no followed game:", t0.White, "vs", t0.Black);
       return;
     }
+    const chapterIndex = findStudyChapterIndexByBroadcastKey(target.gameKey);
+    const currentPgn = chapterIndex >= 0 ? (getStudyChapters()[chapterIndex]?.pgn || "") : "";
+    if (livePgnIsStaleOrDuplicate(pgn, currentPgn, source)) return;
     const tags = parsePgnTags(pgn);
     const updated = updateStudyChapterFromLivePgn(target.gameKey, stream.roundId, target.game.id, pgn);
     console.log("[OBG-LIVE] update", tags.White, "vs", tags.Black, "plies:", countMainlinePlies(pgn), "applied:", updated);
@@ -310497,9 +310785,13 @@ function normalizeBroadcastTitle(...values) {
         stream.buffer += decoder.decode(value, { stream: true });
         consume(extractCompleteStreamPgns(stream, false));
         clearTimeout(flushTimer);
-        // Flush a completed final PGN after the transport has gone quiet briefly.
-        // This is only local framing; it does not issue another HTTP request.
-        flushTimer = setTimeout(() => consume(extractCompleteStreamPgns(stream, true)), 500);
+        // PATCH (timer sync): apply a fully received PGN right away (no waiting).
+        if (streamPgnIsTerminated(stream.buffer)) consume(extractCompleteStreamPgns(stream, true));
+        // Fallback for a PGN whose trailing line break has not arrived yet: only a
+        // very short wait (was 500 ms). This is only local framing, no HTTP request.
+        if (stream.buffer.trim()) {
+          flushTimer = setTimeout(() => consume(extractCompleteStreamPgns(stream, true)), 60);
+        }
       };
 
       while (!stream.controller.signal.aborted) {
@@ -310599,7 +310891,16 @@ function normalizeBroadcastTitle(...values) {
   // PATCH: safety net. Every 20s, fetch the plain round PGN (uncached) for each
   // followed round and apply it only if it has more moves / a new result than
   // the Study chapter. Covers any case where the push stream is silent.
+  // PATCH (timer sync): signature of the live position = ply count + the last two
+  // [%clk] values, so a clock-only update (same move count) is never missed.
+  let __obgPollPausedUntil = 0;
+  function liveClockSignature(pgn) {
+    const text = String(pgn || "");
+    const clks = text.match(/\[%clk\s+[^\]]*\]/gi) || [];
+    return countMainlinePlies(text) + "|" + clks.slice(-2).join("|");
+  }
   async function pollFollowedRounds() {
+    if (Date.now() < __obgPollPausedUntil) return;
     console.log("[OBG-LIVE] poll tick, followed rounds:", state.liveStreams.size);
     for (const stream of Array.from(state.liveStreams.values())) {
       if (!stream.targets.size || stream.polling) continue;
@@ -310609,6 +310910,7 @@ function normalizeBroadcastTitle(...values) {
           method: "GET", mode: "cors", credentials: "omit", cache: "no-store",
           headers: { Accept: "application/x-chess-pgn" }
         });
+        if (res.status === 429) __obgPollPausedUntil = Date.now() + 60000;   // respect Lichess rate limit
         if (!res.ok) { console.warn("[OBG-LIVE] round poll HTTP", res.status); continue; }
         const text = await res.text();
         splitPgnCollection(text).forEach(pgn => {
@@ -310617,11 +310919,11 @@ function normalizeBroadcastTitle(...values) {
           const idx = findStudyChapterIndexByBroadcastKey(target.gameKey);
           if (idx < 0) return;
           const have = getStudyChapters()[idx]?.pgn || "";
-          const samePlies = countMainlinePlies(pgn) === countMainlinePlies(have);
+          const samePlies = liveClockSignature(pgn) === liveClockSignature(have);
           const sameResult = (parsePgnTags(pgn).Result || "*") === (parsePgnTags(have).Result || "*");
           if (samePlies && sameResult) return;
           console.log("[OBG-LIVE] poll found newer moves for", target.game.white, "vs", target.game.black);
-          processLiveStreamPgn(stream, pgn);
+          processLiveStreamPgn(stream, pgn, "poll");
         });
       } catch (error) {
         console.warn("[OBG-LIVE] round poll failed", error);
@@ -310631,7 +310933,7 @@ function normalizeBroadcastTitle(...values) {
     }
   }
   console.log("[OBG-LIVE] patch v3 loaded");
-  setInterval(pollFollowedRounds, 20000);
+  setInterval(pollFollowedRounds, 5000);
   setInterval(() => reviveLiveStreams(false), 30000);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) reviveLiveStreams(true); });
   window.addEventListener("online", () => reviveLiveStreams(true));
@@ -310863,12 +311165,16 @@ function normalizeBroadcastTitle(...values) {
       /* Player name + FIDE title on the same line */
 #${ROOT} .obg-player-identity {
     display: flex;
-    align-items: baseline;
+    align-items: center;
     gap: 4px;
     min-width: 0;
     width: 100%;
     overflow: hidden;
 }
+      #${ROOT} .obg-player-photo { width:23px;height:23px;flex:0 0 23px;object-fit:cover;border-radius:6px;border:1px solid rgba(255,255,255,.22);background:#26365f; }
+      #${ROOT} .obg-board-label { margin-left:auto;padding:2px 6px;border:1px solid rgba(100,180,255,.30);border-radius:5px;color:#9bdcff;background:rgba(40,135,210,.13);font-size:8px;font-weight:950;white-space:nowrap; }
+      #${ROOT} .obg-watch { flex:0 0 auto;min-height:25px;padding:4px 8px;border:1px solid rgba(104,190,255,.38);border-radius:7px;color:#bce8ff;background:linear-gradient(135deg,rgba(43,145,220,.20),rgba(68,87,180,.15));font-size:9px;font-weight:950;cursor:pointer; }
+      #${ROOT} .obg-watch:hover { background:rgba(55,150,230,.28); }
 
 #${ROOT} .obg-player-identity .obg-player-name {
     flex: 0 1 auto;
@@ -311134,6 +311440,902 @@ function normalizeBroadcastTitle(...values) {
 })();
 // ================= END OLYMPUS STUDY BROADCAST GAMES =================
 
+</script>
+
+<!-- OLYMPUS BROADCAST OVERVIEW: isolated add-on; existing source preserved -->
+<script>
+// ============================================================================
+// OLYMPUS STUDY — BROADCAST TOURNAMENT OVERVIEW (ISOLATED ADD-ON)
+// Adds one "Overview" button to the Broadcast tournament header card. It opens
+// a floating window with standings, players, a cross table, rounds and a full
+// per-player page (opponents, results, performance, rating change), refreshed
+// automatically while the window is open.
+//
+// Fully self-contained: its own CSS (all classes start with "ovw-"), its own
+// DOM (one #ovw-root element appended to <body>), its own state and its own
+// network calls. It only READS the saved Lichess token from localStorage and
+// never touches any existing Study / Broadcast code, state or styles.
+// ============================================================================
+(() => {
+  "use strict";
+  if (typeof window === "undefined" || window.olympusBroadcastOverview) return;
+
+  const LICHESS = "https://lichess.org";
+  const TOKEN_KEY = "olympus.study.reference.lichessToken.v1";
+  const POLL_MS = 20000;            // live refresh while the window is open
+  const UPCOMING_MS = 5 * 60 * 1000; // re-check rounds that have not started
+  const RETRY_MS = 5 * 60 * 1000;    // after a failed optional endpoint
+  const PANEL_SEL = "#olympusStudyBroadcastGamesPanel";
+
+  // ------------------------------------------------------------------ helpers
+  const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g,
+    c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const enc = encodeURIComponent;
+  const normName = s => String(s || "").normalize("NFKD").replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  const num = v => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
+  const TITLES = ["GM", "IM", "FM", "CM", "WGM", "WIM", "WFM", "WCM", "NM"];
+  const normTitle = v => { const t = String(v || "").trim().toUpperCase(); return TITLES.includes(t) ? t : ""; };
+  function normRes(v) {
+    const s = String(v == null ? "" : v).trim().toLowerCase();
+    if (s === "1-0") return "1-0";
+    if (s === "0-1") return "0-1";
+    if (["1/2-1/2", "½-½", "1/2", "½", "draw", "0.5-0.5"].includes(s)) return "1/2-1/2";
+    return "*";
+  }
+
+  // FIDE performance table: dp for p = 0.00 .. 0.50 (mirrored for p > 0.5)
+  const DP_HALF = [-800, -677, -589, -538, -501, -470, -444, -422, -401, -383, -366, -351, -336, -322,
+    -309, -296, -284, -273, -262, -251, -240, -230, -220, -211, -202, -193, -184, -175, -166, -158,
+    -149, -141, -133, -125, -117, -110, -102, -95, -87, -80, -72, -65, -57, -50, -43, -36, -29, -21,
+    -14, -7, 0];
+  function dpFor(p) {
+    const i = Math.max(0, Math.min(100, Math.round(p * 100)));
+    return i <= 50 ? DP_HALF[i] : -DP_HALF[100 - i];
+  }
+
+  // -------------------------------------------------------------- PGN parsing
+  function parsePgn(text) {
+    const out = [];
+    const chunks = String(text || "").split(/(?:^|\r?\n)(?=\[Event\s)/).filter(c => /\[White\s/.test(c));
+    chunks.forEach((chunk, index) => {
+      const tags = {};
+      const re = /\[(\w+)\s+"((?:\\.|[^"\\])*)"\]/g;
+      let m;
+      const head = chunk.slice(0, 6000);
+      while ((m = re.exec(head))) { if (!(m[1] in tags)) tags[m[1]] = m[2].replace(/\\(["\\])/g, "$1"); }
+      const url = String(tags.GameURL || "");
+      const id = (url.match(/\/([A-Za-z0-9]{8})\/?$/) || [])[1] || ("g" + index);
+      const explicitBoard = num(tags.Board || tags.BoardNo || tags.BoardNumber);
+      const roundBoard = Number((String(tags.Round || "").match(/\.(\d+)\s*$/) || [])[1]);
+      out.push({
+        id,
+        boardNo: explicitBoard > 0 ? explicitBoard : (roundBoard > 0 ? roundBoard : index + 1),
+        white: { name: tags.White || "Unknown", title: normTitle(tags.WhiteTitle), rating: num(tags.WhiteElo), fideId: String(tags.WhiteFideId || tags.WhiteFIDEId || ""), fed: String(tags.WhiteFederation || tags.WhiteFed || "") },
+        black: { name: tags.Black || "Unknown", title: normTitle(tags.BlackTitle), rating: num(tags.BlackElo), fideId: String(tags.BlackFideId || tags.BlackFIDEId || ""), fed: String(tags.BlackFederation || tags.BlackFed || "") },
+        result: normRes(tags.Result)
+      });
+    });
+    return out;
+  }
+
+  // Round JSON ("games[].players[]") only enriches federation / ids.
+  function jsonPlayers(g) {
+    const pl = g && g.players;
+    let w = null, b = null;
+    if (Array.isArray(pl)) {
+      w = pl.find(p => String(p && p.color).toLowerCase() === "white") || pl[0] || null;
+      b = pl.find(p => String(p && p.color).toLowerCase() === "black") || pl[1] || null;
+    } else if (pl && typeof pl === "object") { w = pl.white || null; b = pl.black || null; }
+    return [w, b];
+  }
+  function enrichFromJson(games, json) {
+    const list = json && Array.isArray(json.games) ? json.games : [];
+    if (!list.length) return;
+    list.forEach(jg => {
+      const [jw, jb] = jsonPlayers(jg);
+      const g = games.find(x => x.id === String(jg.id)) ||
+        games.find(x => jw && jb && normName(x.white.name) === normName(jw.name) && normName(x.black.name) === normName(jb.name));
+      if (!g) return;
+      if (jg.id != null && String(jg.id)) g.id = String(jg.id);
+      [[g.white, jw], [g.black, jb]].forEach(([mine, theirs]) => {
+        if (!theirs) return;
+        if (!mine.fed && theirs.fed) mine.fed = String(theirs.fed);
+        if (!mine.fideId && theirs.fideId) mine.fideId = String(theirs.fideId);
+        if (!mine.title && theirs.title) mine.title = normTitle(theirs.title);
+        if (!mine.rating && theirs.rating) mine.rating = num(theirs.rating);
+      });
+      const explicitBoard = num(jg.boardNo || jg.boardNumber || jg.board_number || jg.board || jg.table);
+      if (explicitBoard > 0) g.boardNo = explicitBoard;
+      if (g.result === "*" && jg.status) { const r = normRes(jg.status); if (r !== "*") g.result = r; }
+    });
+  }
+
+  // ------------------------------------------------------------ model builder
+  function ratingDiffEstimate(rating, games) {
+    if (!rating) return null;
+    const K = rating >= 2400 ? 10 : 20;
+    let sum = 0, n = 0;
+    games.forEach(g => {
+      if (!g.decided || !g.oppRating) return;
+      const d = Math.max(-400, Math.min(400, g.oppRating - rating));
+      sum += K * (g.points - 1 / (1 + Math.pow(10, d / 400)));
+      n++;
+    });
+    return n ? sum : null;
+  }
+
+  function buildModel(rounds, lpList, photos) {
+    const P = new Map();
+    const fideIndex = new Map();
+    const getP = info => {
+      const k = normName(info.name);
+      let p = P.get(k);
+      if (!p) {
+        p = { key: k, name: info.name, title: "", rating: 0, fed: "", fideId: "", games: [], lp: null };
+        P.set(k, p);
+      }
+      if (info.title && !p.title) p.title = info.title;
+      if (info.rating && !p.rating) p.rating = info.rating;
+      if (info.fed && !p.fed) p.fed = info.fed;
+      if (info.fideId && !p.fideId) { p.fideId = info.fideId; fideIndex.set(String(info.fideId), p); }
+      return p;
+    };
+    const R = [];
+    const allGames = [];
+    rounds.forEach((r, ri) => {
+      const rr = { number: ri + 1, id: r.id, name: r.name || ("Round " + (ri + 1)), ongoing: !!r.ongoing, finished: !!r.finished, games: [] };
+      (r.games || []).forEach((g, gameIndex) => {
+        const w = getP(g.white), b = getP(g.black);
+        const boardNo = num(g.boardNo || g.boardNumber) > 0 ? num(g.boardNo || g.boardNumber) : (gameIndex + 1);
+        const res = g.result;
+        const decided = res !== "*";
+        const live = !decided && !!r.ongoing;
+        const pw = res === "1-0" ? 1 : res === "0-1" ? 0 : res === "1/2-1/2" ? 0.5 : null;
+        const watchKey = String(r.id || ("round-" + (ri + 1))) + ":" + String(g.id || ("game-" + (gameIndex + 1)));
+        const game = { id: g.id, watchKey, round: ri + 1, roundId: r.id, roundName: rr.name, boardNo, white: w.key, black: b.key, whiteRating: g.white.rating, blackRating: g.black.rating, result: res, decided, live };
+        rr.games.push(game); allGames.push(game);
+        w.games.push({ round: ri + 1, roundId: r.id, boardNo, gameId: g.id, watchKey, color: "w", opp: b.key, oppRating: g.black.rating, points: pw, decided, live });
+        b.games.push({ round: ri + 1, roundId: r.id, boardNo, gameId: g.id, watchKey, color: "b", opp: w.key, oppRating: g.white.rating, points: pw == null ? null : 1 - pw, decided, live });
+      });
+      R.push(rr);
+    });
+
+    // optional Lichess standings overlay
+    const lpArr = Array.isArray(lpList) ? lpList : [];
+    lpArr.forEach(e => {
+      if (!e || !e.name) return;
+      let p = (e.fideId && fideIndex.get(String(e.fideId))) || P.get(normName(e.name));
+      if (!p) p = getP({ name: e.name, title: normTitle(e.title), rating: num(e.rating), fed: String(e.fed || ""), fideId: e.fideId ? String(e.fideId) : "" });
+      p.lp = e;
+      if (e.fed && !p.fed) p.fed = String(e.fed);
+      if (e.title && !p.title) p.title = normTitle(e.title);
+      if (e.rating && !p.rating) p.rating = num(e.rating);
+      if (e.fideId && !p.fideId) p.fideId = String(e.fideId);
+    });
+
+    P.forEach(p => {
+      p.games.sort((a, b) => a.round - b.round);
+      const done = p.games.filter(g => g.decided);
+      p.lScore = done.reduce((s, g) => s + g.points, 0);
+      p.lPlayed = done.length;
+      p.w = done.filter(g => g.points === 1).length;
+      p.d = done.filter(g => g.points === 0.5).length;
+      p.l = done.filter(g => g.points === 0).length;
+      const opp = done.filter(g => g.oppRating > 0);
+      p.avgOpp = opp.length ? opp.reduce((s, g) => s + g.oppRating, 0) / opp.length : 0;
+      p.lPerf = (p.avgOpp && p.lPlayed) ? Math.round(p.avgOpp + dpFor(p.lScore / p.lPlayed)) : 0;
+      const est = ratingDiffEstimate(p.rating, done);
+      p.lDiff = est == null ? null : Math.round(est);
+      const lp = p.lp;
+      p.score = lp && lp.score != null && lp.score !== "" ? num(lp.score) : p.lScore;
+      p.played = lp && lp.played != null && lp.played !== "" ? num(lp.played) : p.lPlayed;
+      p.perf = lp && num(lp.performance) ? num(lp.performance) : p.lPerf;
+      p.diff = lp && lp.ratingDiff != null && lp.ratingDiff !== "" ? num(lp.ratingDiff) : p.lDiff;
+      p.diffEst = !(lp && lp.ratingDiff != null && lp.ratingDiff !== "");
+      p.tiebreaks = lp && Array.isArray(lp.tiebreaks) ? lp.tiebreaks : [];
+      p.livePlaying = p.games.find(g => g.live) || null;
+      const ph = photos && (photos[String(p.fideId || "")] || photos[p.name]);
+      p.photo = pickPhoto(ph);
+      p.photoCredit = ph && typeof ph === "object" ? String(ph.credit || ph.attribution || "") : "";
+    });
+
+    const players = Array.from(P.values());
+    const hasLpRank = players.length && players.every(p => p.lp && num(p.lp.rank) > 0);
+    players.sort((a, b) => hasLpRank ? num(a.lp.rank) - num(b.lp.rank)
+      : (b.score - a.score) || (b.perf - a.perf) || (b.rating - a.rating) || a.name.localeCompare(b.name));
+    players.forEach((p, i) => { p.rank = i + 1; });
+    return { players, byKey: P, rounds: R, games: allGames, liveCount: allGames.filter(g => g.live).length };
+  }
+
+  function pickPhoto(ph) {
+    if (!ph) return "";
+    if (typeof ph === "string") return /^https?:\/\//.test(ph) ? ph : "";
+    if (typeof ph === "object") {
+      for (const k of ["medium", "small", "thumb", "large", "url", "path"]) {
+        if (typeof ph[k] === "string" && /^https?:\/\//i.test(ph[k])) return ph[k];
+      }
+    }
+    return "";
+  }
+
+  // ------------------------------------------------------------------- state
+  const S = {
+    open: false, tour: null, lastTour: null, tourJson: null,
+    rounds: new Map(),           // roundId -> { games, photos, jsonAt, pgnAt, final }
+    lp: null, lpBase: "", lpFailUntil: 0,
+    detail: new Map(),           // playerKey -> { at, data, failUntil }
+    model: null, tab: "standings", matrix: "round", roundNo: 0, view: null,
+    busy: false, loaded: false, error: "", updatedAt: 0, gen: 0, timer: 0, lastHtml: "",
+    controller: null, returnFocus: null
+  };
+
+  // --------------------------------------------------------------------- API
+  const token = () => { try { return (localStorage.getItem(TOKEN_KEY) || "").trim(); } catch (_) { return ""; } };
+  async function request(url, accept, signal) {
+    const auth = token();
+    const ctrl = new AbortController();
+    const onAbort = () => { try { ctrl.abort(); } catch (_) {} };
+    if (signal) { if (signal.aborted) onAbort(); else signal.addEventListener("abort", onAbort, { once: true }); }
+    const timer = setTimeout(onAbort, 25000);
+    const run = inc => {
+      const headers = { Accept: accept };
+      if (inc && auth) headers.Authorization = "Bearer " + auth;
+      return fetch(url, { method: "GET", mode: "cors", credentials: "omit", cache: "no-store", headers, signal: ctrl.signal });
+    };
+    try {
+      let res = await run(!!auth);
+      if (auth && (res.status === 401 || res.status === 403)) res = await run(false);
+      const body = await res.text();
+      if (!res.ok) { const e = new Error("HTTP " + res.status); e.status = res.status; throw e; }
+      return body;
+    } finally { clearTimeout(timer); if (signal) signal.removeEventListener("abort", onAbort); }
+  }
+  const getJson = async (url, signal) => {
+    const body = await request(url, "application/json", signal);
+    try { return JSON.parse(body); } catch (_) { throw new Error("Invalid response from Lichess"); }
+  };
+
+  // ------------------------------------------------------- tournament lookup
+  function currentTitleText() {
+    const el = document.querySelector(PANEL_SEL + " .obg-selected-title");
+    return el ? (el.textContent || "").trim() : "";
+  }
+  async function resolveTour(signal) {
+    const name = currentTitleText();
+    if (S.lastTour && (!name || normName(S.lastTour.name) === normName(name))) return S.lastTour;
+    if (!name) throw new Error("Open a tournament first.");
+    const j = await getJson(LICHESS + "/api/broadcast/search?q=" + enc(name.slice(0, 100)), signal);
+    const items = Array.isArray(j) ? j : (j.items || j.broadcasts || j.tours || j.currentPageResults || []);
+    const flat = items.map(i => (i && i.tour) || i).filter(t => t && t.id);
+    const hit = flat.find(t => normName(t.name) === normName(name)) || flat[0];
+    if (!hit) throw new Error("Could not identify this tournament on Lichess.");
+    return { id: String(hit.id), name: String(hit.name || name) };
+  }
+
+  // ------------------------------------------------------------ data refresh
+  async function loadRound(r, force, signal) {
+    const cur = S.rounds.get(r.id) || { games: [], photos: {}, jsonAt: 0, pgnAt: 0, final: false };
+    if (!cur.photos) cur.photos = {};
+    S.rounds.set(r.id, cur);
+    const started = r.ongoing || r.finished;
+    const now = Date.now();
+    if (cur.final && !force) return;
+    if (!r.ongoing && !force && cur.pgnAt && now - cur.pgnAt < UPCOMING_MS) return;
+    if (started) {
+      try {
+        const pgn = await request(LICHESS + "/api/broadcast/round/" + enc(r.id) + ".pgn", "application/x-chess-pgn", signal);
+        const parsed = parsePgn(pgn);
+        if (parsed.length) cur.games = parsed;
+        cur.pgnAt = now;
+      } catch (e) { if (e.name === "AbortError") throw e; if (!cur.games.length) cur.err = e; }
+    }
+    try {
+      const url = r.url && /\/broadcast\//.test(r.url)
+        ? new URL(r.url, LICHESS).toString().replace("lichess.org/broadcast/", "lichess.org/api/broadcast/")
+        : LICHESS + "/api/broadcast/-/-/" + enc(r.id);
+      const json = await getJson(url, signal);
+      if (json && json.photos && typeof json.photos === "object") cur.photos = json.photos;
+      if (!cur.games.length && Array.isArray(json.games)) {
+        // no PGN yet (round just starting): build pairings from the round JSON
+        cur.games = json.games.map((g, i) => {
+          const [jw, jb] = jsonPlayers(g);
+          const nm = String(g.name || "").split(/\s+(?:vs\.?|[-–—])\s+/i);
+          const mk = (p, fb) => ({ name: (p && p.name) || fb || "Unknown", title: normTitle(p && p.title), rating: num(p && p.rating), fideId: String((p && p.fideId) || ""), fed: String((p && p.fed) || "") });
+          const explicitBoard = num(g.boardNo || g.boardNumber || g.board_number || g.board || g.table);
+          return { id: String(g.id || ("j" + i)), boardNo: explicitBoard > 0 ? explicitBoard : i + 1, white: mk(jw, nm[0]), black: mk(jb, nm[1]), result: normRes(g.status) };
+        });
+      } else {
+        enrichFromJson(cur.games, json);
+      }
+      cur.jsonAt = now;
+    } catch (e) { if (e.name === "AbortError") throw e; }
+    cur.pgnAt = cur.pgnAt || now;
+    cur.final = !!r.finished && cur.games.length > 0 && cur.games.every(g => g.result !== "*");
+  }
+
+  async function loadPlayersList(signal) {
+    if (S.lpFailUntil > Date.now()) return;
+    const bases = S.lpBase ? [S.lpBase] : ["/broadcast/{id}/players", "/api/broadcast/{id}/players"];
+    for (const base of bases) {
+      try {
+        const j = await getJson(LICHESS + base.replace("{id}", enc(S.tour.id)), signal);
+        const arr = Array.isArray(j) ? j : (Array.isArray(j && j.players) ? j.players : null);
+        if (arr) { S.lp = arr; S.lpBase = base; S.lpFailUntil = 0; return; }
+      } catch (e) { if (e.name === "AbortError") throw e; }
+    }
+    S.lpFailUntil = Date.now() + RETRY_MS;
+  }
+
+  async function loadDetail(key, force, signal) {
+    const p = S.model && S.model.byKey.get(key);
+    if (!p || !S.lpBase) return;
+    const cur = S.detail.get(key) || { at: 0, data: null, failUntil: 0 };
+    S.detail.set(key, cur);
+    if (cur.failUntil > Date.now()) return;
+    if (!force && cur.at && Date.now() - cur.at < POLL_MS - 2000) return;
+    const pid = p.fideId || p.name;
+    try {
+      const j = await getJson(LICHESS + S.lpBase.replace("{id}", enc(S.tour.id)) + "/" + enc(pid), signal);
+      cur.data = j && typeof j === "object" ? j : null;
+      cur.at = Date.now();
+    } catch (e) { if (e.name === "AbortError") throw e; cur.failUntil = Date.now() + RETRY_MS; }
+  }
+
+  async function refresh(force) {
+    if (!S.open || !S.tour) return;
+    if (S.busy) return;
+    S.busy = true;
+    const gen = S.gen;
+    const signal = S.controller && S.controller.signal;
+    try {
+      S.tourJson = await getJson(LICHESS + "/api/broadcast/" + enc(S.tour.id), signal);
+      if (gen !== S.gen) return;
+      const rounds = Array.isArray(S.tourJson.rounds) ? S.tourJson.rounds : [];
+      const queue = rounds.slice();
+      const worker = async () => { while (queue.length) { const r = queue.shift(); await loadRound(r, force, signal); } };
+      await Promise.all([worker(), worker(), worker(), worker(), loadPlayersList(signal)]);
+      if (gen !== S.gen) return;
+      const allPhotos = Object.assign({}, S.tourJson.photos || {});
+      S.rounds.forEach(roundData => {
+        if (roundData && roundData.photos) Object.assign(allPhotos, roundData.photos);
+      });
+      S.model = buildModel(rounds.map(r => ({ id: r.id, name: r.name, ongoing: !!r.ongoing, finished: !!r.finished, games: (S.rounds.get(r.id) || {}).games || [] })),
+        S.lp, allPhotos);
+      if (!S.roundNo) S.roundNo = defaultRound();
+      if (S.view && S.view.type === "player") await loadDetail(S.view.key, force, signal);
+      if (gen !== S.gen) return;
+      S.loaded = true; S.error = ""; S.updatedAt = Date.now();
+    } catch (e) {
+      if (e.name === "AbortError" || gen !== S.gen) return;
+      S.error = e.status === 401 || e.status === 403
+        ? "Lichess denied this request. A token with study:read may be needed (Study → Database)."
+        : (e.message || "Could not load the tournament overview.");
+    } finally {
+      if (gen === S.gen) { S.busy = false; render(); }
+    }
+  }
+
+  function defaultRound() {
+    const m = S.model;
+    if (!m || !m.rounds.length) return 0;
+    const on = m.rounds.find(r => r.ongoing);
+    if (on) return on.number;
+    const withGames = m.rounds.filter(r => r.games.length);
+    return withGames.length ? withGames[withGames.length - 1].number : 1;
+  }
+
+  // ------------------------------------------------------------------ render
+  const fmtPts = n => { if (n == null) return "–"; const f = Math.floor(n); return (n % 1 ? (f ? f : "") + "½" : String(f)); };
+  const sign = n => n == null ? "–" : (n > 0 ? "+" + n : n < 0 ? "−" + Math.abs(n) : "0");
+  const dcls = n => n == null ? "ovw-flat" : n > 0 ? "ovw-up" : n < 0 ? "ovw-down" : "ovw-flat";
+  const initials = name => String(name || "?").split(/[\s,]+/).filter(Boolean).slice(0, 2).map(w => w[0].toUpperCase()).join("") || "?";
+  function avatar(p, size) {
+    const credit = p.photoCredit ? ' title="Photo: ' + esc(p.photoCredit) + '"' : "";
+    return '<span class="ovw-avatar-wrap"><span class="ovw-av ovw-av-' + (size || "s") + '"' + credit + '><span class="ovw-av-i">' + esc(initials(p.name)) + "</span>" +
+      (p.photo ? '<img class="ovw-photo" src="' + esc(p.photo) + '" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer">' : "") + "</span>" +
+      (p.photoCredit ? '<span class="ovw-photo-credit" title="Photo credit: ' + esc(p.photoCredit) + '">ⓘ</span>' : "") + "</span>";
+  }
+  const titleChip = p => p.title ? '<span class="ovw-title ovw-t-' + esc(p.title.toLowerCase()) + '">' + esc(p.title) + "</span>" : "";
+  const fedChip = p => p.fed ? '<span class="ovw-fed">' + esc(p.fed) + "</span>" : "";
+  const nameBtn = (p, cls) => '<button type="button" class="ovw-name ' + (cls || "") + '" data-ovw-p="' + esc(p.key) + '">' + titleChip(p) + "<span>" + esc(p.name) + "</span></button>";
+  const chipRes = g => g.live ? '<span class="ovw-chip ovw-c-live" title="Live">●</span>'
+    : !g.decided ? '<span class="ovw-chip ovw-c-none">–</span>'
+    : g.points === 1 ? '<span class="ovw-chip ovw-c-w">1</span>'
+    : g.points === 0.5 ? '<span class="ovw-chip ovw-c-d">½</span>'
+    : '<span class="ovw-chip ovw-c-l">0</span>';
+  const medal = r => r === 1 ? "ovw-r1" : r === 2 ? "ovw-r2" : r === 3 ? "ovw-r3" : "";
+  const colorDot = c => '<i class="ovw-cd ' + (c === "w" ? "ovw-cd-w" : "ovw-cd-b") + '" title="' + (c === "w" ? "White" : "Black") + '"></i>';
+  const boardText = g => "Board " + (num(g.boardNo) > 0 ? g.boardNo : "?");
+  const watchLabel = g => g.live ? "▶ Watch Live" : "▶ Watch Game";
+  const watchButton = (g, compact) => '<button type="button" class="ovw-watch' + (compact ? ' ovw-watch-sm' : '') + '" data-ovw-watch="' + esc(g.watchKey || g.id) + '" title="' + esc(watchLabel(g) + " · " + boardText(g)) + '">' + (compact ? (g.live ? "▶ Live" : "▶ Watch") : watchLabel(g)) + '</button>';
+
+  function renderStandings(m) {
+    const rows = m.players.map(p => {
+      const strip = p.games.map(g => '<button type="button" class="ovw-board-result ' + (g.live ? "ovw-s-live" : !g.decided ? "ovw-s-none" : g.points === 1 ? "ovw-s-w" : g.points === 0.5 ? "ovw-s-d" : "ovw-s-l") + '" data-ovw-watch="' + esc(g.watchKey || g.gameId) + '" title="Round ' + g.round + ' · ' + boardText(g) + ' · ' + watchLabel(g) + '">B' + g.boardNo + '</button>').join("");
+      return '<tr><td class="ovw-rk ' + medal(p.rank) + '">' + p.rank + '</td><td class="ovw-pl">' + avatar(p) + nameBtn(p) + fedChip(p) + (p.livePlaying ? '<span class="ovw-livepill">LIVE</span>' : "") + "</td>" +
+        '<td class="ovw-n">' + (p.rating || "–") + '</td><td class="ovw-n ' + dcls(p.diff) + '" title="' + (p.diffEst ? "Estimated rating change" : "Rating change") + '">' + sign(p.diff) + (p.diff != null && p.diffEst ? '<sup>e</sup>' : "") + "</td>" +
+        '<td class="ovw-n ovw-perf">' + (p.perf || "–") + '</td><td class="ovw-n ovw-sc">' + fmtPts(p.score) + '</td><td class="ovw-n">' + p.played + '</td><td class="ovw-strip">' + strip + "</td></tr>";
+    }).join("");
+    return '<div class="ovw-tablewrap"><table class="ovw-table"><thead><tr><th>#</th><th>Player</th><th class="ovw-n">Elo</th><th class="ovw-n">+/−</th><th class="ovw-n">Perf</th><th class="ovw-n">Score</th><th class="ovw-n">Games</th><th>Results</th></tr></thead><tbody>' + rows + "</tbody></table></div>";
+  }
+
+  function renderPlayers(m) {
+    const list = m.players.slice().sort((a, b) => b.rating - a.rating || a.name.localeCompare(b.name));
+    return '<div class="ovw-cards">' + list.map(p => '<div class="ovw-pcardrow"><button type="button" class="ovw-pcard" data-ovw-p="' + esc(p.key) + '">' + avatar(p, "m") +
+      '<span class="ovw-pc-main"><span class="ovw-pc-name">' + titleChip(p) + esc(p.name) + '</span><span class="ovw-pc-sub">' + fedChip(p) + '<span>Elo ' + (p.rating || "–") + '</span><span class="ovw-pc-rank">#' + p.rank + "</span></span></span>" +
+      '<span class="ovw-pc-stat"><b>' + fmtPts(p.score) + "</b>/" + p.played + (p.livePlaying ? '<span class="ovw-livepill">LIVE</span>' : "") + "</span></button>" +
+      (p.livePlaying ? watchButton(S.model.games.find(g => String(g.watchKey) === String(p.livePlaying.watchKey)) || { id: p.livePlaying.gameId, watchKey: p.livePlaying.watchKey, live: true, boardNo: p.livePlaying.boardNo }, false) : "") + '</div>').join("") + "</div>";
+  }
+
+  function renderCross(m) {
+    const modes = '<div class="ovw-seg"><button type="button" data-ovw-mode="round" class="' + (S.matrix === "round" ? "on" : "") + '">By round</button><button type="button" data-ovw-mode="matrix" class="' + (S.matrix === "matrix" ? "on" : "") + '">Player vs player</button></div>';
+    if (S.matrix === "matrix") {
+      if (m.players.length > 24) return modes + '<div class="ovw-empty">The player matrix is available for up to 24 players. Use “By round” for this tournament.</div>';
+      const head = m.players.map(p => '<th class="ovw-mx-head" title="' + esc(p.name) + '"><span>' + avatar(p, "s") + '</span><b>#' + p.rank + '</b></th>').join("");
+      const rows = m.players.map(p => {
+        const cells = m.players.map(q => {
+          if (p === q) return '<td class="ovw-x"></td>';
+          const gs = p.games.filter(g => g.opp === q.key);
+          return '<td>' + gs.map(g => '<button type="button" class="ovw-mx-watch" data-ovw-watch="' + esc(g.watchKey || g.gameId) + '" title="Round ' + g.round + ' · ' + boardText(g) + ' · ' + watchLabel(g) + '"><span class="ovw-mx-board">▶B' + g.boardNo + '</span><span class="ovw-mx-result">' + colorDot(g.color) + chipRes(g) + '</span></button>').join("") + '</td>';
+        }).join("");
+        return '<tr><th class="ovw-xl"><span class="ovw-rk ' + medal(p.rank) + '">' + p.rank + '</span>' + avatar(p, "s") + nameBtn(p) + '</th>' + cells + '<td class="ovw-n ovw-sc">' + fmtPts(p.score) + '</td></tr>';
+      }).join("");
+      return modes + '<div class="ovw-tablewrap"><table class="ovw-table ovw-cross"><thead><tr><th></th>' + head + '<th class="ovw-n">Pts</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+    }
+    const maxR = m.rounds.length;
+    const head = m.rounds.map(r => '<th>' + r.number + (r.ongoing ? '<span class="ovw-dotlive"></span>' : '') + '</th>').join("");
+    const rows = m.players.map(p => {
+      const cells = [];
+      for (let r = 1; r <= maxR; r++) {
+        const g = p.games.find(x => x.round === r);
+        if (!g) { cells.push('<td class="ovw-none">·</td>'); continue; }
+        const o = m.byKey.get(g.opp);
+        cells.push('<td><div class="ovw-round-cell">' +
+          (o ? '<div class="ovw-round-opponent">' + avatar(o, "s") + nameBtn(o, "ovw-name-sm") + '</div>' : '') +
+          '<div class="ovw-round-cell-foot"><span class="ovw-board-mini">B' + g.boardNo + '</span>' + chipRes(g) + watchButton(g, true) + '</div></div></td>');
+      }
+      return '<tr><td class="ovw-rk ' + medal(p.rank) + '">' + p.rank + '</td><td class="ovw-pl">' + avatar(p, "s") + nameBtn(p) + '</td><td class="ovw-n">' + (p.rating || '') + '</td>' + cells.join('') + '<td class="ovw-n ovw-sc">' + fmtPts(p.score) + '</td></tr>';
+    }).join("");
+    return modes + '<div class="ovw-tablewrap"><table class="ovw-table ovw-cross"><thead><tr><th>#</th><th>Player</th><th class="ovw-n">Elo</th>' + head + '<th class="ovw-n">Pts</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+  }
+
+  function renderRounds(m) {
+    if (!m.rounds.length) return '<div class="ovw-empty">No rounds yet.</div>';
+    const chips = '<div class="ovw-chips">' + m.rounds.map(r => '<button type="button" data-ovw-round="' + r.number + '" class="' + (r.number === S.roundNo ? "on" : "") + '">' + esc(r.name) + (r.ongoing ? '<span class="ovw-dotlive"></span>' : '') + '</button>').join("") + '</div>';
+    const r = m.rounds.find(x => x.number === S.roundNo) || m.rounds[0];
+    if (!r.games.length) return chips + '<div class="ovw-empty">No games published for this round yet.</div>';
+    const rows = r.games.map(g => {
+      const w = m.byKey.get(g.white), b = m.byKey.get(g.black);
+      const res = g.live ? '<span class="ovw-livepill">LIVE</span>' : g.result === "1-0" ? "1 – 0" : g.result === "0-1" ? "0 – 1" : g.result === "1/2-1/2" ? "½ – ½" : "*";
+      return '<div class="ovw-game"><span class="ovw-bd">B' + g.boardNo + '</span>' +
+        '<span class="ovw-gp ovw-gw">' + (w ? avatar(w, "s") + nameBtn(w) : "") + '<em>' + (g.whiteRating || "") + '</em></span>' +
+        '<span class="ovw-gres ' + (g.live ? "ovw-gl" : "") + '">' + res + '</span>' +
+        '<span class="ovw-gp ovw-gb">' + (b ? avatar(b, "s") + nameBtn(b) : "") + '<em>' + (g.blackRating || "") + '</em></span>' +
+        watchButton(g, false) + '</div>';
+    }).join("");
+    return chips + '<div class="ovw-games">' + rows + '</div>';
+  }
+
+  function spark(p) {
+    const done = p.games.filter(g => g.decided);
+    if (!done.length) return "";
+    const W = 720, H = 86, padX = 18, padY = 12;
+    const pts = []; let cum = 0;
+    done.forEach(g => { cum += g.points; pts.push(cum); });
+    const maxY = Math.max(done.length, 1);
+    const x = i => padX + (done.length === 1 ? (W - 2 * padX) / 2 : i * (W - 2 * padX) / (done.length - 1));
+    const y = v => H - padY - (v / maxY) * (H - 2 * padY);
+    const path = pts.map((v, i) => (i ? "L" : "M") + x(i).toFixed(1) + " " + y(v).toFixed(1)).join(" ");
+    const dots = done.map((g, i) => '<circle cx="' + x(i).toFixed(1) + '" cy="' + y(pts[i]).toFixed(1) + '" r="4" class="ovw-dot-' + (g.points === 1 ? "w" : g.points === 0.5 ? "d" : "l") + '"><title>R' + g.round + "</title></circle>").join("");
+    return '<svg class="ovw-spark" viewBox="0 0 ' + W + " " + H + '" preserveAspectRatio="xMidYMid meet" aria-label="Score progression"><path d="' + path + '" class="ovw-sp-line"/>' + dots + "</svg>";
+  }
+
+  function renderPlayer(m, key) {
+    const p = m.byKey.get(key);
+    if (!p) return '<div class="ovw-empty">Player not found.</div>';
+    const det = (S.detail.get(key) || {}).data || null;
+    const fide = det && det.fide && typeof det.fide === "object" ? det.fide : null;
+    const ratings = fide && fide.ratings ? fide.ratings : {};
+    const byGameDiff = new Map();
+    if (det && Array.isArray(det.games)) det.games.forEach(g => { if (g && g.id != null && g.ratingDiff != null) byGameDiff.set(String(g.id), num(g.ratingDiff)); });
+    const live = p.rating && p.diff != null ? p.rating + p.diff : 0;
+    const tile = (label, value, cls, sub) => '<div class="ovw-tile ' + (cls || "") + '"><span>' + label + "</span><b>" + value + "</b>" + (sub ? "<small>" + sub + "</small>" : "") + "</div>";
+    const wdl = p.lPlayed ? '<div class="ovw-wdl" title="' + p.w + " W · " + p.d + " D · " + p.l + ' L"><i class="w" style="flex:' + p.w + '"></i><i class="d" style="flex:' + p.d + '"></i><i class="l" style="flex:' + p.l + '"></i></div>' : "";
+    const age = fide && num(fide.year) > 1900 ? (new Date().getFullYear() - num(fide.year)) : 0;
+    const rows = p.games.slice().sort((a, b) => b.round - a.round).map(g => {
+      const o = m.byKey.get(g.opp);
+      const d = byGameDiff.has(String(g.gameId)) ? byGameDiff.get(String(g.gameId)) : null;
+      return '<tr class="' + (g.live ? "ovw-live-row" : "") + '"><td class="ovw-n">' + g.round + "</td><td class=\"ovw-n\"><span class=\"ovw-board-mini\">B" + g.boardNo + "</span></td><td>" + colorDot(g.color) + "</td>" +
+        '<td class="ovw-pl">' + (o ? avatar(o) + nameBtn(o) + fedChip(o) : "") + '</td><td class="ovw-n">' + (g.oppRating || "–") + "</td><td>" + chipRes(g) + '</td><td class="ovw-n ' + dcls(d) + '">' + (d == null ? "" : sign(d)) + "</td><td>" + watchButton({ id: g.gameId, watchKey: g.watchKey, live: g.live, boardNo: g.boardNo }, true) + "</td></tr>";
+    }).join("");
+    const tb = p.tiebreaks.length ? '<div class="ovw-tbs">' + p.tiebreaks.map(t => "<span><em>" + esc(t.extendedCode || t.code || t.description || "TB") + "</em><b>" + esc(t.points != null ? t.points : "") + "</b></span>").join("") + "</div>" : "";
+    return '<div class="ovw-pv"><button type="button" class="ovw-backbtn" data-ovw-back="1">← ' + esc(tabLabel(S.tab)) + "</button>" +
+      '<div class="ovw-hero">' + avatar(p, "l") + '<div class="ovw-hero-main"><div class="ovw-hero-name">' + titleChip(p) + esc(p.name) + "</div><div class=\"ovw-hero-sub\">" +
+      fedChip(p) + (p.fideId ? "<span>FIDE ID " + esc(p.fideId) + "</span>" : "") + (age ? "<span>Age " + age + "</span>" : "") + '<span class="ovw-rankpill">Rank ' + p.rank + " of " + m.players.length + "</span>" +
+      (p.livePlaying ? '<span class="ovw-livepill">PLAYING NOW</span>' : "") + "</div></div></div>" +
+      '<div class="ovw-tiles">' + tile("Rating", p.rating || "–", "") + tile("Live rating", live || "–", p.diff == null ? "" : dcls(p.diff), p.diff == null ? "" : (sign(p.diff) + (p.diffEst ? " est." : ""))) +
+      tile("Score", fmtPts(p.score) + " / " + p.played, "ovw-gold") + tile("Performance", p.perf || "–", "ovw-gold") + tile("Avg opponent", p.avgOpp ? Math.round(p.avgOpp) : "–", "") +
+      tile("Rating change", sign(p.diff), dcls(p.diff), p.diffEst ? "estimated" : "") + "</div>" +
+      (fide && (ratings.standard || ratings.rapid || ratings.blitz) ? '<div class="ovw-tiles ovw-tiles3">' + tile("Standard", ratings.standard || "–", "") + tile("Rapid", ratings.rapid || "–", "") + tile("Blitz", ratings.blitz || "–", "") + "</div>" : "") +
+      '<div class="ovw-rowflex"><div class="ovw-box"><h4>Score progression</h4>' + (spark(p) || '<div class="ovw-muted">No finished games yet.</div>') + wdl + '<div class="ovw-legend"><span><i class="w"></i>' + p.w + ' wins</span><span><i class="d"></i>' + p.d + ' draws</span><span><i class="l"></i>' + p.l + " losses</span></div></div>" +
+      (tb ? '<div class="ovw-box"><h4>Tiebreaks</h4>' + tb + "</div>" : "") + "</div>" +
+      '<h4 class="ovw-h">Games in this tournament</h4><div class="ovw-tablewrap"><table class="ovw-table"><thead><tr><th class="ovw-n">Rd</th><th>Board</th><th></th><th>Opponent</th><th class="ovw-n">Elo</th><th>Result</th><th class="ovw-n">+/−</th><th>Watch</th></tr></thead><tbody>' + (rows || '<tr><td colspan="8" class="ovw-empty">No games yet.</td></tr>') + "</tbody></table></div></div>";
+  }
+  const tabLabel = t => ({ standings: "Standings", players: "Players", cross: "Cross table", rounds: "Rounds" }[t] || "Back");
+
+  function headHtml() {
+    const t = S.tourJson && S.tourJson.tour ? S.tourJson.tour : {};
+    const name = (S.tour && S.tour.name) || t.name || currentTitleText() || "Tournament";
+    const m = S.model;
+    const live = m && m.liveCount ? '<span class="ovw-livepill">' + m.liveCount + " LIVE</span>" : "";
+    const info = [t.info && t.info.location, t.info && t.info.format, t.info && t.info.tc].filter(Boolean).join(" · ");
+    return '<div class="ovw-head"><div class="ovw-head-main"><div class="ovw-title-t">' + esc(name) + live + '</div><div class="ovw-sub">' + esc(info) +
+      (m ? (info ? " · " : "") + m.players.length + " players · " + m.rounds.length + " rounds" : "") + "</div></div>" +
+      '<div class="ovw-head-r"><span class="ovw-upd">' + (S.busy ? '<span class="ovw-spin"></span>Updating…' : S.updatedAt ? "Updated " + new Date(S.updatedAt).toLocaleTimeString() : "") + "</span>" +
+      '<button type="button" class="ovw-ico" data-ovw-refresh="1" title="Refresh" aria-label="Refresh">↻</button><button type="button" class="ovw-ico" data-ovw-close="1" title="Close" aria-label="Close">✕</button></div></div>';
+  }
+
+  function render() {
+    const root = document.getElementById("ovw-root");
+    if (!root || !S.open) return;
+    const m = S.model;
+    let body;
+    if (!m) {
+      body = S.error ? '<div class="ovw-empty ovw-err">' + esc(S.error) + '<br><button type="button" class="ovw-retry" data-ovw-refresh="1">Try again</button></div>'
+        : '<div class="ovw-empty"><span class="ovw-spin"></span>Loading tournament overview…</div>';
+    } else if (S.view && S.view.type === "player") {
+      body = renderPlayer(m, S.view.key);
+    } else {
+      const tabs = ["standings", "players", "cross", "rounds"].map(t => '<button type="button" data-ovw-tab="' + t + '" class="' + (S.tab === t ? "on" : "") + '">' + tabLabel(t) + "</button>").join("");
+      const inner = !m.players.length ? '<div class="ovw-empty">No players or games have been published yet.</div>'
+        : S.tab === "players" ? renderPlayers(m) : S.tab === "cross" ? renderCross(m) : S.tab === "rounds" ? renderRounds(m) : renderStandings(m);
+      body = '<div class="ovw-tabs">' + tabs + "</div>" + (S.error ? '<div class="ovw-warn">' + esc(S.error) + " Showing the last data received.</div>" : "") + inner +
+        '<div class="ovw-foot">Standings are calculated from broadcast games and may differ from official results.' + (S.lp ? "" : " Rating change (e) is estimated.") + "</div>";
+    }
+    const html = headHtml() + '<div class="ovw-body" id="ovw-body">' + body + "</div>";
+    if (html === S.lastHtml) return;
+    const win = root.querySelector(".ovw-window");
+    const old = win.querySelector("#ovw-body");
+    const top = old ? old.scrollTop : 0;
+    S.lastHtml = html;
+    win.innerHTML = html;
+    const nb = win.querySelector("#ovw-body");
+    if (nb) nb.scrollTop = top;
+  }
+
+  // -------------------------------------------------------------------- shell
+  function ensureStyle() {
+    if (document.getElementById("ovw-style")) return;
+    const st = document.createElement("style");
+    st.id = "ovw-style";
+    st.textContent = CSS;
+    document.head.appendChild(st);
+  }
+  function ensureRoot() {
+    let root = document.getElementById("ovw-root");
+    if (root) return root;
+    root = document.createElement("div");
+    root.id = "ovw-root";
+    root.className = "ovw-backdrop";
+    root.hidden = true;
+    root.innerHTML = '<div class="ovw-window" role="dialog" aria-modal="true" aria-label="Tournament overview" tabindex="-1"></div>';
+    document.body.appendChild(root);
+    root.addEventListener("mousedown", e => { if (e.target === root) close(); });
+    root.addEventListener("click", onClick);
+    root.addEventListener("error", e => { const t = e.target; if (t && t.classList && t.classList.contains("ovw-photo")) t.remove(); }, true);
+    return root;
+  }
+
+  function onClick(e) {
+    const t = e.target.closest && e.target.closest("[data-ovw-watch],[data-ovw-p],[data-ovw-tab],[data-ovw-round],[data-ovw-mode],[data-ovw-back],[data-ovw-close],[data-ovw-refresh]");
+    if (!t) return;
+    e.preventDefault();
+    if (t.dataset.ovwWatch) { handleWatchClick(t.dataset.ovwWatch); return; }
+    if (t.dataset.ovwClose) return close();
+    if (t.dataset.ovwRefresh) { S.error = ""; refresh(true); render(); return; }
+    if (t.dataset.ovwP) { S.view = { type: "player", key: t.dataset.ovwP }; S.lastHtml = ""; render(); loadDetailNow(); const b = document.getElementById("ovw-body"); if (b) b.scrollTop = 0; return; }
+    if (t.dataset.ovwBack) { S.view = null; S.lastHtml = ""; render(); return; }
+    if (t.dataset.ovwTab) { S.tab = t.dataset.ovwTab; S.lastHtml = ""; render(); return; }
+    if (t.dataset.ovwRound) { S.roundNo = num(t.dataset.ovwRound); render(); return; }
+    if (t.dataset.ovwMode) { S.matrix = t.dataset.ovwMode; render(); }
+  }
+  async function handleWatchClick(gameId) {
+    const m = S.model;
+    const g = m && m.games.find(game => String(game.watchKey || game.id) === String(gameId)) || (m && m.games.find(game => String(game.id) === String(gameId)));
+    if (!g) { alert("This broadcast game is not available in the current data."); return; }
+    const w = m.byKey.get(g.white), b = m.byKey.get(g.black);
+    const round = m.rounds.find(r => r.number === g.round);
+    if (!w || !b || !round) { alert("Player or round information is incomplete for this game."); return; }
+    const payload = {
+      game: {
+        id: g.id, white: w.name, black: b.name,
+        whiteTitle: w.title, blackTitle: b.title,
+        whiteRating: g.whiteRating || w.rating, blackRating: g.blackRating || b.rating,
+        result: g.live ? "*" : g.result, boardNo: g.boardNo,
+        raw: { roundId: g.roundId }
+      },
+      round: { id: g.roundId, name: round.name, ongoing: !!g.live, finished: !!round.finished && !g.live }
+    };
+    close();
+    try {
+      if (typeof window.olympusStudyBroadcastWatchGame !== "function") {
+        throw new Error("The Study broadcast watch pipeline is not ready. Reopen Broadcast Games and try again.");
+      }
+      await window.olympusStudyBroadcastWatchGame(payload);
+    } catch (error) {
+      console.warn("Olympus Broadcast Overview: could not open game in Study", error);
+      alert(error && error.message ? error.message : "Could not open this broadcast game in Study.");
+    }
+  }
+
+  async function loadDetailNow() {
+    if (!S.view || S.view.type !== "player") return;
+    const gen = S.gen;
+    try { await loadDetail(S.view.key, true, S.controller && S.controller.signal); } catch (_) { return; }
+    if (gen === S.gen) render();
+  }
+
+  function onKey(e) {
+    if (!S.open) return;
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); return; }
+    // keep Study keyboard shortcuts (arrows etc.) from moving the board underneath
+    e.stopPropagation();
+  }
+
+  async function openOverview() {
+    ensureStyle();
+    const root = ensureRoot();
+    S.returnFocus = document.activeElement;
+    S.gen++;
+    try { S.controller && S.controller.abort(); } catch (_) {}
+    S.controller = new AbortController();
+    S.open = true; S.busy = false; S.error = ""; S.lastHtml = ""; S.view = null;
+    root.hidden = false;
+    document.documentElement.classList.add("ovw-lock");
+    render();
+    const win = root.querySelector(".ovw-window");
+    if (win) win.focus({ preventScroll: true });
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("keyup", onKey, true);
+    const gen = S.gen;
+    try {
+      const tour = await resolveTour(S.controller.signal);
+      if (gen !== S.gen) return;
+      if (!S.tour || S.tour.id !== tour.id) {
+        S.tour = tour; S.tourJson = null; S.model = null; S.rounds = new Map(); S.lp = null; S.lpBase = ""; S.lpFailUntil = 0;
+        S.detail = new Map(); S.tab = "standings"; S.roundNo = 0; S.loaded = false;
+      }
+    } catch (e) {
+      if (e.name === "AbortError" || gen !== S.gen) return;
+      S.error = e.message || "Could not open the overview."; render(); return;
+    }
+    await refresh(false);
+    if (gen !== S.gen) return;
+    clearInterval(S.timer);
+    S.timer = setInterval(() => { if (S.open && !document.hidden) refresh(false); }, POLL_MS);
+  }
+
+  function close() {
+    if (!S.open) return;
+    S.open = false; S.gen++;
+    clearInterval(S.timer); S.timer = 0;
+    try { S.controller && S.controller.abort(); } catch (_) {}
+    window.removeEventListener("keydown", onKey, true);
+    window.removeEventListener("keyup", onKey, true);
+    const root = document.getElementById("ovw-root");
+    if (root) root.hidden = true;
+    document.documentElement.classList.remove("ovw-lock");
+    try { S.returnFocus && S.returnFocus.focus && S.returnFocus.focus({ preventScroll: true }); } catch (_) {}
+  }
+
+  // -------------------------------------------- button + tournament tracking
+  document.addEventListener("click", e => {
+    const card = e.target.closest && e.target.closest(PANEL_SEL + " .obg-tour-card");
+    if (!card || !card.dataset.tourId) return;
+    const title = card.querySelector(".obg-tour-title");
+    S.lastTour = { id: card.dataset.tourId, name: title ? (title.textContent || "").trim() : "" };
+  }, true);
+
+  function injectButton() {
+    try {
+      const head = document.querySelector(PANEL_SEL + " .obg-screen-head");
+      if (!head || head.querySelector(".ovw-open-btn")) return;
+      ensureStyle();
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "ovw-open-btn";
+      btn.textContent = "Overview";
+      btn.title = "Tournament standings, players and results";
+      btn.addEventListener("click", ev => { ev.preventDefault(); ev.stopPropagation(); openOverview(); });
+      head.insertBefore(btn, head.querySelector(".obg-game-count") || null);
+    } catch (_) {}
+  }
+  setInterval(injectButton, 1000);
+
+  window.olympusBroadcastOverview = { open: openOverview, close, _core: { parsePgn, buildModel, dpFor, normRes, enrichFromJson, ratingDiffEstimate, pickPhoto } };
+
+  // --------------------------------------------------------------------- CSS
+  const CSS = `
+html.ovw-lock{overflow:hidden}
+.ovw-open-btn{flex:0 0 auto;min-height:27px;padding:4px 10px;border:1px solid rgba(110,200,255,.5);border-radius:7px;color:#c6ecff;background:linear-gradient(135deg,rgba(55,140,255,.30),rgba(130,80,255,.24));font-size:9px;font-weight:950;letter-spacing:.03em;cursor:pointer;transition:filter .15s,transform .15s}
+.ovw-open-btn:hover{filter:brightness(1.2);transform:translateY(-1px)}
+.ovw-backdrop{position:fixed;inset:0;z-index:100200;display:flex;align-items:center;justify-content:center;padding:2vh 2vw;background:rgba(4,7,18,.74);backdrop-filter:blur(3px);animation:ovwFade .18s ease-out}
+.ovw-backdrop[hidden]{display:none}
+@keyframes ovwFade{from{opacity:0}to{opacity:1}}
+@keyframes ovwPop{from{opacity:0;transform:translateY(10px) scale(.985)}to{opacity:1;transform:none}}
+.ovw-window{width:min(1260px,96vw);height:min(90vh,920px);display:flex;flex-direction:column;overflow:hidden;color:#e7edff;font:13px/1.35 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;border:1px solid rgba(125,165,255,.30);border-radius:16px;background:radial-gradient(1000px 420px at 12% -10%,rgba(60,120,255,.20),transparent 60%),radial-gradient(800px 380px at 100% 0,rgba(150,70,255,.16),transparent 55%),#0c1124;box-shadow:0 30px 90px rgba(0,0,0,.65),0 0 0 1px rgba(255,255,255,.03) inset;animation:ovwPop .22s ease-out;outline:none}
+.ovw-window *{box-sizing:border-box}
+.ovw-head{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:14px 18px;border-bottom:1px solid rgba(125,165,255,.18);background:linear-gradient(180deg,rgba(255,255,255,.04),transparent)}
+.ovw-head-main{min-width:0}
+.ovw-title-t{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:19px;font-weight:900;color:#ffe27a;letter-spacing:.01em}
+.ovw-sub{margin-top:3px;color:#9fb2dc;font-size:12px}
+.ovw-head-r{display:flex;align-items:center;gap:8px;flex:0 0 auto}
+.ovw-upd{display:inline-flex;align-items:center;gap:6px;color:#8fa4d0;font-size:11px}
+.ovw-ico{width:32px;height:32px;border-radius:9px;border:1px solid rgba(125,165,255,.28);background:rgba(255,255,255,.05);color:#dbe6ff;font-size:15px;cursor:pointer}
+.ovw-ico:hover{background:rgba(255,255,255,.12)}
+.ovw-body{flex:1 1 auto;overflow:auto;padding:14px 18px 18px;scrollbar-width:thin;scrollbar-color:#3a4a82 transparent}
+.ovw-tabs,.ovw-chips,.ovw-seg{display:flex;flex-wrap:wrap;gap:7px;margin-bottom:12px}
+.ovw-tabs button,.ovw-chips button,.ovw-seg button{padding:7px 14px;border-radius:999px;border:1px solid rgba(125,165,255,.26);background:rgba(255,255,255,.05);color:#c9d7fb;font-size:12px;font-weight:800;cursor:pointer;transition:background .15s,transform .15s}
+.ovw-tabs button:hover,.ovw-chips button:hover,.ovw-seg button:hover{background:rgba(255,255,255,.12)}
+.ovw-tabs button.on{color:#1b1500;border-color:#ffd24d;background:linear-gradient(135deg,#ffe27a,#ffb83d)}
+.ovw-chips button.on,.ovw-seg button.on{color:#fff;border-color:#74b3ff;background:linear-gradient(135deg,#3b82f6,#7c4dff)}
+.ovw-seg{margin-bottom:10px}
+.ovw-tablewrap{overflow:auto;border:1px solid rgba(125,165,255,.16);border-radius:12px;background:rgba(8,12,28,.55)}
+.ovw-table{width:100%;border-collapse:collapse;font-size:13px}
+.ovw-table th{position:sticky;top:0;z-index:2;padding:9px 10px;text-align:left;font-size:11px;font-weight:800;letter-spacing:.05em;text-transform:uppercase;color:#93a8d8;background:#121a38;border-bottom:1px solid rgba(125,165,255,.2);white-space:nowrap}
+.ovw-table td{padding:7px 10px;border-bottom:1px solid rgba(125,165,255,.08);vertical-align:middle}
+.ovw-table tbody tr:nth-child(even){background:rgba(255,255,255,.025)}
+.ovw-table tbody tr:hover{background:rgba(90,140,255,.10)}
+.ovw-n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.ovw-rk{width:38px;text-align:center;font-weight:900;color:#9fb2dc}
+.ovw-r1{color:#ffd24d}.ovw-r2{color:#dfe6f5}.ovw-r3{color:#e8a066}
+.ovw-pl{display:flex;align-items:center;gap:9px;min-width:230px}
+td.ovw-pl{display:table-cell}
+.ovw-pl>*{vertical-align:middle}
+.ovw-name{display:inline-flex;align-items:center;gap:6px;padding:2px 4px;margin:0;border:0;border-radius:6px;background:none;color:#eaf0ff;font:inherit;font-weight:700;text-align:left;cursor:pointer}
+.ovw-name:hover{background:rgba(120,170,255,.18);color:#fff;text-decoration:underline}
+.ovw-title{display:inline-block;padding:1px 5px;border-radius:5px;font-size:10px;font-weight:900;color:#2b1d00;background:#ffcf56}
+.ovw-t-im,.ovw-t-fm,.ovw-t-cm,.ovw-t-wim,.ovw-t-wfm,.ovw-t-wcm,.ovw-t-nm{background:#63d4ff;color:#00222e}
+.ovw-t-wgm{background:#ffcf56}
+.ovw-fed{display:inline-block;margin-left:6px;padding:1px 6px;border-radius:5px;font-size:10px;font-weight:800;color:#9fe8c1;background:rgba(60,200,140,.14);border:1px solid rgba(60,200,140,.25)}
+.ovw-perf{color:#ffd24d;font-weight:800}.ovw-sc{color:#fff;font-weight:900;font-size:14px}
+.ovw-up{color:#5fe08a}.ovw-down{color:#ff6b6b}.ovw-flat{color:#9fb2dc}
+.ovw-up::before{content:"▲ ";font-size:9px}.ovw-down::before{content:"▼ ";font-size:9px}
+.ovw-tile.ovw-up::before,.ovw-tile.ovw-down::before,.ovw-tiles .ovw-up::before,.ovw-tiles .ovw-down::before{content:none}
+.ovw-table sup{font-size:8px;opacity:.7;margin-left:1px}
+.ovw-av{position:relative;display:inline-flex;flex:0 0 auto;align-items:center;justify-content:center;overflow:hidden;border-radius:9px;background:linear-gradient(145deg,#4a5a8c,#222c52);border:1px solid rgba(255,255,255,.16)}
+.ovw-avatar-wrap{display:inline-flex;align-items:center;gap:2px;vertical-align:middle}.ovw-av[title]{cursor:help}
+.ovw-photo{display:block}
+.ovw-photo-credit{display:inline-block;margin-left:3px;color:#9fb2dc;font-size:9px}
+.ovw-av-s{width:30px;height:30px;font-size:11px}.ovw-av-m{width:46px;height:46px;font-size:15px}.ovw-av-l{width:104px;height:104px;font-size:32px;border-radius:14px}
+.ovw-av-i{font-weight:900;color:#dfe8ff}
+.ovw-photo{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.ovw-sq{display:inline-block;width:12px;height:12px;margin-right:3px;border-radius:3px}
+.ovw-s-w{background:#2fbf71}.ovw-s-d{background:#7f93c9}.ovw-s-l{background:#e5534b}.ovw-s-none{background:#2b355c}.ovw-s-live{background:#ffb02e;animation:ovwBlink 1.1s infinite}
+.ovw-strip{display:flex;align-items:center;gap:3px;white-space:nowrap}
+.ovw-board-result{min-width:25px;height:18px;padding:1px 3px;border:0;border-radius:4px;color:#061428;font-size:8px;font-weight:950;cursor:pointer;line-height:1}
+.ovw-board-result:hover{filter:brightness(1.22);outline:1px solid rgba(255,255,255,.55)}
+.ovw-board-result.ovw-s-w{color:#062b1a}.ovw-board-result.ovw-s-d{color:#08152d}.ovw-board-result.ovw-s-l{color:#fff}.ovw-board-result.ovw-s-none{color:#b9c6e4}.ovw-board-result.ovw-s-live{color:#2b1a00}
+.ovw-strip{white-space:nowrap}
+.ovw-livepill{display:inline-block;margin-left:6px;padding:2px 7px;border-radius:999px;font-size:10px;font-weight:900;letter-spacing:.05em;color:#fff;background:linear-gradient(135deg,#ff4d4d,#c21f1f);animation:ovwBlink 1.4s infinite}
+@keyframes ovwBlink{0%,100%{opacity:1}50%{opacity:.45}}
+.ovw-dotlive{display:inline-block;width:7px;height:7px;margin-left:6px;border-radius:50%;background:#ff5252;animation:ovwBlink 1.1s infinite;vertical-align:middle}
+.ovw-chip{display:inline-flex;align-items:center;justify-content:center;min-width:26px;height:24px;padding:0 6px;border-radius:7px;font-weight:900;font-size:12px;color:#fff}
+.ovw-c-w{background:linear-gradient(135deg,#2fbf71,#1d8f55)}.ovw-c-d{background:linear-gradient(135deg,#7f93c9,#5b6da3)}.ovw-c-l{background:linear-gradient(135deg,#e5534b,#b32f2a)}
+.ovw-c-none{background:#232c52;color:#7f8fb8}.ovw-c-live{background:#ffb02e;color:#2b1d00;animation:ovwBlink 1.1s infinite}
+.ovw-cd{display:inline-block;width:10px;height:10px;margin-right:5px;border-radius:3px;border:1px solid rgba(255,255,255,.5)}
+.ovw-cd-w{background:#f4f6fb}.ovw-cd-b{background:#141824}
+/* Player cards: wider, less crowded columns */
+.ovw-cards{
+  display:grid;
+  grid-template-columns:repeat(auto-fill,minmax(min(100%,360px),1fr));
+  gap:12px;
+}
+
+/* Compact Watch Live button */
+.ovw-pcardrow .ovw-watch{
+  flex:0 0 82px;
+  min-width:82px;
+  padding:5px 4px;
+  font-size:9px;
+  line-height:1.15;
+  white-space:normal;
+  text-align:center;
+}
+.ovw-pcardrow{display:flex;align-items:stretch;gap:6px;min-width:0}
+.ovw-pcard{display:flex;align-items:center;gap:12px;flex:1 1 auto;min-width:0;padding:10px 12px;border:1px solid rgba(125,165,255,.20);border-radius:12px;background:linear-gradient(120deg,rgba(60,90,170,.22),rgba(20,28,60,.6));color:#eaf0ff;text-align:left;cursor:pointer;transition:transform .15s,border-color .15s}
+.ovw-pcard:hover{transform:translateY(-2px);border-color:rgba(255,218,91,.6)}
+.ovw-pc-main{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:3px}
+.ovw-pc-name{font-weight:800;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ovw-pc-name .ovw-title{margin-right:6px}
+.ovw-pc-sub{display:flex;align-items:center;gap:8px;color:#9fb2dc;font-size:11px}
+.ovw-pc-sub .ovw-fed{margin-left:0}
+.ovw-pc-rank{color:#ffd24d;font-weight:800}
+.ovw-pc-stat{font-size:12px;color:#c9d7fb;white-space:nowrap}.ovw-pc-stat b{font-size:17px;color:#fff}
+.ovw-cross th,.ovw-cross td{text-align:center;padding:5px 6px;min-width:45px}
+.ovw-cross th.ovw-xl,.ovw-cross td.ovw-pl{text-align:left}
+.ovw-cross .ovw-pl{min-width:190px}
+.ovw-xl{white-space:nowrap}
+.ovw-xl .ovw-av{vertical-align:middle;margin:0 4px}
+.ovw-mx-head{min-width:46px;text-align:center!important}
+.ovw-mx-head>span{display:flex;justify-content:center;margin-bottom:2px}
+.ovw-mx-head .ovw-av-s{width:24px;height:24px}
+.ovw-mx-head>b{font-size:9px;color:#afc3ec}
+.ovw-round-cell{display:flex;flex-direction:column;align-items:center;gap:3px;min-width:72px}
+.ovw-round-opponent{display:flex;align-items:center;justify-content:center;gap:2px;max-width:100%;overflow:hidden}
+.ovw-round-opponent .ovw-av-s{width:20px;height:20px;border-radius:5px}
+.ovw-name-sm{font-size:9px;max-width:62px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:1px}
+.ovw-round-cell-foot{display:flex;align-items:center;justify-content:center;gap:3px}
+.ovw-board-mini{display:inline-flex;align-items:center;justify-content:center;padding:2px 4px;border:1px solid rgba(111,184,255,.28);border-radius:4px;color:#9bdcff;background:rgba(45,130,210,.12);font-size:9px;font-weight:950;white-space:nowrap}
+.ovw-cell{display:inline-flex;flex-direction:column;align-items:center;gap:3px;padding:3px 5px;border:0;border-radius:8px;background:rgba(255,255,255,.04);color:#c9d7fb;font-size:10px;cursor:pointer}
+.ovw-cell:hover{background:rgba(120,170,255,.22)}
+.ovw-cell-top{display:inline-flex;align-items:center;font-weight:800}
+.ovw-mx{display:inline-flex;align-items:center;gap:3px;margin:0 2px}
+.ovw-mx-watch{display:flex;flex-direction:column;align-items:center;gap:2px;padding:3px;border:0;border-radius:7px;background:rgba(255,255,255,.025);cursor:pointer}
+.ovw-mx-watch:hover{background:rgba(90,140,255,.18)}
+.ovw-mx-board{color:#9bdcff;font-size:8px;font-weight:900}
+.ovw-mx-result{display:flex;align-items:center;gap:2px}
+.ovw-x{background:repeating-linear-gradient(45deg,#101731,#101731 5px,#161f40 5px,#161f40 10px)}
+.ovw-none{color:#4a5784}
+.ovw-games{display:flex;flex-direction:column;gap:7px}
+.ovw-game{display:grid;grid-template-columns:52px minmax(0,1fr) 82px minmax(0,1fr) auto;align-items:center;gap:8px;padding:9px 12px;border:1px solid rgba(125,165,255,.16);border-radius:11px;background:linear-gradient(110deg,rgba(40,60,120,.28),rgba(15,22,48,.7))}
+.ovw-bd{color:#7f93c9;font-weight:800;text-align:center}
+.ovw-gp{display:flex;align-items:center;gap:8px;min-width:0}
+.ovw-gb{justify-content:flex-end;flex-direction:row-reverse}
+.ovw-gp em{font-style:normal;color:#8fa4d0;font-variant-numeric:tabular-nums}
+.ovw-gres{text-align:center;font-weight:900;font-size:15px;color:#fff}
+.ovw-watch{display:inline-flex;align-items:center;justify-content:center;gap:4px;padding:5px 9px;border:1px solid rgba(90,183,255,.35);border-radius:7px;color:#bce8ff;background:linear-gradient(135deg,rgba(45,140,220,.20),rgba(82,90,190,.16));font-size:10px;font-weight:900;white-space:nowrap;cursor:pointer}
+.ovw-watch:hover{background:rgba(45,145,230,.30);border-color:rgba(110,200,255,.58)}
+.ovw-watch-sm{padding:3px 6px;font-size:9px}
+.ovw-pv{display:flex;flex-direction:column;gap:14px}
+.ovw-backbtn{align-self:flex-start;padding:6px 12px;border-radius:999px;border:1px solid rgba(255,219,99,.4);background:rgba(255,215,73,.10);color:#ffe37b;font-weight:800;font-size:12px;cursor:pointer}
+.ovw-hero{display:flex;align-items:center;gap:18px;padding:16px;border:1px solid rgba(125,165,255,.2);border-radius:14px;background:linear-gradient(120deg,rgba(70,110,220,.25),rgba(120,70,220,.18),rgba(15,22,48,.6))}
+.ovw-hero-name{display:flex;align-items:center;gap:10px;font-size:26px;font-weight:900;color:#fff}
+.ovw-hero-sub{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:8px;color:#a9bbe3}
+.ovw-hero-sub .ovw-fed{margin-left:0}
+.ovw-rankpill{padding:2px 9px;border-radius:999px;font-weight:800;font-size:11px;color:#1b1500;background:linear-gradient(135deg,#ffe27a,#ffb83d)}
+.ovw-tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+.ovw-tiles3{grid-template-columns:repeat(3,1fr)}
+.ovw-tile{display:flex;flex-direction:column;gap:3px;padding:12px 14px;border:1px solid rgba(125,165,255,.18);border-radius:12px;background:linear-gradient(145deg,rgba(40,60,120,.32),rgba(14,20,44,.75))}
+.ovw-tile span{font-size:11px;font-weight:800;letter-spacing:.06em;text-transform:uppercase;color:#93a8d8}
+.ovw-tile b{font-size:24px;font-weight:900;color:#fff;font-variant-numeric:tabular-nums}
+.ovw-tile small{font-size:11px;color:#9fb2dc}
+.ovw-tile.ovw-gold b{color:#ffd24d}.ovw-tile.ovw-up b{color:#5fe08a}.ovw-tile.ovw-down b{color:#ff6b6b}
+.ovw-rowflex{display:flex;flex-wrap:wrap;gap:12px}
+.ovw-box{flex:1 1 320px;padding:12px 14px;border:1px solid rgba(125,165,255,.18);border-radius:12px;background:rgba(8,12,28,.55)}
+.ovw-box h4,.ovw-h{margin:0 0 8px;font-size:12px;letter-spacing:.07em;text-transform:uppercase;color:#93a8d8}
+.ovw-h{margin-top:4px}
+.ovw-spark{width:100%;height:90px}
+.ovw-sp-line{fill:none;stroke:#74b3ff;stroke-width:2.5;stroke-linejoin:round;stroke-linecap:round}
+.ovw-dot-w{fill:#2fbf71}.ovw-dot-d{fill:#7f93c9}.ovw-dot-l{fill:#e5534b}
+.ovw-wdl{display:flex;height:9px;margin-top:8px;border-radius:6px;overflow:hidden;background:#1b2447}
+.ovw-wdl i.w,.ovw-legend i.w{background:#2fbf71}.ovw-wdl i.d,.ovw-legend i.d{background:#7f93c9}.ovw-wdl i.l,.ovw-legend i.l{background:#e5534b}
+.ovw-legend{display:flex;gap:14px;margin-top:8px;color:#a9bbe3;font-size:11px}
+.ovw-legend i{display:inline-block;width:9px;height:9px;margin-right:5px;border-radius:2px}
+.ovw-tbs{display:flex;flex-wrap:wrap;gap:8px}
+.ovw-tbs span{display:flex;flex-direction:column;padding:6px 10px;border-radius:9px;background:rgba(255,255,255,.05)}
+.ovw-tbs em{font-style:normal;font-size:10px;color:#93a8d8}.ovw-tbs b{color:#fff}
+.ovw-live-row{background:rgba(255,176,46,.10)!important}
+.ovw-empty{padding:34px 16px;text-align:center;color:#9fb2dc}
+.ovw-err{color:#ff9d9d}
+.ovw-retry{margin-top:12px;padding:7px 16px;border-radius:999px;border:1px solid rgba(255,219,99,.45);background:rgba(255,215,73,.12);color:#ffe37b;font-weight:800;cursor:pointer}
+.ovw-warn{margin-bottom:10px;padding:8px 12px;border-radius:9px;color:#ffd9a0;background:rgba(255,160,40,.12);border:1px solid rgba(255,160,40,.3);font-size:12px}
+.ovw-muted{color:#7f8fb8;font-size:12px}
+.ovw-foot{margin-top:12px;color:#7f8fb8;font-size:11px;text-align:center}
+.ovw-spin{display:inline-block;width:12px;height:12px;margin-right:8px;border:2px solid rgba(255,255,255,.25);border-top-color:#74b3ff;border-radius:50%;animation:ovwSpin .8s linear infinite;vertical-align:middle}
+@keyframes ovwSpin{to{transform:rotate(360deg)}}
+@media (max-width:760px){
+  .ovw-backdrop{padding:0}.ovw-window{width:100vw;height:100vh;border-radius:0}
+  .ovw-title-t{font-size:16px}.ovw-hero{flex-direction:column;align-items:flex-start}.ovw-av-l{width:80px;height:80px}.ovw-hero-name{font-size:21px}
+  .ovw-game{grid-template-columns:38px minmax(0,1fr) 58px minmax(0,1fr);padding:8px}.ovw-game .ovw-watch{grid-column:2 / -1;justify-self:end}.ovw-game .ovw-gp{gap:4px}.ovw-game .ovw-gp .ovw-name{font-size:10px}.ovw-tiles3{grid-template-columns:1fr 1fr 1fr}
+}
+@media(max-width:760px){.ovw-pcardrow{flex-wrap:wrap}.ovw-pcardrow .ovw-watch{margin-left:auto}.ovw-round-cell{min-width:65px}.ovw-cross .ovw-xl{min-width:160px}}
+@media (prefers-reduced-motion:reduce){.ovw-window,.ovw-backdrop,.ovw-livepill,.ovw-dotlive,.ovw-s-live,.ovw-c-live{animation:none}}
+`;
+})();
+
+// ================= END OLYMPUS BROADCAST OVERVIEW =================
 </script>
 </body>
 <img id="academyLogo" src="favicons.png" style="display:none;" />
