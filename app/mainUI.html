@@ -314563,6 +314563,167 @@ if (savedEnabled === null) {
 </script>
 <!-- END OLYMPUS STUDY LIVE BOARD GRID -->
 
+<script id="olympus-study-classroom-live-match-zoom-drag-fix">
+/* ============================================================
+   OLYMPUS — STUDY + LIVE CLASSROOM + LIVE MATCH + MP ZOOM-SAFE PIECE DRAGGING
+   Isolated to #studyBoard, #lpBoard, #chessboard, and #mpBoard.
+   Keeps chessboard.js' temporary body-level drag image visually
+   centered on the pointer at every app/browser zoom level.
+   Does not alter move validation, drop targets, or board state.
+   ============================================================ */
+(function () {
+  "use strict";
+
+  if (window.__olympusStudyClassroomLiveMatchZoomDragFixInstalled) return;
+  window.__olympusStudyClassroomLiveMatchZoomDragFixInstalled = true;
+
+  let activeBoardId = null;
+  let pointerClientX = 0;
+  let pointerClientY = 0;
+  let alignFrame = 0;
+
+  function findVisibleChessboardDragImage() {
+    const candidates = document.querySelectorAll("body > img.piece-417db");
+
+    for (const image of candidates) {
+      if (
+        image.style.display !== "none" &&
+        getComputedStyle(image).display !== "none" &&
+        image.style.position === "absolute"
+      ) {
+        return image;
+      }
+    }
+
+    return null;
+  }
+
+  function alignDragImageToPointer() {
+    if (!activeBoardId) {
+      alignFrame = 0;
+      return;
+    }
+
+    const dragImage = findVisibleChessboardDragImage();
+
+    if (dragImage) {
+      const rect = dragImage.getBoundingClientRect();
+      const inlineWidth = parseFloat(dragImage.style.width);
+      const inlineHeight = parseFloat(dragImage.style.height);
+      const cssLeft = parseFloat(dragImage.style.left);
+      const cssTop = parseFloat(dragImage.style.top);
+
+      // The rendered-to-inline ratio accounts for app CSS zoom,
+      // browser zoom, and any visual scaling on the page.
+      const scaleX =
+        inlineWidth > 0 && rect.width > 0
+          ? rect.width / inlineWidth
+          : 1;
+      const scaleY =
+        inlineHeight > 0 && rect.height > 0
+          ? rect.height / inlineHeight
+          : 1;
+
+      // chessboard.js centers its floating piece on the pointer.
+      const desiredLeft = pointerClientX - rect.width / 2;
+      const desiredTop = pointerClientY - rect.height / 2;
+
+      // Apply only the visual correction. Chessboard.js remains in
+      // charge of the drag lifecycle and the eventual target square.
+      if (Number.isFinite(cssLeft) && scaleX > 0) {
+        const correctedLeft =
+          cssLeft + (desiredLeft - rect.left) / scaleX;
+
+        if (Math.abs(correctedLeft - cssLeft) > 0.05) {
+          dragImage.style.left = correctedLeft + "px";
+        }
+      }
+
+      if (Number.isFinite(cssTop) && scaleY > 0) {
+        const correctedTop =
+          cssTop + (desiredTop - rect.top) / scaleY;
+
+        if (Math.abs(correctedTop - cssTop) > 0.05) {
+          dragImage.style.top = correctedTop + "px";
+        }
+      }
+    }
+
+    // Keep correcting while the drag is active. This also handles
+    // chessboard.js' throttled mouse/touch movement updates.
+    alignFrame = requestAnimationFrame(alignDragImageToPointer);
+  }
+
+  function startBoardDragTracking(event) {
+    if (event.button !== undefined && event.button !== 0) return;
+
+    const target =
+      event.target instanceof Element
+        ? event.target
+        : event.target?.parentElement;
+
+    const boardPiece = target?.closest(
+      "#studyBoard .piece-417db, #lpBoard .piece-417db, #chessboard .piece-417db, #mpBoard .piece-417db"
+    );
+
+    if (!boardPiece) return;
+
+    const board = boardPiece.closest("#studyBoard, #lpBoard, #chessboard, #mpBoard");
+    if (!board) return;
+
+    activeBoardId = board.id;
+    pointerClientX = event.clientX;
+    pointerClientY = event.clientY;
+
+    if (!alignFrame) {
+      alignFrame = requestAnimationFrame(alignDragImageToPointer);
+    }
+  }
+
+  function updateTrackedPointer(event) {
+    if (!activeBoardId) return;
+
+    pointerClientX = event.clientX;
+    pointerClientY = event.clientY;
+
+    if (!alignFrame) {
+      alignFrame = requestAnimationFrame(alignDragImageToPointer);
+    }
+  }
+
+  function stopBoardDragTracking() {
+    if (!activeBoardId) return;
+
+    // Defer until the current pointer/mouse-up sequence has completed,
+    // so chessboard.js can finish its own drop handling unchanged.
+    window.setTimeout(() => {
+      activeBoardId = null;
+
+      if (alignFrame) {
+        cancelAnimationFrame(alignFrame);
+        alignFrame = 0;
+      }
+    }, 0);
+  }
+
+  document.addEventListener("pointerdown", startBoardDragTracking, true);
+  document.addEventListener("pointermove", updateTrackedPointer, true);
+  document.addEventListener("mousemove", updateTrackedPointer, true);
+  document.addEventListener("pointerup", stopBoardDragTracking, true);
+  document.addEventListener("pointercancel", stopBoardDragTracking, true);
+  document.addEventListener("mouseup", stopBoardDragTracking, true);
+
+  window.addEventListener("blur", () => {
+    activeBoardId = null;
+
+    if (alignFrame) {
+      cancelAnimationFrame(alignFrame);
+      alignFrame = 0;
+    }
+  });
+})();
+</script>
+
 </body>
 <img id="academyLogo" src="favicons.png" style="display:none;" />
 
