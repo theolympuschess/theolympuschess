@@ -311665,7 +311665,7 @@ function normalizeBroadcastTitle(...values) {
     rounds: new Map(),           // roundId -> { games, photos, jsonAt, pgnAt, final }
     lp: null, lpBase: "", lpFailUntil: 0,
     detail: new Map(),           // playerKey -> { at, data, failUntil }
-    model: null, tab: "standings", matrix: "round", roundNo: 0, view: null,
+    model: null, tab: "standings", roundNo: 0, view: null,
     busy: false, loaded: false, error: "", updatedAt: 0, gen: 0, timer: 0, lastHtml: "",
     controller: null, returnFocus: null
   };
@@ -311852,12 +311852,27 @@ function normalizeBroadcastTitle(...values) {
 
   function renderStandings(m) {
     const rows = m.players.map(p => {
-      const strip = p.games.map(g => '<button type="button" class="ovw-board-result ' + (g.live ? "ovw-s-live" : !g.decided ? "ovw-s-none" : g.points === 1 ? "ovw-s-w" : g.points === 0.5 ? "ovw-s-d" : "ovw-s-l") + '" data-ovw-watch="' + esc(g.watchKey || g.gameId) + '" title="Round ' + g.round + ' · ' + boardText(g) + ' · ' + watchLabel(g) + '">B' + g.boardNo + '</button>').join("");
-      return '<tr><td class="ovw-rk ' + medal(p.rank) + '">' + p.rank + '</td><td class="ovw-pl">' + avatar(p) + nameBtn(p) + fedChip(p) + (p.livePlaying ? '<span class="ovw-livepill">LIVE</span>' : "") + "</td>" +
-        '<td class="ovw-n">' + (p.rating || "–") + '</td><td class="ovw-n ' + dcls(p.diff) + '" title="' + (p.diffEst ? "Estimated rating change" : "Rating change") + '">' + sign(p.diff) + (p.diff != null && p.diffEst ? '<sup>e</sup>' : "") + "</td>" +
-        '<td class="ovw-n ovw-perf">' + (p.perf || "–") + '</td><td class="ovw-n ovw-sc">' + fmtPts(p.score) + '</td><td class="ovw-n">' + p.played + '</td><td class="ovw-strip">' + strip + "</td></tr>";
+      const strip = p.games.map(g => {
+        const board = num(g.boardNo) > 0 ? num(g.boardNo) : "?";
+        return '<button type="button" class="ovw-board-result ' +
+          (g.live ? "ovw-s-live" : !g.decided ? "ovw-s-none" : g.points === 1 ? "ovw-s-w" : g.points === 0.5 ? "ovw-s-d" : "ovw-s-l") +
+          '" data-ovw-watch="' + esc(g.watchKey || g.gameId) + '" title="Round ' + g.round + ' · Board ' + board + ' · ' + watchLabel(g) + '">B' + board + '</button>';
+      }).join("");
+      return '<tr><td class="ovw-rk ' + medal(p.rank) + '">' + p.rank + '</td>' +
+        '<td class="ovw-pl">' + avatar(p) + nameBtn(p) + fedChip(p) + (p.livePlaying ? '<span class="ovw-livepill">LIVE</span>' : "") + "</td>" +
+        '<td class="ovw-n">' + (p.rating || "–") + '</td>' +
+        '<td class="ovw-n ' + dcls(p.diff) + '" title="' + (p.diffEst ? "Estimated rating change" : "Rating change") + '">' + sign(p.diff) + (p.diff != null && p.diffEst ? '<sup>e</sup>' : "") + "</td>" +
+        '<td class="ovw-n ovw-perf">' + (p.perf || "–") + '</td>' +
+        '<td class="ovw-n ovw-sc">' + fmtPts(p.score) + '</td>' +
+        '<td class="ovw-n">' + p.played + '</td>' +
+        '<td class="ovw-strip"><div class="ovw-strip-list">' + strip + '</div></td></tr>';
     }).join("");
-    return '<div class="ovw-tablewrap"><table class="ovw-table"><thead><tr><th>#</th><th>Player</th><th class="ovw-n">Elo</th><th class="ovw-n">+/−</th><th class="ovw-n">Perf</th><th class="ovw-n">Score</th><th class="ovw-n">Games</th><th>Results</th></tr></thead><tbody>' + rows + "</tbody></table></div>";
+
+    return '<div class="ovw-tablewrap"><table class="ovw-table ovw-standings"><colgroup>' +
+      '<col style="width:44px"><col style="width:305px"><col style="width:78px"><col style="width:88px">' +
+      '<col style="width:78px"><col style="width:75px"><col style="width:72px"><col style="width:420px">' +
+      '</colgroup><thead><tr><th>#</th><th>Player</th><th class="ovw-n">Elo</th><th class="ovw-n">+/−</th>' +
+      '<th class="ovw-n">Perf</th><th class="ovw-n">Score</th><th class="ovw-n">Games</th><th>Results</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
   }
 
   function renderPlayers(m) {
@@ -311869,35 +311884,41 @@ function normalizeBroadcastTitle(...values) {
   }
 
   function renderCross(m) {
-    const modes = '<div class="ovw-seg"><button type="button" data-ovw-mode="round" class="' + (S.matrix === "round" ? "on" : "") + '">By round</button><button type="button" data-ovw-mode="matrix" class="' + (S.matrix === "matrix" ? "on" : "") + '">Player vs player</button></div>';
-    if (S.matrix === "matrix") {
-      if (m.players.length > 24) return modes + '<div class="ovw-empty">The player matrix is available for up to 24 players. Use “By round” for this tournament.</div>';
-      const head = m.players.map(p => '<th class="ovw-mx-head" title="' + esc(p.name) + '"><span>' + avatar(p, "s") + '</span><b>#' + p.rank + '</b></th>').join("");
-      const rows = m.players.map(p => {
-        const cells = m.players.map(q => {
-          if (p === q) return '<td class="ovw-x"></td>';
-          const gs = p.games.filter(g => g.opp === q.key);
-          return '<td>' + gs.map(g => '<button type="button" class="ovw-mx-watch" data-ovw-watch="' + esc(g.watchKey || g.gameId) + '" title="Round ' + g.round + ' · ' + boardText(g) + ' · ' + watchLabel(g) + '"><span class="ovw-mx-board">▶B' + g.boardNo + '</span><span class="ovw-mx-result">' + colorDot(g.color) + chipRes(g) + '</span></button>').join("") + '</td>';
-        }).join("");
-        return '<tr><th class="ovw-xl"><span class="ovw-rk ' + medal(p.rank) + '">' + p.rank + '</span>' + avatar(p, "s") + nameBtn(p) + '</th>' + cells + '<td class="ovw-n ovw-sc">' + fmtPts(p.score) + '</td></tr>';
-      }).join("");
-      return modes + '<div class="ovw-tablewrap"><table class="ovw-table ovw-cross"><thead><tr><th></th>' + head + '<th class="ovw-n">Pts</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
-    }
+    // One simple cross table: one row per player, one column per round.
+    // Each played cell contains only the board number and the player's score.
+    // Player names remain clickable and open their full player profile.
     const maxR = m.rounds.length;
-    const head = m.rounds.map(r => '<th>' + r.number + (r.ongoing ? '<span class="ovw-dotlive"></span>' : '') + '</th>').join("");
+    const head = m.rounds.map(r => '<th title="' + esc(r.name) + '">' + r.number + '</th>').join("");
+
     const rows = m.players.map(p => {
       const cells = [];
-      for (let r = 1; r <= maxR; r++) {
-        const g = p.games.find(x => x.round === r);
-        if (!g) { cells.push('<td class="ovw-none">·</td>'); continue; }
-        const o = m.byKey.get(g.opp);
-        cells.push('<td><div class="ovw-round-cell">' +
-          (o ? '<div class="ovw-round-opponent">' + avatar(o, "s") + nameBtn(o, "ovw-name-sm") + '</div>' : '') +
-          '<div class="ovw-round-cell-foot"><span class="ovw-board-mini">B' + g.boardNo + '</span>' + chipRes(g) + watchButton(g, true) + '</div></div></td>');
+      for (let roundNo = 1; roundNo <= maxR; roundNo++) {
+        const g = p.games.find(x => x.round === roundNo);
+        if (!g) {
+          cells.push('<td class="ovw-cross-data ovw-cross-empty">·</td>');
+          continue;
+        }
+        const opponent = m.byKey.get(g.opp);
+        const board = num(g.boardNo) > 0 ? num(g.boardNo) : "?";
+        const score = g.live ? "…" : g.decided ? fmtPts(g.points) : "–";
+        const resultClass = g.live ? "ovw-cross-live" : !g.decided ? "ovw-cross-pending" :
+          g.points === 1 ? "ovw-cross-win" : g.points === 0.5 ? "ovw-cross-draw" : "ovw-cross-loss";
+        const title = 'Round ' + roundNo + ' · Board ' + board +
+          (opponent ? ' · vs ' + opponent.name : '') + ' · ' + (g.live ? 'Live game' : 'Score ' + score);
+        cells.push('<td class="ovw-cross-data"><div class="ovw-cross-cell" title="' + esc(title) + '">' +
+          '<span class="ovw-board-mini">B' + board + '</span>' +
+          '<span class="ovw-cross-point ' + resultClass + '">' + score + '</span></div></td>');
       }
-      return '<tr><td class="ovw-rk ' + medal(p.rank) + '">' + p.rank + '</td><td class="ovw-pl">' + avatar(p, "s") + nameBtn(p) + '</td><td class="ovw-n">' + (p.rating || '') + '</td>' + cells.join('') + '<td class="ovw-n ovw-sc">' + fmtPts(p.score) + '</td></tr>';
+
+      return '<tr><td class="ovw-rk ' + medal(p.rank) + '">' + p.rank + '</td>' +
+        '<td class="ovw-xl"><div class="ovw-cross-player">' + avatar(p, "s") + nameBtn(p) + '</div></td>' +
+        '<td class="ovw-n">' + (p.rating || '–') + '</td>' + cells.join("") +
+        '<td class="ovw-n ovw-sc">' + fmtPts(p.score) + '</td></tr>';
     }).join("");
-    return modes + '<div class="ovw-tablewrap"><table class="ovw-table ovw-cross"><thead><tr><th>#</th><th>Player</th><th class="ovw-n">Elo</th>' + head + '<th class="ovw-n">Pts</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+
+    return '<div class="ovw-tablewrap"><table class="ovw-table ovw-cross"><thead><tr>' +
+      '<th class="ovw-cross-rank">#</th><th class="ovw-xl">Player</th><th class="ovw-n">Elo</th>' +
+      head + '<th class="ovw-n">Pts</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
   }
 
   function renderRounds(m) {
@@ -312028,7 +312049,7 @@ function normalizeBroadcastTitle(...values) {
   }
 
   function onClick(e) {
-    const t = e.target.closest && e.target.closest("[data-ovw-watch],[data-ovw-p],[data-ovw-tab],[data-ovw-round],[data-ovw-mode],[data-ovw-back],[data-ovw-close],[data-ovw-refresh]");
+    const t = e.target.closest && e.target.closest("[data-ovw-watch],[data-ovw-p],[data-ovw-tab],[data-ovw-round],[data-ovw-back],[data-ovw-close],[data-ovw-refresh]");
     if (!t) return;
     e.preventDefault();
     if (t.dataset.ovwWatch) { handleWatchClick(t.dataset.ovwWatch); return; }
@@ -312038,7 +312059,6 @@ function normalizeBroadcastTitle(...values) {
     if (t.dataset.ovwBack) { S.view = null; S.lastHtml = ""; render(); return; }
     if (t.dataset.ovwTab) { S.tab = t.dataset.ovwTab; S.lastHtml = ""; render(); return; }
     if (t.dataset.ovwRound) { S.roundNo = num(t.dataset.ovwRound); render(); return; }
-    if (t.dataset.ovwMode) { S.matrix = t.dataset.ovwMode; render(); }
   }
   async function handleWatchClick(gameId) {
     const m = S.model;
@@ -312175,18 +312195,52 @@ html.ovw-lock{overflow:hidden}
 .ovw-ico{width:32px;height:32px;border-radius:9px;border:1px solid rgba(125,165,255,.28);background:rgba(255,255,255,.05);color:#dbe6ff;font-size:15px;cursor:pointer}
 .ovw-ico:hover{background:rgba(255,255,255,.12)}
 .ovw-body{flex:1 1 auto;overflow:auto;padding:14px 18px 18px;scrollbar-width:thin;scrollbar-color:#3a4a82 transparent}
-.ovw-tabs,.ovw-chips,.ovw-seg{display:flex;flex-wrap:wrap;gap:7px;margin-bottom:12px}
-.ovw-tabs button,.ovw-chips button,.ovw-seg button{padding:7px 14px;border-radius:999px;border:1px solid rgba(125,165,255,.26);background:rgba(255,255,255,.05);color:#c9d7fb;font-size:12px;font-weight:800;cursor:pointer;transition:background .15s,transform .15s}
-.ovw-tabs button:hover,.ovw-chips button:hover,.ovw-seg button:hover{background:rgba(255,255,255,.12)}
+.ovw-tabs,.ovw-chips{display:flex;flex-wrap:wrap;gap:7px;margin-bottom:12px}
+.ovw-tabs button,.ovw-chips button{padding:7px 14px;border-radius:999px;border:1px solid rgba(125,165,255,.26);background:rgba(255,255,255,.05);color:#c9d7fb;font-size:12px;font-weight:800;cursor:pointer;transition:background .15s,transform .15s}
+.ovw-tabs button:hover,.ovw-chips button:hover{background:rgba(255,255,255,.12)}
 .ovw-tabs button.on{color:#1b1500;border-color:#ffd24d;background:linear-gradient(135deg,#ffe27a,#ffb83d)}
-.ovw-chips button.on,.ovw-seg button.on{color:#fff;border-color:#74b3ff;background:linear-gradient(135deg,#3b82f6,#7c4dff)}
-.ovw-seg{margin-bottom:10px}
+.ovw-chips button.on{color:#fff;border-color:#74b3ff;background:linear-gradient(135deg,#3b82f6,#7c4dff)}
 .ovw-tablewrap{overflow:auto;border:1px solid rgba(125,165,255,.16);border-radius:12px;background:rgba(8,12,28,.55)}
 .ovw-table{width:100%;border-collapse:collapse;font-size:13px}
 .ovw-table th{position:sticky;top:0;z-index:2;padding:9px 10px;text-align:left;font-size:11px;font-weight:800;letter-spacing:.05em;text-transform:uppercase;color:#93a8d8;background:#121a38;border-bottom:1px solid rgba(125,165,255,.2);white-space:nowrap}
 .ovw-table td{padding:7px 10px;border-bottom:1px solid rgba(125,165,255,.08);vertical-align:middle}
 .ovw-table tbody tr:nth-child(even){background:rgba(255,255,255,.025)}
 .ovw-table tbody tr:hover{background:rgba(90,140,255,.10)}
+
+/* Standings: fixed column geometry keeps every heading aligned with its values. */
+.ovw-standings{table-layout:fixed;min-width:1160px}
+.ovw-standings th:nth-child(1),.ovw-standings td:nth-child(1){width:44px;text-align:center}
+.ovw-standings th:nth-child(2),.ovw-standings td:nth-child(2){width:305px;text-align:left}
+.ovw-standings th:nth-child(3),.ovw-standings td:nth-child(3){width:78px;text-align:right}
+.ovw-standings th:nth-child(4),.ovw-standings td:nth-child(4){width:88px;text-align:right}
+.ovw-standings th:nth-child(5),.ovw-standings td:nth-child(5){width:78px;text-align:right}
+.ovw-standings th:nth-child(6),.ovw-standings td:nth-child(6){width:75px;text-align:right}
+.ovw-standings th:nth-child(7),.ovw-standings td:nth-child(7){width:72px;text-align:right}
+.ovw-standings th:nth-child(8),.ovw-standings td:nth-child(8){width:420px;text-align:left}
+.ovw-standings td.ovw-pl{white-space:nowrap;overflow:hidden}
+.ovw-standings .ovw-name span:last-child{max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ovw-standings .ovw-board-result{min-width:40px;height:28px;font-size:11px}
+
+/* Cross table: one compact, consistently aligned result cell per round. */
+.ovw-cross{width:max-content;min-width:100%;table-layout:auto}
+.ovw-cross th,.ovw-cross td{text-align:center;padding:6px 7px;min-width:64px}
+.ovw-cross th.ovw-xl,.ovw-cross td.ovw-xl{text-align:left;min-width:245px}
+.ovw-cross th.ovw-cross-rank,.ovw-cross td.ovw-rk{min-width:40px;width:40px}
+.ovw-cross th.ovw-n,.ovw-cross td.ovw-n{min-width:72px;text-align:right}
+.ovw-cross td.ovw-cross-data{min-width:62px;padding:4px 5px!important}
+.ovw-cross-player{display:flex;align-items:center;gap:8px;min-width:0}
+.ovw-cross-player .ovw-name{min-width:0;max-width:100%}
+.ovw-cross-player .ovw-name span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ovw-cross-cell{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;min-width:52px;padding:4px 2px;border-radius:8px}
+.ovw-cross-cell .ovw-board-mini{font-size:10px;padding:2px 6px;line-height:1.2}
+.ovw-cross-point{display:inline-flex;align-items:center;justify-content:center;min-width:34px;height:28px;padding:2px 7px;border-radius:7px;font-size:15px;font-weight:950;line-height:1;color:#fff;font-variant-numeric:tabular-nums}
+.ovw-cross-win{background:linear-gradient(135deg,#2fbf71,#1d8f55);color:#fff}
+.ovw-cross-draw{background:linear-gradient(135deg,#8298d1,#536ba8);color:#fff}
+.ovw-cross-loss{background:linear-gradient(135deg,#e5534b,#b32f2a);color:#fff}
+.ovw-cross-live{background:linear-gradient(135deg,#ffc34d,#ec941c);color:#2b1d00}
+.ovw-cross-pending{background:#263252;color:#b9c6e4}
+.ovw-cross-empty{color:#465477;text-align:center}
+
 .ovw-n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
 .ovw-rk{width:38px;text-align:center;font-weight:900;color:#9fb2dc}
 .ovw-r1{color:#ffd24d}.ovw-r2{color:#dfe6f5}.ovw-r3{color:#e8a066}
@@ -312213,8 +312267,8 @@ td.ovw-pl{display:table-cell}
 .ovw-photo{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
 .ovw-sq{display:inline-block;width:12px;height:12px;margin-right:3px;border-radius:3px}
 .ovw-s-w{background:#2fbf71}.ovw-s-d{background:#7f93c9}.ovw-s-l{background:#e5534b}.ovw-s-none{background:#2b355c}.ovw-s-live{background:#ffb02e;animation:ovwBlink 1.1s infinite}
-.ovw-strip{display:flex;align-items:center;gap:3px;white-space:nowrap}
-.ovw-board-result{min-width:25px;height:18px;padding:1px 3px;border:0;border-radius:4px;color:#061428;font-size:8px;font-weight:950;cursor:pointer;line-height:1}
+.ovw-strip{display:table-cell;vertical-align:middle;text-align:left;overflow:hidden}.ovw-strip-list{display:flex;align-items:center;gap:5px;max-width:100%;overflow-x:auto;overflow-y:hidden;white-space:nowrap;padding:3px 1px;scrollbar-width:thin;scrollbar-color:#465d98 transparent}
+.ovw-board-result{flex:0 0 auto;min-width:40px;height:28px;padding:3px 7px;border:0;border-radius:6px;color:#061428;font-size:11px;font-weight:950;cursor:pointer;line-height:1.1;letter-spacing:.01em}
 .ovw-board-result:hover{filter:brightness(1.22);outline:1px solid rgba(255,255,255,.55)}
 .ovw-board-result.ovw-s-w{color:#062b1a}.ovw-board-result.ovw-s-d{color:#08152d}.ovw-board-result.ovw-s-l{color:#fff}.ovw-board-result.ovw-s-none{color:#b9c6e4}.ovw-board-result.ovw-s-live{color:#2b1a00}
 .ovw-strip{white-space:nowrap}
