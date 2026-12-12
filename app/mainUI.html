@@ -310671,7 +310671,7 @@ function normalizeBroadcastTitle(...values) {
         if (loaded.games.length &&
             (!miniGridState.roundInfo ||
              String(loaded.round?.id || "") === String(miniGridState.preferredRoundId || ""))) {
-          miniGridState.roundInfo = loaded;
+          setMiniGridRoundInfo(loaded);
           miniGridState.preferredRoundId = textValue(loaded.round?.id, loaded.round?.roundId);
           if (miniGridState.enabled) prepareMiniGridRound(loaded);
           else notifyMiniGrid();
@@ -310932,7 +310932,8 @@ function normalizeBroadcastTitle(...values) {
 
   // --------------------------------------------------------------------------
   // Lichess broadcast live PGN stream.
-  // One open HTTPS stream per followed round; no interval polling.
+  // One open HTTPS stream per followed round. The optional mini-grid adds
+  // only one low-rate round JSON clock refresh (not one request per game).
   // --------------------------------------------------------------------------
   const MAX_LIVE_ROUND_STREAMS = 4;
 
@@ -310953,20 +310954,46 @@ function normalizeBroadcastTitle(...values) {
     pgnRoundId: "",
     pgnPromise: null,
     refreshing: false,
-    lastManualRefreshAt: 0
+    lastManualRefreshAt: 0,
+    pageIndex: 0,
+    playingOnly: false,
+    autoRefreshTimer: 0,
+    autoRefreshBusy: false,
+    autoRefreshCooldownUntil: 0,
+    autoRefreshFailures: 0,
+    lastAutoRefreshAt: 0,
+    positionRefreshTimer: 0,
+    positionRefreshBusy: false,
+    positionRefreshCooldownUntil: 0,
+    positionRefreshFailures: 0,
+    lastPositionRefreshAt: 0
   };
+
+  const MINI_GRID_AUTO_REFRESH_MS = 10000;
+  const MINI_GRID_POSITION_REFRESH_MS = 30000; // one round-level PGN safety snapshot every 30s
+  const MINI_GRID_AUTO_REFRESH_MAX_BACKOFF_MS = 60000;
 
   function miniGridSnapshot() {
     return {
       enabled: miniGridState.enabled,
       count: miniGridState.count,
+      pageIndex: miniGridState.pageIndex,
+      playingOnly: miniGridState.playingOnly,
       tournament: state.selectedTournament || null,
       round: miniGridState.roundInfo?.round || null,
       games: miniGridState.roundInfo?.games || [],
       loading: miniGridState.loading,
       refreshing: miniGridState.refreshing,
+      positionRefreshing: miniGridState.positionRefreshBusy,
       error: miniGridState.error
     };
+  }
+
+  function setMiniGridRoundInfo(roundInfo) {
+    const previousId = textValue(miniGridState.roundInfo?.round?.id, miniGridState.roundInfo?.round?.roundId);
+    const nextId = textValue(roundInfo?.round?.id, roundInfo?.round?.roundId);
+    if (previousId && nextId && previousId !== nextId) miniGridState.pageIndex = 0;
+    miniGridState.roundInfo = roundInfo;
   }
 
   function notifyMiniGrid() {
@@ -310993,8 +311020,11 @@ function normalizeBroadcastTitle(...values) {
 
   function clearMiniGridSelection() {
     miniGridState.generation++;
+    stopMiniGridAutoRefresh();
+    stopMiniGridPositionRefresh();
     removeMiniGridStreamTargets();
     miniGridState.roundInfo = null;
+    miniGridState.pageIndex = 0;
     miniGridState.preferredRoundId = "";
     miniGridState.tournamentId = "";
     miniGridState.loading = false;
@@ -311012,6 +311042,17 @@ function normalizeBroadcastTitle(...values) {
     return countMainlinePlies(game.pgn || "") > 0;
   }
 
+  // Canonical list for the mini-grid pager and stream targets. When Playing
+  // is enabled, only games classified as live by the existing card logic stay.
+  function miniGridPageGames(info = miniGridState.roundInfo) {
+    if (!info || !Array.isArray(info.games)) return [];
+    const games = info.games.slice().sort((a, b) =>
+      numericValue(a.boardNo, a.index + 1) - numericValue(b.boardNo, b.index + 1));
+    return miniGridState.playingOnly
+      ? games.filter(game => miniGridGameIsLive(game, info.round))
+      : games;
+  }
+
   function syncMiniGridStreamTargets() {
     if (!miniGridState.enabled || !miniGridState.roundInfo || miniGridState.count <= 0) {
       removeMiniGridStreamTargets(miniGridState.roundInfo?.round?.id || "");
@@ -311023,12 +311064,12 @@ function normalizeBroadcastTitle(...values) {
     const roundId = textValue(round?.id, round?.roundId);
     if (!roundId) return;
 
-    const games = (info.games || [])
-      .slice()
-      .sort((a, b) => numericValue(a.boardNo, a.index + 1) - numericValue(b.boardNo, b.index + 1));
-    const wanted = games
-      .filter(game => miniGridGameIsLive(game, round))
-      .slice(0, miniGridState.count);
+    const games = miniGridPageGames(info);
+    const pageCount = Math.max(1, Math.ceil(games.length / Math.max(1, miniGridState.count)));
+    miniGridState.pageIndex = Math.max(0, Math.min(pageCount - 1, miniGridState.pageIndex));
+    const pageStart = miniGridState.pageIndex * miniGridState.count;
+    const pageGames = games.slice(pageStart, pageStart + miniGridState.count);
+    const wanted = pageGames.filter(game => miniGridGameIsLive(game, round));
     const wantedKeys = new Set(wanted.map(game => getBroadcastGameKey(game, round)));
 
     let stream = state.liveStreams.get(roundId);
@@ -311086,7 +311127,7 @@ function normalizeBroadcastTitle(...values) {
     const roundId = textValue(roundInfo.round?.id, roundInfo.round?.roundId);
     if (!roundId) return;
     const generation = miniGridState.generation;
-    miniGridState.roundInfo = roundInfo;
+    setMiniGridRoundInfo(roundInfo);
     miniGridState.error = "";
     miniGridState.loading = true;
     notifyMiniGrid();
@@ -311124,10 +311165,17 @@ function normalizeBroadcastTitle(...values) {
         game._obgRound = roundInfo.round;
         if (!(Number(game.boardNo) > 0)) game.boardNo = index + 1;
         game._obgGridLive = miniGridGameIsLive(game, roundInfo.round);
+        // Establish an initial source timestamp. Later stream PGNs and fresh
+        // round JSON snapshots can then be compared without touching Study clocks.
+        if (String(game.raw?.fen || game.raw?.position || game.fen || "").trim() && !Number(game._obgFenSyncAt)) {
+          game._obgFenSyncAt = Date.now();
+        }
       });
       miniGridState.loading = false;
       syncMiniGridStreamTargets();
       notifyMiniGrid();
+      scheduleMiniGridAutoRefresh();
+      scheduleMiniGridPositionRefresh();
     } catch (error) {
       if (generation !== miniGridState.generation) return;
       miniGridState.loading = false;
@@ -311144,7 +311192,7 @@ function normalizeBroadcastTitle(...values) {
       return;
     }
     if (!miniGridState.roundInfo && state.currentRound?.games?.length) {
-      miniGridState.roundInfo = state.currentRound;
+      setMiniGridRoundInfo(state.currentRound);
       await prepareMiniGridRound(state.currentRound);
       return;
     }
@@ -311160,7 +311208,7 @@ function normalizeBroadcastTitle(...values) {
       const loaded = await fetchRoundInfo(state.rounds[index], index);
       if (!miniGridState.enabled ||
           String(state.selectedTournament?.id || "") !== String(miniGridState.tournamentId || "")) return;
-      miniGridState.roundInfo = loaded;
+      setMiniGridRoundInfo(loaded);
       await prepareMiniGridRound(loaded);
     } catch (error) {
       miniGridState.error = error?.message || "Could not load the selected broadcast round.";
@@ -311175,7 +311223,7 @@ function normalizeBroadcastTitle(...values) {
   // This is user-triggered only; it creates no per-game requests or new streams.
   async function refreshMiniGridNow() {
     const current = miniGridState.roundInfo;
-    if (!miniGridState.enabled || !current?.round || miniGridState.refreshing) return false;
+    if (!miniGridState.enabled || !current?.round || miniGridState.refreshing || miniGridState.autoRefreshBusy || miniGridState.positionRefreshBusy) return false;
     if (Date.now() - miniGridState.lastManualRefreshAt < 5000) return false;
 
     const round = current.round;
@@ -311195,7 +311243,7 @@ function normalizeBroadcastTitle(...values) {
       if (generation !== miniGridState.generation || !miniGridState.enabled ||
           tournamentId !== String(state.selectedTournament?.id || "")) return false;
 
-      miniGridState.roundInfo = fresh;
+      setMiniGridRoundInfo(fresh);
       await prepareMiniGridRound(fresh);
       return generation === miniGridState.generation && !miniGridState.error;
     } catch (error) {
@@ -311212,9 +311260,318 @@ function normalizeBroadcastTitle(...values) {
     }
   }
 
+  // Lightweight clock-data refresh: ONE compact round JSON request per active
+  // round every 10 seconds. It does not download round PGN, create streams, or
+  // run per-game requests. The existing PGN stream continues to carry moves.
+  function miniGridHasLiveGames(info = miniGridState.roundInfo) {
+    if (!info?.round || !Array.isArray(info.games)) return false;
+    return !!(info.round.ongoing === true || info.games.some(game => miniGridGameIsLive(game, info.round)));
+  }
+
+  function stopMiniGridAutoRefresh() {
+    if (miniGridState.autoRefreshTimer) {
+      clearTimeout(miniGridState.autoRefreshTimer);
+      miniGridState.autoRefreshTimer = 0;
+    }
+  }
+
+  function stopMiniGridPositionRefresh() {
+    if (miniGridState.positionRefreshTimer) {
+      clearTimeout(miniGridState.positionRefreshTimer);
+      miniGridState.positionRefreshTimer = 0;
+    }
+  }
+
+  function scheduleMiniGridPositionRefresh(delay = MINI_GRID_POSITION_REFRESH_MS) {
+    stopMiniGridPositionRefresh();
+    if (!miniGridState.enabled || miniGridState.count <= 0 || !miniGridState.roundInfo?.round ||
+        !miniGridHasLiveGames() || document.hidden) return;
+    miniGridState.positionRefreshTimer = setTimeout(async () => {
+      miniGridState.positionRefreshTimer = 0;
+      if (!miniGridState.enabled || miniGridState.count <= 0 || !miniGridState.roundInfo?.round ||
+          !miniGridHasLiveGames() || document.hidden) return;
+      await refreshMiniGridPositions();
+    }, Math.max(5000, Number(delay) || MINI_GRID_POSITION_REFRESH_MS));
+  }
+
+  function scheduleMiniGridAutoRefresh(delay = MINI_GRID_AUTO_REFRESH_MS) {
+    stopMiniGridAutoRefresh();
+    if (!miniGridState.enabled || miniGridState.count <= 0 || !miniGridState.roundInfo?.round ||
+        !miniGridHasLiveGames() || document.hidden) return;
+    miniGridState.autoRefreshTimer = setTimeout(async () => {
+      miniGridState.autoRefreshTimer = 0;
+      if (!miniGridState.enabled || miniGridState.count <= 0 || !miniGridState.roundInfo?.round ||
+          !miniGridHasLiveGames() || document.hidden) return;
+      await refreshMiniGridClockMetadata();
+    }, Math.max(1000, Number(delay) || MINI_GRID_AUTO_REFRESH_MS));
+  }
+
+  async function refreshMiniGridClockMetadata() {
+    const current = miniGridState.roundInfo;
+    if (!miniGridState.enabled || miniGridState.count <= 0 || !current?.round ||
+        document.hidden || !miniGridHasLiveGames(current)) {
+      return false;
+    }
+    if (miniGridState.autoRefreshBusy || miniGridState.positionRefreshBusy || miniGridState.refreshing) {
+      // Keep all background/manual round requests serial. The clock JSON and
+      // position PGN jobs never overlap one another.
+      scheduleMiniGridAutoRefresh(3000);
+      return false;
+    }
+
+    const roundId = textValue(current.round?.id, current.round?.roundId);
+    const tournamentId = String(state.selectedTournament?.id || "");
+    if (!roundId || !tournamentId || tournamentId !== String(miniGridState.tournamentId || "")) return false;
+
+    const now = Date.now();
+    if (now < miniGridState.autoRefreshCooldownUntil) {
+      scheduleMiniGridAutoRefresh(miniGridState.autoRefreshCooldownUntil - now);
+      return false;
+    }
+
+    miniGridState.autoRefreshBusy = true;
+    const generation = miniGridState.generation;
+    const requestStartedAt = Date.now();
+    try {
+      // This is the same round JSON endpoint used by the main Study clock for
+      // FEN-matched thinkTime. A single response covers every game in the round.
+      const url = LICHESS + "/api/broadcast/-/-/" + encodeURIComponent(roundId);
+      const body = await apiRequest(url, "application/json", state.detailController?.signal || null);
+      const requestFinishedAt = Date.now();
+      const data = safeJsonParse(body, null);
+      if (!data || !Array.isArray(data.games)) throw new Error("Lichess returned an invalid live clock snapshot.");
+      if (generation !== miniGridState.generation || !miniGridState.enabled ||
+          tournamentId !== String(state.selectedTournament?.id || "") ||
+          String(miniGridState.roundInfo?.round?.id || miniGridState.roundInfo?.round?.roundId || "") !== roundId) {
+        return false;
+      }
+
+      // Midpoint anchoring reduces the effect of network transit time when the
+      // refreshed thinkTime baseline is applied to a shared Study clock state.
+      const clockSyncAt = Math.round((requestStartedAt + requestFinishedAt) / 2);
+      let roundChanged = false;
+      if (data.round && typeof data.round === "object") {
+        const oldRound = current.round || {};
+        ["ongoing", "finished", "finishedAt", "startsAt"].forEach(key => {
+          if (Object.prototype.hasOwnProperty.call(data.round, key) && oldRound[key] !== data.round[key]) roundChanged = true;
+        });
+        current.round = { ...oldRound, ...data.round };
+      }
+      const latestById = new Map();
+      data.games.forEach(remote => {
+        const id = textValue(remote?.id, remote?.gameId, remote?.chapterId);
+        if (id) latestById.set(id, remote);
+      });
+
+      let changed = false;
+      (current.games || []).forEach(game => {
+        const remote = latestById.get(String(game.id));
+        if (!remote) return;
+        const oldThink = game.raw?.thinkTime;
+        const oldFen = game.raw?.fen;
+        const oldPosition = game.raw?.position;
+        const oldResult = game.result;
+        const oldStatus = game.status;
+        game.raw = { ...(game.raw || {}), ...remote };
+        if (Object.prototype.hasOwnProperty.call(remote, "fen") || Object.prototype.hasOwnProperty.call(remote, "position")) {
+          game._obgClockSyncAt = clockSyncAt;
+          const freshFen = String(remote.fen || remote.position || "").trim();
+          if (freshFen) game._obgFenSyncAt = clockSyncAt;
+        }
+        if (Object.prototype.hasOwnProperty.call(remote, "thinkTime")) {
+          game._obgClockSyncAt = clockSyncAt;
+        }
+        const resultIsPresent = remote.result !== undefined || remote.score !== undefined ||
+          remote.winner !== undefined || remote.winningColor !== undefined ||
+          remote.draw !== undefined || remote.isDraw !== undefined;
+        if (resultIsPresent) game.result = resultValue(remote);
+        const remoteStatus = remote.status && typeof remote.status === "object" ? remote.status.name : remote.status;
+        if (remoteStatus !== undefined && remoteStatus !== null && String(remoteStatus).trim()) {
+          game.status = String(remoteStatus);
+        } else if (game.result !== "*") {
+          game.status = "Finished";
+        }
+        game._obgRound = current.round;
+        game._obgGridLive = miniGridGameIsLive(game, current.round);
+        if (oldThink !== game.raw?.thinkTime || oldFen !== game.raw?.fen ||
+            oldPosition !== game.raw?.position || oldResult !== game.result || oldStatus !== game.status) changed = true;
+      });
+
+      miniGridState.autoRefreshFailures = 0;
+      miniGridState.autoRefreshCooldownUntil = 0;
+      miniGridState.lastAutoRefreshAt = requestFinishedAt;
+      if (changed || roundChanged) {
+        syncMiniGridStreamTargets();
+        notifyMiniGrid();
+      }
+      if (!miniGridHasLiveGames(current)) {
+        stopMiniGridAutoRefresh();
+        stopMiniGridPositionRefresh();
+      }
+      return true;
+    } catch (error) {
+      if (error?.name !== "AbortError") {
+        miniGridState.autoRefreshFailures = Math.min(6, miniGridState.autoRefreshFailures + 1);
+        const backoff = error?.status === 429
+          ? MINI_GRID_AUTO_REFRESH_MAX_BACKOFF_MS
+          : Math.min(MINI_GRID_AUTO_REFRESH_MAX_BACKOFF_MS,
+              MINI_GRID_AUTO_REFRESH_MS * Math.pow(2, miniGridState.autoRefreshFailures));
+        miniGridState.autoRefreshCooldownUntil = Date.now() + backoff;
+        if (error?.status === 429) miniGridState.autoRefreshFailures = Math.max(3, miniGridState.autoRefreshFailures);
+        console.warn("Olympus mini-grid: background clock refresh deferred", error?.message || error);
+      }
+      return false;
+    } finally {
+      miniGridState.autoRefreshBusy = false;
+      if (miniGridState.enabled && miniGridState.count > 0 && miniGridState.roundInfo?.round &&
+          miniGridHasLiveGames() && !document.hidden) {
+        const remaining = miniGridState.autoRefreshCooldownUntil > Date.now()
+          ? miniGridState.autoRefreshCooldownUntil - Date.now()
+          : MINI_GRID_AUTO_REFRESH_MS;
+        scheduleMiniGridAutoRefresh(remaining);
+      }
+    }
+  }
+
+  // Position safety net for the mini-grid only. The stream remains the
+  // immediate update path; this single round-level PGN snapshot repairs missed
+  // stream messages without issuing one request per board or editing Study PGNs.
+  function matchMiniGridPgnGame(pgn, games) {
+    const tags = parsePgnTags(pgn);
+    const site = [tags.Site, tags.URL, tags.GameId, tags.ChapterId].filter(Boolean).join(" ").toLowerCase();
+    for (const game of games) {
+      const id = String(game?.id || "").toLowerCase();
+      if (id && id.length > 4 && site.includes(id)) return game;
+    }
+    for (const game of games) {
+      if (playerNameMatches(tags.White, game?.white) && playerNameMatches(tags.Black, game?.black)) return game;
+    }
+    return null;
+  }
+
+  function applyMiniGridPgnSnapshot(game, pgn, syncAt) {
+    if (!game || !pgn || livePgnIsStaleOrDuplicate(pgn, game.pgn || "", "poll")) return false;
+    const tags = parsePgnTags(pgn);
+    enrichGameFromPgn(game, { pgn, tags });
+    game.pgn = pgn;
+    game._obgPgnUpdatedAt = syncAt || Date.now();
+    game.result = resultValue({ result: textValue(tags.Result, game.result, "*") });
+    game.status = game.result === "*" ? "Live" : "Finished";
+    game.moves = Math.ceil(countMainlinePlies(pgn) / 2);
+    game._obgGridLive = miniGridGameIsLive(game, miniGridState.roundInfo?.round || game._obgRound);
+    game._obgRound = miniGridState.roundInfo?.round || game._obgRound;
+    return true;
+  }
+
+  async function refreshMiniGridPositions() {
+    const current = miniGridState.roundInfo;
+    if (!miniGridState.enabled || miniGridState.count <= 0 || !current?.round ||
+        document.hidden || !miniGridHasLiveGames(current)) return false;
+    if (miniGridState.positionRefreshBusy || miniGridState.autoRefreshBusy || miniGridState.refreshing) {
+      scheduleMiniGridPositionRefresh(5000);
+      return false;
+    }
+
+    const roundId = textValue(current.round?.id, current.round?.roundId);
+    const tournamentId = String(state.selectedTournament?.id || "");
+    if (!roundId || !tournamentId || tournamentId !== String(miniGridState.tournamentId || "")) return false;
+    const now = Date.now();
+    if (now < miniGridState.positionRefreshCooldownUntil) {
+      scheduleMiniGridPositionRefresh(miniGridState.positionRefreshCooldownUntil - now);
+      return false;
+    }
+
+    miniGridState.positionRefreshBusy = true;
+    notifyMiniGrid();
+    const generation = miniGridState.generation;
+    const requestStartedAt = Date.now();
+    try {
+      // One current PGN collection for the round repairs any move missed by
+      // the push stream. It is deliberately limited to one request per round
+      // every 30 seconds and updates only mini-grid game objects.
+      const url = LICHESS + "/api/broadcast/round/" + encodeURIComponent(roundId) + ".pgn";
+      const roundPgn = await apiRequest(url, "application/x-chess-pgn", state.detailController?.signal || null);
+      const requestFinishedAt = Date.now();
+      if (generation !== miniGridState.generation || !miniGridState.enabled ||
+          tournamentId !== String(state.selectedTournament?.id || "") ||
+          String(miniGridState.roundInfo?.round?.id || miniGridState.roundInfo?.round?.roundId || "") !== roundId) {
+        return false;
+      }
+
+      const pageGames = miniGridPageGames(current);
+      const pageStart = miniGridState.pageIndex * Math.max(1, miniGridState.count);
+      const visibleGames = pageGames.slice(pageStart, pageStart + miniGridState.count);
+      const syncAt = Math.round((requestStartedAt + requestFinishedAt) / 2);
+      let changed = 0;
+      splitPgnCollection(roundPgn).forEach(pgn => {
+        const game = matchMiniGridPgnGame(pgn, visibleGames);
+        if (game && applyMiniGridPgnSnapshot(game, pgn, syncAt)) changed++;
+      });
+
+      miniGridState.positionRefreshFailures = 0;
+      miniGridState.positionRefreshCooldownUntil = 0;
+      miniGridState.lastPositionRefreshAt = requestFinishedAt;
+      if (changed) {
+        syncMiniGridStreamTargets();
+        notifyMiniGrid();
+      }
+      return true;
+    } catch (error) {
+      if (error?.name !== "AbortError") {
+        miniGridState.positionRefreshFailures = Math.min(6, miniGridState.positionRefreshFailures + 1);
+        const backoff = error?.status === 429
+          ? MINI_GRID_AUTO_REFRESH_MAX_BACKOFF_MS
+          : Math.min(MINI_GRID_AUTO_REFRESH_MAX_BACKOFF_MS,
+              MINI_GRID_POSITION_REFRESH_MS * Math.pow(2, miniGridState.positionRefreshFailures));
+        miniGridState.positionRefreshCooldownUntil = Date.now() + backoff;
+        if (error?.status === 429) miniGridState.positionRefreshFailures = Math.max(3, miniGridState.positionRefreshFailures);
+        console.warn("Olympus mini-grid: background position refresh deferred", error?.message || error);
+      }
+      return false;
+    } finally {
+      miniGridState.positionRefreshBusy = false;
+      notifyMiniGrid();
+      if (miniGridState.enabled && miniGridState.count > 0 && miniGridState.roundInfo?.round &&
+          miniGridHasLiveGames() && !document.hidden) {
+        const remaining = miniGridState.positionRefreshCooldownUntil > Date.now()
+          ? miniGridState.positionRefreshCooldownUntil - Date.now()
+          : MINI_GRID_POSITION_REFRESH_MS;
+        scheduleMiniGridPositionRefresh(remaining);
+      }
+    }
+  }
+
+  function setMiniGridPlayingOnly(playingOnly) {
+    const next = !!playingOnly;
+    if (next === miniGridState.playingOnly) {
+      notifyMiniGrid();
+      return;
+    }
+    miniGridState.playingOnly = next;
+    miniGridState.pageIndex = 0;
+    syncMiniGridStreamTargets();
+    notifyMiniGrid();
+  }
+
+  function setMiniGridPage(pageIndex) {
+    const count = Math.max(1, miniGridState.count);
+    const totalGames = miniGridPageGames().length;
+    const pageCount = Math.max(1, Math.ceil(totalGames / count));
+    const next = Math.max(0, Math.min(pageCount - 1, Math.round(Number(pageIndex) || 0)));
+    if (next === miniGridState.pageIndex) return;
+    miniGridState.pageIndex = next;
+    syncMiniGridStreamTargets();
+    notifyMiniGrid();
+  }
+
   function setMiniGridCount(count) {
     const value = Math.max(0, Math.min(32, Math.round(Number(count) || 0)));
     miniGridState.count = value;
+    miniGridState.pageIndex = 0;
+    if (value <= 0) {
+      stopMiniGridAutoRefresh();
+      stopMiniGridPositionRefresh();
+    }
     if (miniGridState.enabled && miniGridState.roundInfo) {
       if (value > 0) {
         prepareMiniGridRound(miniGridState.roundInfo);
@@ -311231,6 +311588,8 @@ function normalizeBroadcastTitle(...values) {
     miniGridState.enabled = !!enabled;
     if (count !== undefined) miniGridState.count = Math.max(0, Math.min(32, Math.round(Number(count) || 0)));
     if (!miniGridState.enabled) {
+      stopMiniGridAutoRefresh();
+      stopMiniGridPositionRefresh();
       removeMiniGridStreamTargets();
       miniGridState.loading = false;
       notifyMiniGrid();
@@ -311252,6 +311611,10 @@ function normalizeBroadcastTitle(...values) {
     game.pgn = pgn;
     game.moves = Math.ceil(countMainlinePlies(pgn) / 2);
     game._obgGridLive = miniGridGameIsLive(game, game._obgRound);
+    game._obgPgnUpdatedAt = Date.now();
+    // When Playing-only mode is active, a finished game can leave the filtered
+    // page immediately; keep the page's stream targets aligned with that list.
+    if (miniGridState.playingOnly) syncMiniGridStreamTargets();
     refreshVisibleGameFromLive(game, pgn);
     notifyMiniGrid();
   }
@@ -311487,6 +311850,7 @@ function normalizeBroadcastTitle(...values) {
     refreshVisibleGameFromLive(target.game, pgn);
     const cachedPgn = withBroadcastIdentity(pgn, target.gameKey, stream.roundId, target.game.id);
     target.game.pgn = cachedPgn;
+    target.game._obgPgnUpdatedAt = Date.now();
     target.game._obgGridLive = miniGridGameIsLive(target.game, target.round);
     writePersistentCache("gamePgn:" + target.game.id, {
       pgn: cachedPgn,
@@ -312226,6 +312590,8 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
     },
     setEnabled: setMiniGridEnabled,
     setCount: setMiniGridCount,
+    setPage: setMiniGridPage,
+    setPlayingOnly: setMiniGridPlayingOnly,
     getSnapshot: miniGridSnapshot,
     refreshNow: refreshMiniGridNow,
     async watch(gameId, button) {
@@ -312252,6 +312618,8 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
     try { state.observer?.disconnect(); } catch (_) {}
     try { state.gameObserver?.disconnect(); } catch (_) {}
     try { state.chapterObserver?.disconnect(); } catch (_) {}
+    stopMiniGridAutoRefresh();
+    stopMiniGridPositionRefresh();
     for (const roundId of Array.from(state.liveStreams.keys())) {
       stopLiveRoundStream(roundId);
     }
@@ -313223,6 +313591,7 @@ td.ovw-pl{display:table-cell}
   // changes the checkbox, their choice is retained across reloads.
   const ENABLE_KEY = "olympus.study.broadcastMiniGrid.enabled.v2";
   const COUNT_KEY = "olympus.study.broadcastMiniGrid.count.v1";
+  const PLAYING_ONLY_KEY = "olympus.study.broadcastMiniGrid.playingOnly.v1";
   const STYLE_ID = "olympus-study-live-board-grid-style";
   const SHELL_ID = "olympusStudyLiveBoardGrid";
   const CARD_MIN = 220;
@@ -313230,10 +313599,12 @@ td.ovw-pl{display:table-cell}
   const cardNodes = new Map();
   const clockStates = new Map();
   const sharedClockChecks = new Map(); // cache position match checks; no full PGN parse per frame
-  let shell, title, subline, statusPill, refreshButton, grid, empty, warning, studyLayout;
+  let shell, title, subline, statusPill, refreshButton, playingToggle, grid, empty, warning, studyLayout;
+  let pager, previousPageButton, nextPageButton, pageLabel;
   let enabledInput, countSelect, recommendation;
   let selectedCount = 8;
   let enabled = false;
+  let playingOnly = false;
   let lastSnapshot = null;
   let unsubscribe = null;
 
@@ -313275,8 +313646,21 @@ td.ovw-pl{display:table-cell}
 #${SHELL_ID} .obg-mini-refresh:hover:not(:disabled){background:rgba(68,132,210,.25);border-color:rgba(125,190,255,.48)}
 #${SHELL_ID} .obg-mini-refresh:disabled{opacity:.48;cursor:wait}
 #${SHELL_ID} .obg-mini-refresh.is-refreshing .obg-mini-refresh-icon{display:inline-block;animation:obgMiniRefreshSpin .8s linear infinite}
+#${SHELL_ID} .obg-mini-playing-toggle{display:inline-flex;align-items:center;gap:5px;min-height:24px;padding:3px 7px;border:1px solid rgba(145,158,185,.2);border-radius:7px;background:rgba(255,255,255,.045);color:#aeb8cf;font:800 9px/1.1 ui-sans-serif,system-ui,sans-serif;white-space:nowrap;cursor:pointer;transition:background .16s ease,border-color .16s ease,color .16s ease}
+#${SHELL_ID} .obg-mini-playing-track{position:relative;display:inline-block;width:25px;height:14px;flex:0 0 25px;border-radius:999px;background:#454b5b;transition:background .16s ease}
+#${SHELL_ID} .obg-mini-playing-track:after{content:"";position:absolute;top:2px;left:2px;width:10px;height:10px;border-radius:50%;background:#d5d9e2;transition:transform .16s ease,background .16s ease}
+#${SHELL_ID} .obg-mini-playing-toggle.is-on{border-color:rgba(67,190,111,.38);background:rgba(44,157,83,.12);color:#b8f3ca}
+#${SHELL_ID} .obg-mini-playing-toggle.is-on .obg-mini-playing-track{background:#279653}
+#${SHELL_ID} .obg-mini-playing-toggle.is-on .obg-mini-playing-track:after{transform:translateX(11px);background:#fff}
+#${SHELL_ID} .obg-mini-playing-toggle:focus-visible{outline:2px solid rgba(100,190,255,.8);outline-offset:2px}
 @keyframes obgMiniRefreshSpin{to{transform:rotate(360deg)}}
 #${SHELL_ID} .obg-mini-summary{color:#aab6d4;font-size:11px;line-height:1.45;margin-bottom:12px}
+#${SHELL_ID} .obg-mini-pager{display:flex;align-items:center;justify-content:flex-end;gap:7px;margin:0 0 10px}
+#${SHELL_ID} .obg-mini-pager[hidden]{display:none!important}
+#${SHELL_ID} .obg-mini-page-btn{min-height:25px;padding:4px 9px;border:1px solid rgba(116,174,235,.26);border-radius:7px;background:rgba(68,112,180,.12);color:#c7dcff;font:800 10px/1.1 ui-sans-serif,system-ui,sans-serif;cursor:pointer}
+#${SHELL_ID} .obg-mini-page-btn:hover:not(:disabled){background:rgba(68,132,210,.24);border-color:rgba(125,190,255,.45)}
+#${SHELL_ID} .obg-mini-page-btn:disabled{opacity:.35;cursor:default}
+#${SHELL_ID} .obg-mini-page-label{min-width:76px;color:#aab6d4;font-size:10px;font-weight:800;text-align:center;font-variant-numeric:tabular-nums}
 #${SHELL_ID} .obg-mini-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(${CARD_MIN}px,1fr));gap:11px;align-items:start}
 #${SHELL_ID} .obg-mini-card{min-width:0;padding:8px;border:1px solid rgba(125,153,220,.22);border-radius:11px;background:linear-gradient(155deg,rgba(31,42,79,.9),rgba(16,24,51,.95));box-shadow:0 4px 12px rgba(0,0,0,.17)}
 #${SHELL_ID} .obg-mini-card-head{display:flex;align-items:center;justify-content:space-between;gap:5px;min-height:23px;margin-bottom:5px}
@@ -313380,11 +313764,19 @@ td.ovw-pl{display:table-cell}
               <button type="button" class="obg-mini-refresh" data-mini-refresh title="Fetch the latest round position and clock data now">
                 <span class="obg-mini-refresh-icon" aria-hidden="true">↻</span><span data-mini-refresh-label>Refresh</span>
               </button>
+              <button type="button" class="obg-mini-playing-toggle" data-mini-playing-toggle role="switch" aria-checked="false" title="Show only games currently playing without a declared result">
+                <span class="obg-mini-playing-track" aria-hidden="true"></span><span>Playing</span>
+              </button>
               <span class="obg-mini-status" data-mini-status>LIVE BOARDS</span>
             </div>
           </div>
           <div class="obg-mini-summary" data-mini-summary>Live boards from the selected Lichess tournament.</div>
           <div class="obg-mini-warning" data-mini-warning hidden></div>
+          <div class="obg-mini-pager" data-mini-pager hidden>
+            <button type="button" class="obg-mini-page-btn" data-mini-prev disabled>‹ Previous</button>
+            <span class="obg-mini-page-label" data-mini-page-label>Page 1 / 1</span>
+            <button type="button" class="obg-mini-page-btn" data-mini-next disabled>Next ›</button>
+          </div>
           <div class="obg-mini-grid" data-mini-grid></div>
           <div class="obg-mini-empty" data-mini-empty hidden></div>
           <div class="obg-mini-footer">Lightweight broadcast view · No engine evaluations · Use Watch to open the game in the normal Study chapter pipeline.</div>
@@ -313400,6 +313792,20 @@ td.ovw-pl{display:table-cell}
     subline = shell.querySelector("[data-mini-summary]");
     statusPill = shell.querySelector("[data-mini-status]");
     refreshButton = shell.querySelector("[data-mini-refresh]");
+    playingToggle = shell.querySelector("[data-mini-playing-toggle]");
+    if (playingToggle && playingToggle.dataset.bound !== "1") {
+      playingToggle.dataset.bound = "1";
+      playingToggle.addEventListener("click", () => {
+        const next = playingToggle.getAttribute("aria-checked") !== "true";
+        storageSet(PLAYING_ONLY_KEY, next ? "true" : "false");
+        const bridge = BRIDGE();
+        if (bridge?.setPlayingOnly) bridge.setPlayingOnly(next);
+        else {
+          playingToggle.setAttribute("aria-checked", String(next));
+          playingToggle.classList.toggle("is-on", next);
+        }
+      });
+    }
     if (refreshButton && refreshButton.dataset.bound !== "1") {
       refreshButton.dataset.bound = "1";
       refreshButton.addEventListener("click", async () => {
@@ -313418,6 +313824,26 @@ td.ovw-pl{display:table-cell}
       });
     }
     grid = shell.querySelector("[data-mini-grid]");
+    pager = shell.querySelector("[data-mini-pager]");
+    previousPageButton = shell.querySelector("[data-mini-prev]");
+    nextPageButton = shell.querySelector("[data-mini-next]");
+    pageLabel = shell.querySelector("[data-mini-page-label]");
+    if (previousPageButton && previousPageButton.dataset.bound !== "1") {
+      previousPageButton.dataset.bound = "1";
+      previousPageButton.addEventListener("click", () => {
+        const bridge = BRIDGE();
+        const snap = bridge?.getSnapshot?.();
+        if (bridge && snap) bridge.setPage?.((Number(snap.pageIndex) || 0) - 1);
+      });
+    }
+    if (nextPageButton && nextPageButton.dataset.bound !== "1") {
+      nextPageButton.dataset.bound = "1";
+      nextPageButton.addEventListener("click", () => {
+        const bridge = BRIDGE();
+        const snap = bridge?.getSnapshot?.();
+        if (bridge && snap) bridge.setPage?.((Number(snap.pageIndex) || 0) + 1);
+      });
+    }
     empty = shell.querySelector("[data-mini-empty]");
     warning = shell.querySelector("[data-mini-warning]");
     addStyle();
@@ -313434,50 +313860,94 @@ td.ovw-pl{display:table-cell}
     return "assets/pieces/" + code + ".png";
   }
 
+  function miniGridFenPlyCount(fen) {
+    const fields = String(fen || "").trim().split(/\s+/);
+    if (fields.length < 6 || !/^[wb]$/.test(fields[1])) return -1;
+    const fullMove = Number(fields[5]);
+    if (!Number.isFinite(fullMove) || fullMove < 1) return -1;
+    return ((fullMove - 1) * 2) + (fields[1] === "b" ? 1 : 0);
+  }
+
+  function miniGridRawLastMove(game) {
+    const raw = game?.raw?.lastMove || game?.raw?.last_move || null;
+    if (raw && typeof raw === "object" && raw.from && raw.to) {
+      return { from: String(raw.from), to: String(raw.to) };
+    }
+    if (typeof raw === "string") {
+      const match = raw.trim().match(/^([a-h][1-8])[- ]?([a-h][1-8])/i);
+      if (match) return { from: match[1].toLowerCase(), to: match[2].toLowerCase() };
+    }
+    return null;
+  }
+
   function parsePosition(game) {
     const pgn = String(game?.pgn || "");
     const roundKey = String(game?._obgRound?.id || game?._obgRound?.roundId || "");
-    const rawFen = String(game?.raw?.fen || game?.raw?.position || "");
+    const rawFen = String(game?.raw?.fen || game?.raw?.position || game?.fen || "").trim();
     const cacheKey = roundKey + "|" + String(game?.id || "") + "|" + rawFen + "|" + pgn;
     const cached = positionCache.get(cacheKey);
     if (cached) return cached;
 
-    let chess = null;
-    let parsed = false;
+    let pgnPosition = null;
+    let fenPosition = null;
+
+    // Parse the PGN independently so we can compare its move depth with the
+    // current server FEN instead of blindly preferring a valid but stale PGN.
     try {
-      if (typeof Chess === "function") {
-        chess = new Chess();
-        if (pgn && typeof chess.load_pgn === "function") {
-          parsed = chess.load_pgn(pgn, { sloppy: true }) !== false;
-        } else if (pgn && typeof chess.loadPgn === "function") {
-          parsed = chess.loadPgn(pgn, { sloppy: true }) !== false;
+      if (pgn && typeof Chess === "function") {
+        const pgnChess = new Chess();
+        let loaded = false;
+        if (typeof pgnChess.load_pgn === "function") {
+          loaded = pgnChess.load_pgn(pgn, { sloppy: true }) !== false;
+        } else if (typeof pgnChess.loadPgn === "function") {
+          loaded = pgnChess.loadPgn(pgn, { sloppy: true }) !== false;
         }
-        if (!parsed) {
-          const fen = String(game?.raw?.fen || game?.raw?.position || "");
-          if (fen && typeof chess.load === "function") {
-            chess.load(fen);
-            parsed = true;
+        if (loaded) {
+          const history = pgnChess.history({ verbose: true }) || [];
+          const last = history.length ? history[history.length - 1] : null;
+          pgnPosition = {
+            board: pgnChess.board(),
+            lastMove: last ? { from: last.from, to: last.to } : null,
+            fen: pgnChess.fen(),
+            plies: history.length
+          };
+        }
+      }
+    } catch (_) { pgnPosition = null; }
+
+    // Round JSON's FEN is the current broadcast position. Prefer it when it is
+    // ahead of PGN, or when both describe the same ply and the JSON snapshot is
+    // newer. A newer streamed PGN still wins, so a delayed FEN cannot rewind it.
+    try {
+      if (rawFen && typeof Chess === "function") {
+        const fenChess = new Chess();
+        if (typeof fenChess.load === "function") {
+          const loaded = fenChess.load(rawFen);
+          if (loaded !== false) {
+            const fenPly = miniGridFenPlyCount(rawFen);
+            if (fenPly >= 0) {
+              const samePosition = !!(pgnPosition && pgnPosition.fen === fenChess.fen());
+              fenPosition = {
+                board: fenChess.board(),
+                lastMove: miniGridRawLastMove(game) || (samePosition ? pgnPosition.lastMove : null),
+                fen: fenChess.fen(),
+                plies: fenPly
+              };
+            }
           }
         }
       }
-    } catch (_) { parsed = false; }
+    } catch (_) { fenPosition = null; }
 
     let result = null;
-    if (chess && parsed) {
-      try {
-        const history = chess.history({ verbose: true }) || [];
-        const last = history.length ? history[history.length - 1] : null;
-        result = {
-          board: chess.board(),
-          lastMove: last ? { from: last.from, to: last.to } : null,
-          fen: chess.fen()
-        };
-      } catch (_) {}
-    } else if (!pgn && game?.raw?.fen && typeof Chess === "function") {
-      try {
-        chess = new Chess(game.raw.fen);
-        result = { board: chess.board(), lastMove: null, fen: chess.fen() };
-      } catch (_) {}
+    if (fenPosition && pgnPosition) {
+      const fenAhead = fenPosition.plies > pgnPosition.plies;
+      const pgnAhead = pgnPosition.plies > fenPosition.plies;
+      const fenAt = Number(game?._obgFenSyncAt) || 0;
+      const pgnAt = Number(game?._obgPgnUpdatedAt) || 0;
+      result = fenAhead || (!pgnAhead && fenAt >= pgnAt) ? fenPosition : pgnPosition;
+    } else {
+      result = fenPosition || pgnPosition;
     }
 
     positionCache.set(cacheKey, result);
@@ -313590,7 +314060,7 @@ td.ovw-pl{display:table-cell}
     // As in the main Study clock, only apply thinkTime when it describes the
     // exact position/side-to-move shown by this PGN. Missing FEN metadata is
     // allowed (matching the main clock's existing guard); a mismatch is stale.
-    const rawFen = String(game?.raw?.fen || game?.fen || "").trim().split(/\s+/).slice(0, 2).join(" ");
+    const rawFen = String(game?.raw?.fen || game?.raw?.position || game?.fen || "").trim().split(/\s+/).slice(0, 2).join(" ");
     const position = parsePosition(game);
     const currentFen = String(position?.fen || "").trim().split(/\s+/).slice(0, 2).join(" ");
     if (rawFen && currentFen && rawFen !== currentFen) return null;
@@ -313619,6 +314089,14 @@ td.ovw-pl{display:table-cell}
       sharedClockChecks.set(id, matchCheck);
     }
     if (published && matchCheck?.state === published && matchCheck.pgn === pgn && matchCheck.matches) {
+      // A round-level clock refresh may supply a newer, FEN-matched Lichess
+      // thinkTime. Apply it to the exact shared Study state so the main Study
+      // clock and this mini-board remain on the same timestamp baseline.
+      const sharedThinkTime = getValidatedMiniThinkTime(game);
+      if (sharedThinkTime != null && published.lastThinkTime !== sharedThinkTime) {
+        const syncAt = Number(game?._obgClockSyncAt) || Date.now();
+        engine.applyThinkTime(published, sharedThinkTime, syncAt);
+      }
       if (current !== published) clockStates.set(id, published);
       return published;
     }
@@ -313645,9 +314123,11 @@ td.ovw-pl{display:table-cell}
       clockStates.set(id, current);
       // A same-ply PGN update can carry a fresher, FEN-matched thinkTime.
       // Preserve the old baseline by default, then apply only that verified value.
-      if (thinkTime != null && current.lastThinkTime !== thinkTime) engine.applyThinkTime(current, thinkTime);
+      if (thinkTime != null && current.lastThinkTime !== thinkTime) {
+        engine.applyThinkTime(current, thinkTime, Number(game?._obgClockSyncAt) || Date.now());
+      }
     } else if (thinkTime != null && current.lastThinkTime !== thinkTime) {
-      engine.applyThinkTime(current, thinkTime);
+      engine.applyThinkTime(current, thinkTime, Number(game?._obgClockSyncAt) || Date.now());
     }
 
     if (clockStates.size > 64) clockStates.delete(clockStates.keys().next().value);
@@ -313815,22 +314295,58 @@ td.ovw-pl{display:table-cell}
     title.textContent = tournamentName;
     const games = Array.isArray(snapshot.games) ? snapshot.games.slice() : [];
     games.sort((a, b) => Number(a.boardNo || a.index + 1) - Number(b.boardNo || b.index + 1));
-    const visible = selectedCount > 0 ? games.slice(0, selectedCount) : [];
+    const playingOnly = !!snapshot.playingOnly;
+    const filteredGames = playingOnly ? games.filter(game => isLive(game, snapshot.round)) : games;
+    if (playingToggle) {
+      playingToggle.setAttribute("aria-checked", String(playingOnly));
+      playingToggle.classList.toggle("is-on", playingOnly);
+    }
+
+    // Refresh only the shared clock states that have a genuinely newer server
+    // thinkTime. This includes a watched game even when it is not on this page.
+    const clockEngine = window.__olympusBroadcastClockEngine;
+    if (clockEngine) {
+      games.forEach(game => {
+        const published = clockEngine.getPublishedGameState(String(game?.id || ""));
+        const rawThink = game?.raw?.thinkTime ?? game?.thinkTime;
+        const think = rawThink == null || String(rawThink).trim() === "" ? null : Number(rawThink);
+        if (published && Number.isFinite(think) && think >= 0 && think <= 86400 && published.lastThinkTime !== think) {
+          getMiniClockState(game);
+        }
+      });
+    }
+
+    const pageCount = selectedCount > 0 ? Math.max(1, Math.ceil(filteredGames.length / selectedCount)) : 1;
+    const requestedPageIndex = Number(snapshot.pageIndex) || 0;
+    const pageIndex = Math.max(0, Math.min(pageCount - 1, requestedPageIndex));
+    if (pageIndex !== requestedPageIndex) BRIDGE()?.setPage?.(pageIndex);
+    const pageStart = pageIndex * selectedCount;
+    const visible = selectedCount > 0 ? filteredGames.slice(pageStart, pageStart + selectedCount) : [];
     const activeCount = games.filter(game => isLive(game, snapshot.round)).length;
+    if (pager) {
+      pager.hidden = selectedCount <= 0 || pageCount <= 1;
+      if (pageLabel) pageLabel.textContent = "Page " + (pageIndex + 1) + " / " + pageCount;
+      if (previousPageButton) previousPageButton.disabled = pageIndex <= 0;
+      if (nextPageButton) nextPageButton.disabled = pageIndex >= pageCount - 1;
+    }
     const hasLive = activeCount > 0;
 
     statusPill.textContent = hasLive ? "LIVE ROUND" : "LAST ROUND";
     statusPill.classList.toggle("is-last", !hasLive);
     if (refreshButton) {
-      const refreshing = !!snapshot.refreshing;
+      const refreshing = !!snapshot.refreshing || !!snapshot.positionRefreshing;
       refreshButton.disabled = refreshing || !!snapshot.loading || !snapshot.round || !snapshot.tournament;
       refreshButton.classList.toggle("is-refreshing", refreshing);
       const refreshLabel = refreshButton.querySelector("[data-mini-refresh-label]");
       if (refreshLabel) refreshLabel.textContent = refreshing ? "Refreshing" : "Refresh";
     }
     const total = games.length;
-    subline.textContent = roundName + " · " + visible.length + " shown of " + total +
-      " games · " + (hasLive ? activeCount + " live" : "last available round") +
+    const summaryText = playingOnly
+      ? roundName + " · " + filteredGames.length + " playing of " + total + " games"
+      : roundName + " · " + visible.length + " shown of " + total + " games · " +
+        (hasLive ? activeCount + " live" : "last available round");
+    subline.textContent = summaryText +
+      (pageCount > 1 ? " · page " + (pageIndex + 1) + " of " + pageCount : "") +
       (selectedCount === 0 ? " · board count is set to 0" : "");
 
     warning.hidden = !snapshot.error;
@@ -313867,7 +314383,8 @@ td.ovw-pl{display:table-cell}
       grid.replaceChildren();
       cardNodes.clear();
       empty.hidden = false;
-      empty.textContent = snapshot.loading ? "Loading tournament games…" : "No games were found in this round.";
+      empty.textContent = snapshot.loading ? "Loading tournament games…" :
+        (playingOnly ? "No games are currently playing in this round." : "No games were found in this round.");
       lastSnapshot = snapshot;
       return;
     }
@@ -313917,15 +314434,16 @@ td.ovw-pl{display:table-cell}
       settings.appendChild(enabledRow);
     }
 
-    // Default ON for this update. An explicit choice made after this release
-    // is respected on every subsequent page load.
-    const savedEnabled = storageGet(ENABLE_KEY, null);
-    if (savedEnabled === null) {
-      enabledInput.checked = true;
-      storageSet(ENABLE_KEY, "true");
-    } else {
-      enabledInput.checked = savedEnabled === "true";
-    }
+// Default OFF for first-time users.
+// Remember any explicit ON/OFF choice afterward.
+const savedEnabled = storageGet(ENABLE_KEY, null);
+
+if (savedEnabled === null) {
+  enabledInput.checked = false;
+  storageSet(ENABLE_KEY, "false");
+} else {
+  enabledInput.checked = savedEnabled === "true";
+}
 
     countSelect = settings.querySelector("#obgMiniGridCount");
     if (!countSelect) {
@@ -313999,6 +314517,8 @@ td.ovw-pl{display:table-cell}
     if (!initializeControls() || !enabledInput || !countSelect) return false;
     const bridge = BRIDGE();
     if (!bridge) return false;
+    playingOnly = storageGet(PLAYING_ONLY_KEY, "false") === "true";
+    bridge.setPlayingOnly?.(playingOnly);
     if (unsubscribe) unsubscribe();
     unsubscribe = bridge.subscribe(renderSnapshot);
 
@@ -314026,7 +314546,11 @@ td.ovw-pl{display:table-cell}
   }
 
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) updateMiniClocks();
+    if (!document.hidden) {
+      updateMiniClocks();
+      const bridge = BRIDGE();
+      if (bridge?.setEnabled) bridge.setEnabled(enabled, selectedCount);
+    }
   });
   window.addEventListener("pagehide", () => {
     try { unsubscribe && unsubscribe(); } catch (_) {}
