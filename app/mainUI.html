@@ -310364,6 +310364,11 @@ function normalizeBroadcastTitle(...values) {
     pauseTourActivityPolling();
     clearMiniGridSelection();
     state.selectedTournament = tournament;
+    // Keep the bridge state aligned with the visible Study Engine checkbox.
+    // The normal first-round loader below performs the actual grid preparation,
+    // avoiding a duplicate round request here.
+    const miniGridToggle = document.getElementById("obgMiniGridEnabled");
+    if (miniGridToggle) miniGridState.enabled = !!miniGridToggle.checked;
     miniGridState.tournamentId = String(tournament.id || "");
     state.selectedTourData = null;
     clearGameList();
@@ -310661,6 +310666,8 @@ function normalizeBroadcastTitle(...values) {
         state.currentRound = loaded;
         state.currentGames = loaded.games;
         state.gameIndex = 0;
+        const miniGridToggle = document.getElementById("obgMiniGridEnabled");
+        if (miniGridToggle) miniGridState.enabled = !!miniGridToggle.checked;
         if (loaded.games.length &&
             (!miniGridState.roundInfo ||
              String(loaded.round?.id || "") === String(miniGridState.preferredRoundId || ""))) {
@@ -313212,7 +313219,9 @@ td.ovw-pl{display:table-cell}
   window.__olympusStudyLiveBoardGridInstalled = true;
 
   const BRIDGE = () => window.olympusStudyBroadcastGridBridge;
-  const ENABLE_KEY = "olympus.study.broadcastMiniGrid.enabled.v1";
+  // v2 gives this update a one-time ON-by-default preference. Once the user
+  // changes the checkbox, their choice is retained across reloads.
+  const ENABLE_KEY = "olympus.study.broadcastMiniGrid.enabled.v2";
   const COUNT_KEY = "olympus.study.broadcastMiniGrid.count.v1";
   const STYLE_ID = "olympus-study-live-board-grid-style";
   const SHELL_ID = "olympusStudyLiveBoardGrid";
@@ -313891,86 +313900,109 @@ td.ovw-pl{display:table-cell}
 
   function initializeControls() {
     const settings = document.getElementById("studySfSettings");
-    if (!settings) return;
-    if (settings.querySelector("#obgMiniGridEnabled")) {
-      enabledInput = settings.querySelector("#obgMiniGridEnabled");
-      countSelect = settings.querySelector("#obgMiniGridCount");
-      recommendation = settings.querySelector(".obg-mini-count-row .sf-val");
-      return;
+    if (!settings) return false;
+
+    enabledInput = settings.querySelector("#obgMiniGridEnabled");
+    if (!enabledInput) {
+      const enabledRow = document.createElement("div");
+      enabledRow.className = "sf-set-row sf-chk";
+      enabledRow.title = "Show lightweight mini boards for the selected Lichess broadcast round beneath the Study workspace. No engine analysis is run on these boards.";
+      const enabledLabel = document.createElement("label");
+      enabledLabel.htmlFor = "obgMiniGridEnabled";
+      enabledLabel.textContent = "Show live broadcast boards";
+      enabledInput = document.createElement("input");
+      enabledInput.type = "checkbox";
+      enabledInput.id = "obgMiniGridEnabled";
+      enabledRow.append(enabledLabel, enabledInput, document.createElement("span"));
+      settings.appendChild(enabledRow);
     }
 
-    const enabledRow = document.createElement("div");
-    enabledRow.className = "sf-set-row sf-chk";
-    enabledRow.title = "Show lightweight mini boards for the selected Lichess broadcast round beneath the Study workspace. No engine analysis is run on these boards.";
-    const enabledLabel = document.createElement("label");
-    enabledLabel.htmlFor = "obgMiniGridEnabled";
-    enabledLabel.textContent = "Show live broadcast boards";
-    enabledInput = document.createElement("input");
-    enabledInput.type = "checkbox";
-    enabledInput.id = "obgMiniGridEnabled";
-    enabledInput.checked = storageGet(ENABLE_KEY, "false") === "true";
-    const trailing = document.createElement("span");
-    enabledRow.append(enabledLabel, enabledInput, trailing);
-
-    const countRow = document.createElement("div");
-    countRow.className = "sf-set-row obg-mini-count-row";
-    countRow.title = "Maximum number of boards to draw at once. A lower count uses less memory and less rendering work.";
-    const countLabel = document.createElement("label");
-    countLabel.htmlFor = "obgMiniGridCount";
-    countLabel.textContent = "Mini boards";
-    countSelect = document.createElement("select");
-    countSelect.id = "obgMiniGridCount";
-    countSelect.setAttribute("aria-label", "Number of mini boards to display");
-    for (let i = 0; i <= 32; i++) {
-      const option = document.createElement("option");
-      option.value = String(i);
-      option.textContent = i === 0 ? "0 — Hide" : i + (i === 1 ? " board" : " boards");
-      countSelect.appendChild(option);
+    // Default ON for this update. An explicit choice made after this release
+    // is respected on every subsequent page load.
+    const savedEnabled = storageGet(ENABLE_KEY, null);
+    if (savedEnabled === null) {
+      enabledInput.checked = true;
+      storageSet(ENABLE_KEY, "true");
+    } else {
+      enabledInput.checked = savedEnabled === "true";
     }
-    const savedCount = Number(storageGet(COUNT_KEY, ""));
-    selectedCount = Number.isFinite(savedCount) && savedCount >= 0 && savedCount <= 32
+
+    countSelect = settings.querySelector("#obgMiniGridCount");
+    if (!countSelect) {
+      const countRow = document.createElement("div");
+      countRow.className = "sf-set-row obg-mini-count-row";
+      countRow.title = "Maximum number of boards to draw at once. A lower count uses less memory and less rendering work.";
+      const countLabel = document.createElement("label");
+      countLabel.htmlFor = "obgMiniGridCount";
+      countLabel.textContent = "Mini boards";
+      countSelect = document.createElement("select");
+      countSelect.id = "obgMiniGridCount";
+      countSelect.setAttribute("aria-label", "Number of mini boards to display");
+      for (let i = 0; i <= 32; i++) {
+        const option = document.createElement("option");
+        option.value = String(i);
+        option.textContent = i === 0 ? "0 — Hide" : i + (i === 1 ? " board" : " boards");
+        countSelect.appendChild(option);
+      }
+      const value = document.createElement("span");
+      value.className = "sf-val";
+      countRow.append(countLabel, countSelect, value);
+      settings.appendChild(countRow);
+    }
+
+    const savedCountRaw = storageGet(COUNT_KEY, "");
+    const savedCount = Number(savedCountRaw);
+    selectedCount = savedCountRaw !== "" && Number.isFinite(savedCount) && savedCount >= 0 && savedCount <= 32
       ? savedCount : recommendedCount();
     countSelect.value = String(selectedCount);
-    recommendation = document.createElement("span");
-    recommendation.className = "sf-val";
-    recommendation.textContent = "Rec. " + recommendedCount();
-    countRow.append(countLabel, countSelect, recommendation);
+    recommendation = settings.querySelector(".obg-mini-count-row .sf-val");
+    if (recommendation) recommendation.textContent = "Rec. " + recommendedCount();
 
-    settings.append(enabledRow, countRow);
+    // Bind once, even if the controls were created during an earlier partial
+    // initialisation attempt. This prevents the first user click being missed.
+    if (enabledInput.dataset.obgMiniBound !== "1") {
+      enabledInput.dataset.obgMiniBound = "1";
+      enabledInput.addEventListener("change", () => {
+        enabled = !!enabledInput.checked;
+        storageSet(ENABLE_KEY, enabled ? "true" : "false");
+        const bridge = BRIDGE();
+        if (bridge) bridge.setEnabled(enabled, selectedCount);
+      });
+    }
 
-    enabledInput.addEventListener("change", () => {
-      enabled = enabledInput.checked;
-      storageSet(ENABLE_KEY, enabled);
-      const bridge = BRIDGE();
-      if (bridge) bridge.setEnabled(enabled, selectedCount);
-    });
-    countSelect.addEventListener("change", () => {
-      selectedCount = Math.max(0, Math.min(32, Number(countSelect.value) || 0));
-      storageSet(COUNT_KEY, selectedCount);
-      const bridge = BRIDGE();
-      if (bridge) bridge.setCount(selectedCount);
-    });
+    if (countSelect.dataset.obgMiniBound !== "1") {
+      countSelect.dataset.obgMiniBound = "1";
+      countSelect.addEventListener("change", () => {
+        selectedCount = Math.max(0, Math.min(32, Number(countSelect.value) || 0));
+        storageSet(COUNT_KEY, selectedCount);
+        const bridge = BRIDGE();
+        if (bridge) bridge.setCount(selectedCount);
+      });
+    }
 
-    const compactStyle = document.createElement("style");
-    compactStyle.id = "obg-mini-engine-setting-style";
-    compactStyle.textContent = `
+    if (!document.getElementById("obg-mini-engine-setting-style")) {
+      const compactStyle = document.createElement("style");
+      compactStyle.id = "obg-mini-engine-setting-style";
+      compactStyle.textContent = `
 #studySfSettings .obg-mini-count-row{grid-template-columns:96px minmax(0,1fr) 52px}
 #studySfSettings .obg-mini-count-row select{width:100%;min-width:0;margin:0;padding:4px 7px;height:27px;border-radius:6px;font-size:11px;background:#222747;color:#e8edff;border:1px solid rgba(120,150,220,.3)}
 #studySfSettings #obgMiniGridEnabled{width:16px;height:16px;margin:0;accent-color:#54b6ff;cursor:pointer}
 #studySfSettings .obg-mini-count-row .sf-val{font-size:10px;color:#9eabc9}
 `;
-    document.head.appendChild(compactStyle);
+      document.head.appendChild(compactStyle);
+    }
+    return true;
   }
 
   function init() {
     if (!createShell()) return false;
-    initializeControls();
+    if (!initializeControls() || !enabledInput || !countSelect) return false;
     const bridge = BRIDGE();
     if (!bridge) return false;
     if (unsubscribe) unsubscribe();
     unsubscribe = bridge.subscribe(renderSnapshot);
 
-    enabled = enabledInput.checked;
+    enabled = !!enabledInput.checked;
     const count = Number(countSelect.value);
     selectedCount = Number.isFinite(count) ? count : recommendedCount();
     bridge.setCount(selectedCount);
