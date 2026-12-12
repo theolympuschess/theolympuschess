@@ -309524,12 +309524,297 @@ button.addEventListener("click", openDirectory);
     state.dom.tournamentCount.textContent = visible.length + " tournaments shown · " + state.tournamentItems.length + " loaded";
   }
 
+  // --------------------------------------------------------------------------
+  // Read-only live-game count badges for tournament cards.
+  // Cards are observed lazily; only cards near the visible list are checked.
+  // One request runs at a time, round data is refreshed every 20s, and
+  // tournament/round metadata is refreshed every 60s. No PGN downloads or
+  // additional SSE streams are created by this feature.
+  // --------------------------------------------------------------------------
+  const TOUR_ACTIVITY_REFRESH_MS = 20000;
+  const TOUR_ACTIVITY_META_REFRESH_MS = 60000;
+  const TOUR_ACTIVITY_REQUEST_GAP_MS = 650;
+  const TOUR_ACTIVITY_MAX_VISIBLE = 6;
+  const TOUR_ACTIVITY_MAX_ROUNDS = 2;
+  const TOUR_ACTIVITY_CACHE_TTL = 120000;
+  const tourActivity = {
+    trackers: new Map(),
+    observer: null,
+    timer: 0,
+    busy: false,
+    lastRequestAt: 0,
+    cooldownUntil: 0
+  };
+
+  function tourActivityCacheKey(tournamentId) {
+    return "tourLiveGames:" + String(tournamentId || "");
+  }
+
+  function tourActivityCanRun() {
+    return !!(state.active && state.dom && !state.dom.searchScreen.hidden && !document.hidden);
+  }
+
+  function paintTourActivityBadge(tracker, count) {
+    const value = Math.max(0, Math.floor(Number(count) || 0));
+    tracker.count = value;
+    const badge = tracker.badge;
+    if (!badge) return;
+    badge.hidden = value <= 0;
+    if (value > 0) {
+      const text = badge.querySelector(".obg-tour-ongoing-text");
+      if (text) text.textContent = "ONGOING " + value;
+      badge.title = value + (value === 1 ? " game is" : " games are") + " currently in progress";
+      badge.setAttribute("aria-label", badge.title);
+    }
+  }
+
+  function getTourActivityTracker(tournament, card, badge) {
+    const id = String(tournament?.id || "");
+    if (!id) return null;
+    let tracker = tourActivity.trackers.get(id);
+    if (!tracker) {
+      const cached = readPersistentCache(tourActivityCacheKey(id));
+      const cachedAt = Number(cached?.updatedAt) || 0;
+      const cachedRounds = Array.isArray(cached?.rounds) ? cached.rounds : null;
+      const cachedFresh = cachedAt > 0 && Date.now() - cachedAt < TOUR_ACTIVITY_REFRESH_MS;
+      tracker = {
+        id,
+        tournament,
+        card,
+        badge,
+        visible: false,
+        count: cachedFresh ? Math.max(0, Math.floor(Number(cached?.count) || 0)) : 0,
+        rounds: cachedRounds,
+        updatedAt: cachedAt,
+        nextRoundAt: cachedAt ? cachedAt + TOUR_ACTIVITY_REFRESH_MS : 0,
+        nextTourAt: cachedAt && cachedRounds ? cachedAt + TOUR_ACTIVITY_META_REFRESH_MS : 0,
+        lastAttemptAt: 0
+      };
+      tourActivity.trackers.set(id, tracker);
+    } else {
+      tracker.tournament = tournament;
+      tracker.card = card;
+      tracker.badge = badge;
+    }
+    paintTourActivityBadge(tracker, tracker.count);
+    return tracker;
+  }
+
+  function storeTourActivitySnapshot(tracker) {
+    try {
+      const rounds = (tracker.rounds || []).map(round => ({
+        id: textValue(round?.id, round?.roundId),
+        name: textValue(round?.name),
+        slug: textValue(round?.slug),
+        url: textValue(round?.url),
+        ongoing: round?.ongoing === true,
+        finished: round?.finished === true,
+        finishedAt: round?.finishedAt || null,
+        startsAt: round?.startsAt || null
+      })).filter(round => round.id);
+      writePersistentCache(tourActivityCacheKey(tracker.id), {
+        count: tracker.count,
+        updatedAt: tracker.updatedAt,
+        rounds
+      }, TOUR_ACTIVITY_CACHE_TTL);
+    } catch (_) {}
+  }
+
+  function isActuallyRunningBroadcastGame(game) {
+    if (!game || typeof game !== "object") return false;
+    const result = textValue(game.status, game.result, "*").replace(/½/g, "1/2").trim();
+    if (result !== "*") return false;
+
+    // Lichess Broadcast round JSON supplies thinkTime while a player is
+    // thinking and lastMove once a move has been published. FEN by itself is
+    // deliberately not sufficient: an unstarted pairing may have a start FEN.
+    const hasThinkTime = game.thinkTime !== null && game.thinkTime !== undefined &&
+      String(game.thinkTime).trim() !== "" && Number.isFinite(Number(game.thinkTime));
+    const hasPublishedMove = !!textValue(game.lastMove);
+    return hasThinkTime || hasPublishedMove;
+  }
+
+  async function fetchTourActivityJson(url) {
+    const wait = Math.max(0, TOUR_ACTIVITY_REQUEST_GAP_MS - (Date.now() - tourActivity.lastRequestAt));
+    if (wait) await new Promise(resolve => setTimeout(resolve, wait));
+    if (Date.now() < tourActivity.cooldownUntil) {
+      const error = new Error("Live-game count checks are paused briefly after a Lichess rate limit response.");
+      error.status = 429;
+      throw error;
+    }
+    tourActivity.lastRequestAt = Date.now();
+    const body = await apiRequest(url, "application/json");
+    const data = safeJsonParse(body, null);
+    if (!data || typeof data !== "object") throw new Error("Lichess returned invalid activity data.");
+    return data;
+  }
+
+  function isTourActivityTrackerVisible(tracker) {
+    // The tournament's LIVE / PAST label describes the event, not an individual
+    // board. Verify the round/game JSON for every visible card instead.
+    return !!(tourActivityCanRun() && tracker?.visible && tracker.card?.isConnected);
+  }
+
+  async function refreshTourActivityTracker(tracker) {
+    if (!isTourActivityTrackerVisible(tracker)) return;
+    const now = Date.now();
+
+    if (!Array.isArray(tracker.rounds) || !tracker.nextTourAt || now >= tracker.nextTourAt) {
+      const detail = await fetchTourActivityJson(
+        LICHESS + "/api/broadcast/" + encodeURIComponent(tracker.id)
+      );
+      if (!isTourActivityTrackerVisible(tracker)) return;
+      tracker.rounds = normalizeRoundList(detail, tracker.tournament);
+      tracker.nextTourAt = Date.now() + TOUR_ACTIVITY_META_REFRESH_MS;
+    }
+
+    const activeRounds = (tracker.rounds || []).filter(round =>
+      round?.ongoing === true && round?.finished !== true && !round?.finishedAt &&
+      textValue(round?.id, round?.roundId)
+    ).slice(0, TOUR_ACTIVITY_MAX_ROUNDS);
+
+    if (!activeRounds.length) {
+      tracker.nextRoundAt = tracker.nextTourAt;
+      tracker.updatedAt = Date.now();
+      paintTourActivityBadge(tracker, 0);
+      storeTourActivitySnapshot(tracker);
+      return;
+    }
+
+    let count = 0;
+    for (const round of activeRounds) {
+      if (!isTourActivityTrackerVisible(tracker)) return;
+      const data = await fetchTourActivityJson(roundApiUrl(tracker.tournament, round));
+      if (!isTourActivityTrackerVisible(tracker)) return;
+      const actualRound = data?.round || round;
+      const roundStillRunning = actualRound?.ongoing !== false && actualRound?.finished !== true && !actualRound?.finishedAt;
+      if (!roundStillRunning) {
+        tracker.rounds = (tracker.rounds || []).map(item =>
+          String(item?.id || item?.roundId) === String(round.id || round.roundId)
+            ? { ...item, ongoing: false, finished: true, finishedAt: actualRound?.finishedAt || item?.finishedAt }
+            : item
+        );
+        continue;
+      }
+      const games = Array.isArray(data?.games) ? data.games : [];
+      count += games.filter(isActuallyRunningBroadcastGame).length;
+    }
+
+    tracker.nextRoundAt = Date.now() + TOUR_ACTIVITY_REFRESH_MS;
+    tracker.updatedAt = Date.now();
+    paintTourActivityBadge(tracker, count);
+    storeTourActivitySnapshot(tracker);
+  }
+
+  function scheduleTourActivityPump(delay = 0) {
+    if (!tourActivityCanRun()) {
+      if (tourActivity.timer) clearTimeout(tourActivity.timer);
+      tourActivity.timer = 0;
+      return;
+    }
+    if (tourActivity.timer) clearTimeout(tourActivity.timer);
+    tourActivity.timer = setTimeout(runTourActivityPump, Math.max(0, delay));
+  }
+
+  async function runTourActivityPump() {
+    tourActivity.timer = 0;
+    if (!tourActivityCanRun() || tourActivity.busy) return;
+    updateTourActivityVisibilityFallback();
+    if (Date.now() < tourActivity.cooldownUntil) {
+      scheduleTourActivityPump(tourActivity.cooldownUntil - Date.now());
+      return;
+    }
+
+    const visible = Array.from(tourActivity.trackers.values())
+      .filter(tracker => isTourActivityTrackerVisible(tracker))
+      .sort((a, b) => (a.lastAttemptAt || 0) - (b.lastAttemptAt || 0))
+      .slice(0, TOUR_ACTIVITY_MAX_VISIBLE);
+    if (!visible.length) return;
+
+    const now = Date.now();
+    const due = visible.filter(tracker =>
+      !tracker.nextRoundAt || !tracker.nextTourAt ||
+      now >= tracker.nextRoundAt || now >= tracker.nextTourAt
+    );
+    if (!due.length) {
+      const nextAt = Math.min(...visible.map(tracker => Math.min(
+        tracker.nextRoundAt || now, tracker.nextTourAt || now
+      )));
+      scheduleTourActivityPump(Math.max(500, Math.min(5000, nextAt - now)));
+      return;
+    }
+
+    const tracker = due[0];
+    tracker.lastAttemptAt = now;
+    tourActivity.busy = true;
+    try {
+      await refreshTourActivityTracker(tracker);
+    } catch (error) {
+      if (error?.status === 429) {
+        tourActivity.cooldownUntil = Date.now() + 60000;
+        visible.forEach(item => {
+          item.nextRoundAt = tourActivity.cooldownUntil;
+          item.nextTourAt = tourActivity.cooldownUntil;
+        });
+      } else {
+        tracker.nextRoundAt = Date.now() + 45000;
+        tracker.nextTourAt = Math.max(tracker.nextTourAt || 0, Date.now() + 45000);
+        console.warn("Olympus Broadcast Games: live-game count check failed", error);
+      }
+    } finally {
+      tourActivity.busy = false;
+    }
+    scheduleTourActivityPump(700);
+  }
+
+  function setupTourActivityObserver(scrollRoot) {
+    if (tourActivity.observer) tourActivity.observer.disconnect();
+    if ("IntersectionObserver" in window) {
+      tourActivity.observer = new IntersectionObserver(entries => {
+        entries.forEach(entry => {
+          const id = String(entry.target?.dataset?.tourId || "");
+          const tracker = tourActivity.trackers.get(id);
+          if (!tracker) return;
+          tracker.visible = !!entry.isIntersecting;
+          if (tracker.visible && Date.now() - (tracker.updatedAt || 0) > 8000) {
+            tracker.nextRoundAt = Math.min(tracker.nextRoundAt || Date.now(), Date.now());
+          }
+        });
+        scheduleTourActivityPump(0);
+      }, { root: scrollRoot, rootMargin: "65px 0px" });
+    }
+  }
+
+  function updateTourActivityVisibilityFallback() {
+    if (tourActivity.observer || !state.dom?.tournamentScroll) return;
+    const root = state.dom.tournamentScroll.getBoundingClientRect();
+    tourActivity.trackers.forEach(tracker => {
+      const card = tracker.card;
+      if (!card?.isConnected) { tracker.visible = false; return; }
+      const rect = card.getBoundingClientRect();
+      tracker.visible = rect.bottom >= root.top - 65 && rect.top <= root.bottom + 65;
+    });
+  }
+
+  function pauseTourActivityPolling() {
+    if (tourActivity.timer) clearTimeout(tourActivity.timer);
+    tourActivity.timer = 0;
+  }
+
   function tournamentCard(tournament) {
     const card = el("button", "obg-tour-card");
     card.type = "button";
     card.dataset.tourId = tournament.id;
     const main = el("span", "obg-tour-main");
     const title = el("span", "obg-tour-title", tournament.name);
+    const activityBadge = el("span", "obg-tour-ongoing");
+    activityBadge.hidden = true;
+    activityBadge.append(
+      el("i", "obg-tour-ongoing-dot"),
+      el("span", "obg-tour-ongoing-text", "ONGOING 0")
+    );
+    activityBadge.setAttribute("aria-live", "polite");
+    title.append(document.createTextNode(" "), activityBadge);
     const metadata = el("span", "obg-tour-meta");
     metadata.appendChild(el("span", "obg-tour-date", tournament.date || "Date unavailable"));
     if (tournament.location) metadata.appendChild(el("span", "obg-tour-location", "📍 " + tournament.location));
@@ -309540,6 +309825,8 @@ button.addEventListener("click", openDirectory);
     const status = el("span", "obg-tour-status obg-status-" + tournament.status, tournament.status.toUpperCase());
     const arrow = el("span", "obg-tour-arrow", "›");
     card.append(main, status, arrow);
+    const activityTracker = getTourActivityTracker(tournament, card, activityBadge);
+    if (activityTracker && tourActivity.observer) tourActivity.observer.observe(card);
     card.addEventListener("click", () => openTournament(tournament));
     return card;
   }
@@ -309558,6 +309845,7 @@ button.addEventListener("click", openDirectory);
     }
     paintTournamentCount();
     state.dom.searchMore.hidden = !state.searchHasMore;
+    scheduleTourActivityPump(0);
   }
 
   function queryPlaceholder(query) {
@@ -310073,6 +310361,7 @@ function normalizeBroadcastTitle(...values) {
     const requestId = state.detailRequestId;
     try { state.detailController?.abort(); } catch (_) {}
     state.detailController = new AbortController();
+    pauseTourActivityPolling();
     clearMiniGridSelection();
     state.selectedTournament = tournament;
     miniGridState.tournamentId = String(tournament.id || "");
@@ -310112,12 +310401,12 @@ function normalizeBroadcastTitle(...values) {
     }
   }
 
-  async function getRoundPgnText(round, roundId, signal = null) {
-    let roundPgn = state.roundPgnMemory.get(roundId);
+  async function getRoundPgnText(round, roundId, signal = null, forceFresh = false) {
+    let roundPgn = forceFresh ? null : state.roundPgnMemory.get(roundId);
     if (typeof roundPgn === "string" && roundPgn) return roundPgn;
 
     const cacheKey = "roundPgn:" + roundId;
-    const cachedRound = readPersistentCache(cacheKey);
+    const cachedRound = forceFresh ? null : readPersistentCache(cacheKey);
     if (typeof cachedRound === "string" && cachedRound) {
       roundPgn = cachedRound;
     } else {
@@ -310257,18 +310546,18 @@ function normalizeBroadcastTitle(...values) {
     });
   }
 
-  async function fetchRoundInfo(round, index) {
+  async function fetchRoundInfo(round, index, forceFresh = false, forcePgn = false) {
     const id = textValue(round?.id, round?.roundId);
     const cacheKey = "roundInfo:" + id;
     const url = roundApiUrl(state.selectedTourData, round);
     const ttl = (round?.finished || round?.finishedAt) ? CACHE_TTL.roundFinished : CACHE_TTL.roundLive;
-    const data = await fetchJsonCached(url, cacheKey, ttl, state.detailController?.signal);
+    const data = await fetchJsonCached(url, cacheKey, ttl, state.detailController?.signal, forceFresh);
     const actualRound = data?.round || round;
     const games = Array.isArray(data?.games) ? data.games : (Array.isArray(round?.games) ? round.games : []);
     const normalizedGames = games.map((game, gameIndex) => normalizeGame(game, actualRound, gameIndex, state.selectedTournament));
     const roundPhotos = data?.photos && typeof data.photos === "object" ? data.photos : {};
     const metaKey = "roundGamesMeta:" + id;
-    const cachedMeta = readPersistentCache(metaKey);
+    const cachedMeta = forcePgn ? null : readPersistentCache(metaKey);
     let restoredCount = 0;
     if (Array.isArray(cachedMeta)) {
       const metaById = new Map(cachedMeta.map(item => [String(item.id), item]));
@@ -310292,9 +310581,9 @@ function normalizeBroadcastTitle(...values) {
     // rows with exact player ratings, result, move count, ECO and opening.
     // A compact metadata snapshot makes subsequent visits instant without
     // needing to download the entire round PGN again.
-    if (normalizedGames.length && restoredCount < normalizedGames.length) {
+    if (normalizedGames.length && (forcePgn || restoredCount < normalizedGames.length)) {
       try {
-        const roundPgn = await getRoundPgnText(actualRound, id, state.detailController?.signal);
+        const roundPgn = await getRoundPgnText(actualRound, id, state.detailController?.signal, forcePgn);
         enrichRoundGames(normalizedGames, roundPgn);
         const metadata = normalizedGames.map(game => ({
                     white: game.white,
@@ -310655,7 +310944,9 @@ function normalizeBroadcastTitle(...values) {
     generation: 0,
     listeners: new Set(),
     pgnRoundId: "",
-    pgnPromise: null
+    pgnPromise: null,
+    refreshing: false,
+    lastManualRefreshAt: 0
   };
 
   function miniGridSnapshot() {
@@ -310666,6 +310957,7 @@ function normalizeBroadcastTitle(...values) {
       round: miniGridState.roundInfo?.round || null,
       games: miniGridState.roundInfo?.games || [],
       loading: miniGridState.loading,
+      refreshing: miniGridState.refreshing,
       error: miniGridState.error
     };
   }
@@ -310699,6 +310991,7 @@ function normalizeBroadcastTitle(...values) {
     miniGridState.preferredRoundId = "";
     miniGridState.tournamentId = "";
     miniGridState.loading = false;
+    miniGridState.refreshing = false;
     miniGridState.error = "";
     miniGridState.pgnRoundId = "";
     miniGridState.pgnPromise = null;
@@ -310866,6 +311159,49 @@ function normalizeBroadcastTitle(...values) {
       miniGridState.error = error?.message || "Could not load the selected broadcast round.";
       miniGridState.loading = false;
       notifyMiniGrid();
+    }
+  }
+
+
+  // Manual mini-grid refresh: force one fresh round JSON + one fresh round PGN
+  // request, then reuse the existing board renderer and live-stream targets.
+  // This is user-triggered only; it creates no per-game requests or new streams.
+  async function refreshMiniGridNow() {
+    const current = miniGridState.roundInfo;
+    if (!miniGridState.enabled || !current?.round || miniGridState.refreshing) return false;
+    if (Date.now() - miniGridState.lastManualRefreshAt < 5000) return false;
+
+    const round = current.round;
+    const roundId = textValue(round?.id, round?.roundId);
+    const tournamentId = String(state.selectedTournament?.id || "");
+    if (!roundId || !tournamentId || tournamentId !== String(miniGridState.tournamentId || "")) return false;
+
+    miniGridState.lastManualRefreshAt = Date.now();
+    const generation = ++miniGridState.generation;
+    miniGridState.refreshing = true;
+    miniGridState.error = "";
+    notifyMiniGrid();
+
+    try {
+      const index = state.rounds.findIndex(item => String(item?.id || item?.roundId || "") === roundId);
+      const fresh = await fetchRoundInfo(round, index >= 0 ? index : Number(current.index) || 0, true, true);
+      if (generation !== miniGridState.generation || !miniGridState.enabled ||
+          tournamentId !== String(state.selectedTournament?.id || "")) return false;
+
+      miniGridState.roundInfo = fresh;
+      await prepareMiniGridRound(fresh);
+      return generation === miniGridState.generation && !miniGridState.error;
+    } catch (error) {
+      if (generation === miniGridState.generation) {
+        miniGridState.loading = false;
+        miniGridState.error = error?.message || "Could not refresh the live broadcast boards.";
+      }
+      return false;
+    } finally {
+      if (generation === miniGridState.generation) {
+        miniGridState.refreshing = false;
+        notifyMiniGrid();
+      }
     }
   }
 
@@ -311381,6 +311717,7 @@ function normalizeBroadcastTitle(...values) {
     clearGameList();
     state.dom.gamesScreen.hidden = true;
     state.dom.searchScreen.hidden = false;
+    scheduleTourActivityPump(0);
     if (clearQuery) {
       state.query = "";
       state.dom.searchInput.value = "";
@@ -311411,7 +311748,9 @@ function normalizeBroadcastTitle(...values) {
       state.dom.tab.setAttribute("aria-selected", "true");
       state.dom.panel.classList.add("obg-show");
       if (!state.tournamentItems.length && !state.searchBusy) loadTournamentPage(false, false);
+      scheduleTourActivityPump(0);
     } else {
+      pauseTourActivityPolling();
       state.dom.panel.classList.remove("obg-show");
     }
   }
@@ -311542,6 +311881,11 @@ function normalizeBroadcastTitle(...values) {
       #${ROOT} .obg-tour-card:hover { transform:translateY(-1px); border-color:rgba(255,218,91,.46); background:linear-gradient(110deg,rgba(47,75,132,.68),rgba(32,46,91,.9)); }
       #${ROOT} .obg-tour-main { display:flex; flex:1 1 auto; min-width:0; flex-direction:column; gap:5px; }
       #${ROOT} .obg-tour-title { color:#f6f7ff; font-size:14px; line-height:1.32; font-weight:900; overflow-wrap:anywhere; }
+      #${ROOT} .obg-tour-ongoing { display:inline-flex; vertical-align:middle; align-items:center; gap:4px; margin-left:5px; padding:2px 5px; border:1px solid rgba(239,100,120,.24); border-radius:5px; color:#f3a0aa; background:rgba(166,48,68,.12); font-size:8px; line-height:1.1; font-weight:950; letter-spacing:.025em; white-space:nowrap; position:relative; top:-1px; }
+      #${ROOT} .obg-tour-ongoing[hidden] { display:none!important; }
+      #${ROOT} .obg-tour-ongoing-dot { width:5px; height:5px; flex:0 0 5px; border-radius:50%; background:#ed7183; animation:obg-tour-pulse 1.25s ease-in-out infinite; }
+      @keyframes obg-tour-pulse { 0%,100% { opacity:.55; } 50% { opacity:1; } }
+      @media(prefers-reduced-motion:reduce) { #${ROOT} .obg-tour-ongoing-dot { animation:none; } }
       #${ROOT} .obg-tour-meta { display:flex; flex-wrap:wrap; gap:4px 10px; color:#9eafd2; font-size:10px; font-weight:700; line-height:1.4; }
       #${ROOT} .obg-tour-date { color:#d6c77e; }
       #${ROOT} .obg-tour-location { color:#a5d3f4; }
@@ -311757,6 +312101,7 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
       selectedTourSub, gameCount, gameScroll, gameList, gameMore,
       gameProgress, gameProgressLabel, status
     };
+    setupTourActivityObserver(tournamentScroll);
 
     tab.addEventListener("click", () => setPaneActive(true));
     searchGamesTab.addEventListener("click", () => setPaneActive(false));
@@ -311847,6 +312192,11 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
     return false;
   }
 
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) pauseTourActivityPolling();
+    else scheduleTourActivityPump(0);
+  });
+
   const installObserver = new MutationObserver(() => {
     if (install()) installObserver.disconnect();
   });
@@ -311870,6 +312220,7 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
     setEnabled: setMiniGridEnabled,
     setCount: setMiniGridCount,
     getSnapshot: miniGridSnapshot,
+    refreshNow: refreshMiniGridNow,
     async watch(gameId, button) {
       const info = miniGridState.roundInfo;
       if (!info || !Array.isArray(info.games)) throw new Error("Select a tournament first.");
@@ -311885,6 +312236,8 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
 
   window.addEventListener("pagehide", () => {
     clearTimeout(state.searchTimer);
+    pauseTourActivityPolling();
+    try { tourActivity.observer?.disconnect(); } catch (_) {}
     state.searchRequestId++;
     state.detailRequestId++;
     try { state.searchController?.abort(); } catch (_) {}
@@ -312868,7 +313221,7 @@ td.ovw-pl{display:table-cell}
   const cardNodes = new Map();
   const clockStates = new Map();
   const sharedClockChecks = new Map(); // cache position match checks; no full PGN parse per frame
-  let shell, title, subline, statusPill, grid, empty, warning, studyLayout;
+  let shell, title, subline, statusPill, refreshButton, grid, empty, warning, studyLayout;
   let enabledInput, countSelect, recommendation;
   let selectedCount = 8;
   let enabled = false;
@@ -312908,6 +313261,12 @@ td.ovw-pl{display:table-cell}
 #${SHELL_ID} .obg-mini-status{display:inline-flex;align-items:center;gap:5px;padding:4px 8px;border-radius:20px;background:rgba(50,164,105,.17);border:1px solid rgba(74,222,128,.28);color:#8ce8b1;font-size:9px;font-weight:900;letter-spacing:.06em;white-space:nowrap}
 #${SHELL_ID} .obg-mini-status.is-last{background:rgba(96,132,205,.16);border-color:rgba(140,165,220,.28);color:#bed1ff}
 #${SHELL_ID} .obg-mini-status:before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor;box-shadow:0 0 7px currentColor}
+#${SHELL_ID} .obg-mini-actions{display:flex;align-items:center;justify-content:flex-end;gap:6px;margin-left:auto;flex:0 0 auto}
+#${SHELL_ID} .obg-mini-refresh{display:inline-flex;align-items:center;justify-content:center;gap:4px;min-height:24px;padding:3px 7px;border:1px solid rgba(116,174,235,.28);border-radius:7px;background:rgba(68,112,180,.14);color:#bfdcff;font:850 9px/1.1 ui-sans-serif,system-ui,sans-serif;white-space:nowrap;cursor:pointer;transition:background .15s ease,border-color .15s ease,opacity .15s ease}
+#${SHELL_ID} .obg-mini-refresh:hover:not(:disabled){background:rgba(68,132,210,.25);border-color:rgba(125,190,255,.48)}
+#${SHELL_ID} .obg-mini-refresh:disabled{opacity:.48;cursor:wait}
+#${SHELL_ID} .obg-mini-refresh.is-refreshing .obg-mini-refresh-icon{display:inline-block;animation:obgMiniRefreshSpin .8s linear infinite}
+@keyframes obgMiniRefreshSpin{to{transform:rotate(360deg)}}
 #${SHELL_ID} .obg-mini-summary{color:#aab6d4;font-size:11px;line-height:1.45;margin-bottom:12px}
 #${SHELL_ID} .obg-mini-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(${CARD_MIN}px,1fr));gap:11px;align-items:start}
 #${SHELL_ID} .obg-mini-card{min-width:0;padding:8px;border:1px solid rgba(125,153,220,.22);border-radius:11px;background:linear-gradient(155deg,rgba(31,42,79,.9),rgba(16,24,51,.95));box-shadow:0 4px 12px rgba(0,0,0,.17)}
@@ -313008,7 +313367,12 @@ td.ovw-pl{display:table-cell}
               <span>♟</span>
               <span class="obg-mini-heading-text">Live Tournament Boards</span>
             </div>
-            <span class="obg-mini-status" data-mini-status>LIVE BOARDS</span>
+            <div class="obg-mini-actions">
+              <button type="button" class="obg-mini-refresh" data-mini-refresh title="Fetch the latest round position and clock data now">
+                <span class="obg-mini-refresh-icon" aria-hidden="true">↻</span><span data-mini-refresh-label>Refresh</span>
+              </button>
+              <span class="obg-mini-status" data-mini-status>LIVE BOARDS</span>
+            </div>
           </div>
           <div class="obg-mini-summary" data-mini-summary>Live boards from the selected Lichess tournament.</div>
           <div class="obg-mini-warning" data-mini-warning hidden></div>
@@ -313026,6 +313390,24 @@ td.ovw-pl{display:table-cell}
     title = shell.querySelector(".obg-mini-heading-text");
     subline = shell.querySelector("[data-mini-summary]");
     statusPill = shell.querySelector("[data-mini-status]");
+    refreshButton = shell.querySelector("[data-mini-refresh]");
+    if (refreshButton && refreshButton.dataset.bound !== "1") {
+      refreshButton.dataset.bound = "1";
+      refreshButton.addEventListener("click", async () => {
+        const bridge = BRIDGE();
+        if (!bridge || refreshButton.disabled || typeof bridge.refreshNow !== "function") return;
+        refreshButton.disabled = true;
+        refreshButton.classList.add("is-refreshing");
+        const label = refreshButton.querySelector("[data-mini-refresh-label]");
+        if (label) label.textContent = "Refreshing";
+        try {
+          await bridge.refreshNow();
+        } finally {
+          const latest = bridge.getSnapshot?.();
+          if (latest) renderSnapshot(latest);
+        }
+      });
+    }
     grid = shell.querySelector("[data-mini-grid]");
     empty = shell.querySelector("[data-mini-empty]");
     warning = shell.querySelector("[data-mini-warning]");
@@ -313390,8 +313772,11 @@ td.ovw-pl{display:table-cell}
     }
 
     const pgn = String(game.pgn || "");
-    if (card.dataset.pgn !== pgn) {
+    const rawFen = String(game?.raw?.fen || game?.raw?.position || game?.fen || "");
+    const positionKey = pgn + "\n" + rawFen;
+    if (card.dataset.positionKey !== positionKey) {
       card.dataset.pgn = pgn;
+      card.dataset.positionKey = positionKey;
       const boardWrap = card.querySelector(".obg-mini-board-wrap");
       boardWrap.replaceChildren(createBoardNode(game));
       boardWrap.style.aspectRatio = "1 / 1";
@@ -313427,6 +313812,13 @@ td.ovw-pl{display:table-cell}
 
     statusPill.textContent = hasLive ? "LIVE ROUND" : "LAST ROUND";
     statusPill.classList.toggle("is-last", !hasLive);
+    if (refreshButton) {
+      const refreshing = !!snapshot.refreshing;
+      refreshButton.disabled = refreshing || !!snapshot.loading || !snapshot.round || !snapshot.tournament;
+      refreshButton.classList.toggle("is-refreshing", refreshing);
+      const refreshLabel = refreshButton.querySelector("[data-mini-refresh-label]");
+      if (refreshLabel) refreshLabel.textContent = refreshing ? "Refreshing" : "Refresh";
+    }
     const total = games.length;
     subline.textContent = roundName + " · " + visible.length + " shown of " + total +
       " games · " + (hasLive ? activeCount + " live" : "last available round") +
