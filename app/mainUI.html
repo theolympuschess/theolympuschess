@@ -124832,7 +124832,7 @@ async function applyAssignmentRating(assignmentTitle) {
 
   // ✅ visual feedback for kids
   showRatingDelta(ratingGain);
-addDailyXP(10);   // ⭐ REWARD 10 DAILY XP
+addDailyXP(ratingGain);   // ⭐ ADD THIS
 
     // 📜 XP HISTORY LOG (NEW)
   if (window.logRatingEvent) {
@@ -163035,7 +163035,7 @@ function updateAssignmentTurnDisplay() {
 // ============================================================
 
 const ASSIGNMENT_FREE_HINTS = 10;
-const ASSIGNMENT_HINT_XP_COST = 3;
+const ASSIGNMENT_HINT_XP_COST = 4;
 
 function resetAssignmentHintState(assignment) {
   window.__olympusAssignmentHints = {
@@ -163161,7 +163161,7 @@ function updateAssignmentHintsDisplay() {
 
   button.textContent = alreadyRevealed
     ? "Show Hint"
-    : (state.freeRemaining > 0 ? "Get Hint" : `Buy Hint · ${ASSIGNMENT_HINT_XP_COST} XP`);
+   : (state.freeRemaining > 0 ? "Get Hint" : "Buy Hint");
 
   button.disabled = !!state.busy;
 }
@@ -163223,7 +163223,461 @@ function getAssignmentHintChapterRecord(chapterIndex) {
   };
 }
 
-function useAssignmentHint() {
+// ========================================================
+// 💎 OLYMPUS — ISOLATED BUY HINT CONFIRMATION
+// ========================================================
+
+// ========================================================
+// 💎 OLYMPUS — PURCHASE + PROGRESS ANIMATION
+// ========================================================
+
+function showAssignmentHintPurchaseDialog(xpCost, purchaseNow) {
+
+  return new Promise((resolve) => {
+
+    const overlay = document.createElement("div");
+    overlay.id = "olympusHintPurchaseOverlay";
+
+    Object.assign(overlay.style, {
+      position: "fixed",
+      inset: "0",
+      display: "flex",
+      alignItems: "center",
+      justifyContent: "center",
+      background: "rgba(0,0,0,0.78)",
+      backdropFilter: "blur(5px)",
+      zIndex: "2147483647",
+      padding: "16px",
+      opacity: "1"
+    });
+
+    const card = document.createElement("div");
+
+    Object.assign(card.style, {
+      width: "100%",
+      maxWidth: "360px",
+      padding: "25px",
+      borderRadius: "16px",
+      textAlign: "center",
+      background: "linear-gradient(145deg,#242748,#11152c)",
+      border: "1px solid rgba(255,215,0,0.4)",
+      boxShadow: "0 20px 60px rgba(0,0,0,0.65)",
+      color: "#fff",
+      fontFamily: "inherit",
+      transform: "scale(1)"
+    });
+
+    const icon = document.createElement("div");
+    icon.textContent = "💡";
+    icon.style.fontSize = "38px";
+    icon.style.marginBottom = "12px";
+
+    const title = document.createElement("h3");
+    title.textContent = "Buy Extra Hint?";
+
+    Object.assign(title.style, {
+      color: "#ffd700",
+      fontSize: "21px",
+      marginBottom: "12px"
+    });
+
+    const message = document.createElement("p");
+
+    message.textContent =
+      `Buying this hint will cost ${xpCost} XP from your Daily XP Wallet. Would you like to buy it?`;
+
+    Object.assign(message.style, {
+      color: "#d1d5db",
+      fontSize: "14px",
+      lineHeight: "1.6",
+      marginBottom: "22px"
+    });
+
+    // PROGRESS BAR CONTAINER
+    const progressTrack = document.createElement("div");
+
+    Object.assign(progressTrack.style, {
+      width: "100%",
+      height: "10px",
+      borderRadius: "20px",
+      background: "#343958",
+      overflow: "hidden",
+      marginBottom: "18px",
+      display: "none"
+    });
+
+    const progressBar = document.createElement("div");
+
+    Object.assign(progressBar.style, {
+      width: "0%",
+      height: "100%",
+      borderRadius: "20px",
+      background: "linear-gradient(90deg,#eab308,#ffe66d,#ffd700)",
+      boxShadow: "0 0 12px rgba(255,215,0,0.5)",
+      transition: "width 3000ms linear"
+    });
+
+    progressTrack.appendChild(progressBar);
+
+    // BUTTONS
+    const actions = document.createElement("div");
+
+    Object.assign(actions.style, {
+      display: "flex",
+      gap: "12px"
+    });
+
+    const noBtn = document.createElement("button");
+    noBtn.type = "button";
+    noBtn.textContent = "No";
+
+    Object.assign(noBtn.style, {
+      flex: "1",
+      padding: "11px",
+      border: "1px solid #555a78",
+      borderRadius: "9px",
+      background: "#303452",
+      color: "#fff",
+      fontWeight: "700",
+      cursor: "pointer"
+    });
+
+    const yesBtn = document.createElement("button");
+    yesBtn.type = "button";
+    yesBtn.textContent = `Yes, Buy · ${xpCost} XP`;
+
+    Object.assign(yesBtn.style, {
+      flex: "1.5",
+      padding: "11px",
+      border: "none",
+      borderRadius: "9px",
+      background: "linear-gradient(135deg,#ffe66d,#ffd700)",
+      color: "#17172b",
+      fontWeight: "800",
+      cursor: "pointer"
+    });
+
+    const okBtn = document.createElement("button");
+    okBtn.type = "button";
+    okBtn.textContent = "OK, Got It!";
+
+    Object.assign(okBtn.style, {
+      width: "100%",
+      padding: "11px",
+      border: "none",
+      borderRadius: "9px",
+      background: "#ffd700",
+      color: "#17172b",
+      fontWeight: "800",
+      cursor: "pointer"
+    });
+
+    let finished = false;
+    let processing = false;
+
+    function finish(result) {
+
+      if (finished) return;
+
+      finished = true;
+
+      document.removeEventListener("keydown", handleEscape);
+
+      overlay.remove();
+
+      resolve(result);
+    }
+
+    function handleEscape(e) {
+
+      if (e.key === "Escape" && !processing) {
+        finish({ confirmed: false });
+      }
+
+    }
+
+    function showPurchaseError(result) {
+
+      processing = false;
+
+      progressTrack.style.display = "none";
+
+      icon.textContent = result.stale ? "⚠️" :
+        result.insufficient ? "😔" : "❌";
+
+      title.textContent = result.stale
+        ? "Assignment Changed"
+        : result.insufficient
+          ? "Not Enough XP!"
+          : "Purchase Failed";
+
+      title.style.color = "#ff6475";
+
+      message.textContent = result.stale
+        ? "Your assignment position changed. Please try again."
+        : result.insufficient
+          ? `You need ${xpCost} XP, but you only have ${result.availableXP} XP. Complete more activities to earn XP!`
+          : "Your purchase could not be completed. No XP was deducted.";
+
+      actions.innerHTML = "";
+      actions.appendChild(okBtn);
+
+      okBtn.onclick = () => finish({ confirmed: false });
+
+      okBtn.focus();
+    }
+
+    noBtn.onclick = () => {
+
+      if (!processing) {
+        finish({ confirmed: false });
+      }
+
+    };
+
+    overlay.onclick = (e) => {
+
+      if (e.target === overlay && !processing) {
+        finish({ confirmed: false });
+      }
+
+    };
+
+    // YES — START PURCHASE
+    yesBtn.onclick = () => {
+
+      if (processing || finished) return;
+
+      processing = true;
+
+      yesBtn.disabled = true;
+      noBtn.disabled = true;
+
+      // FIRST CHECK WALLET WITHOUT DEDUCTING
+      let check;
+
+      try {
+        check = purchaseNow(true);
+      } catch (error) {
+        console.error("Hint wallet check failed:", error);
+        check = { ok: false, error: true };
+      }
+
+      if (!check?.ok) {
+        showPurchaseError(check || { error: true });
+        return;
+      }
+
+      // SHOW PROGRESS
+      icon.textContent = "⏳";
+      title.textContent = "Purchasing Your Hint...";
+      title.style.color = "#ffd700";
+
+      message.textContent =
+        "Please wait while we securely process your purchase!";
+
+      actions.style.display = "none";
+
+      progressTrack.style.display = "block";
+      progressBar.style.width = "0%";
+
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          progressBar.style.width = "100%";
+        });
+      });
+
+      // WAIT 3 SECONDS
+      setTimeout(() => {
+
+        // RECHECK AND DEDUCT XP ONLY NOW
+        let result;
+
+        try {
+          result = purchaseNow(false);
+        } catch (error) {
+          console.error("Hint purchase failed:", error);
+          result = { ok: false, error: true };
+        }
+
+        if (!result?.ok) {
+          actions.style.display = "flex";
+          showPurchaseError(result || { error: true });
+          return;
+        }
+
+        // PURCHASE SUCCESSFUL
+        icon.textContent = "✅";
+
+        title.textContent = "Purchase Successful!";
+
+        title.style.color = "#2ed573";
+
+        message.textContent =
+          "Your hint has been purchased successfully! Enjoy your hint!";
+
+        progressTrack.style.display = "none";
+
+        // SHOW SUCCESS, THEN FADE AWAY
+        setTimeout(() => {
+
+          overlay.style.transition = "opacity 1250ms ease";
+          card.style.transition = "opacity 1250ms ease, transform 1250ms ease";
+
+          requestAnimationFrame(() => {
+
+            overlay.style.opacity = "0";
+            card.style.opacity = "0";
+            card.style.transform = "translateY(8px) scale(0.97)";
+
+          });
+
+          setTimeout(() => {
+
+            finish({
+              confirmed: true,
+              remainingXP: result.remainingXP
+            });
+
+          }, 1350);
+
+        }, 1850);
+
+      }, 3000);
+
+    };
+
+    actions.appendChild(noBtn);
+    actions.appendChild(yesBtn);
+
+    card.appendChild(icon);
+    card.appendChild(title);
+    card.appendChild(message);
+    card.appendChild(progressTrack);
+    card.appendChild(actions);
+
+    overlay.appendChild(card);
+
+    document.addEventListener("keydown", handleEscape);
+
+    document.body.appendChild(overlay);
+
+    noBtn.focus();
+
+  });
+
+}
+// ========================================================
+// 💎 OLYMPUS — INSUFFICIENT XP POPUP
+// ========================================================
+
+function showAssignmentHintInsufficientXPDialog(requiredXP, availableXP) {
+
+  return new Promise((resolve) => {
+
+    const overlay = document.createElement("div");
+    overlay.id = "olympusHintInsufficientOverlay";
+
+    Object.assign(overlay.style, {
+      position: "fixed",
+      inset: "0",
+      display: "flex",
+      alignItems: "center",
+      justifyContent: "center",
+      background: "rgba(0,0,0,0.78)",
+      backdropFilter: "blur(5px)",
+      zIndex: "2147483647",
+      padding: "16px"
+    });
+
+    const card = document.createElement("div");
+
+    Object.assign(card.style, {
+      width: "100%",
+      maxWidth: "340px",
+      padding: "25px",
+      borderRadius: "16px",
+      textAlign: "center",
+      background: "linear-gradient(145deg,#242748,#11152c)",
+      border: "1px solid rgba(255,71,87,0.45)",
+      boxShadow: "0 20px 60px rgba(0,0,0,0.65)",
+      color: "#fff",
+      fontFamily: "inherit"
+    });
+
+    const icon = document.createElement("div");
+    icon.textContent = "😔";
+    icon.style.fontSize = "38px";
+    icon.style.marginBottom = "12px";
+
+    const title = document.createElement("h3");
+    title.textContent = "Not Enough XP!";
+
+    Object.assign(title.style, {
+      color: "#ff6475",
+      fontSize: "21px",
+      marginBottom: "12px"
+    });
+
+    const message = document.createElement("p");
+
+    message.textContent =
+      `You need ${requiredXP} XP to buy this hint, but you only have ${availableXP} XP. Complete more activities to earn XP!`;
+
+    Object.assign(message.style, {
+      color: "#d1d5db",
+      fontSize: "14px",
+      lineHeight: "1.6",
+      marginBottom: "20px"
+    });
+
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = "OK, Got It!";
+
+    Object.assign(button.style, {
+      width: "100%",
+      padding: "11px",
+      border: "none",
+      borderRadius: "9px",
+      background: "linear-gradient(135deg,#ffe66d,#ffd700)",
+      color: "#17172b",
+      fontWeight: "800",
+      cursor: "pointer"
+    });
+
+    let finished = false;
+
+    function closeDialog() {
+      if (finished) return;
+
+      finished = true;
+      document.removeEventListener("keydown", handleEscape);
+      overlay.remove();
+      resolve();
+    }
+
+    function handleEscape(e) {
+      if (e.key === "Escape") closeDialog();
+    }
+
+    button.onclick = closeDialog;
+
+    overlay.onclick = (e) => {
+      if (e.target === overlay) closeDialog();
+    };
+
+    document.addEventListener("keydown", handleEscape);
+
+    card.append(icon, title, message, button);
+    overlay.appendChild(card);
+    document.body.appendChild(overlay);
+
+    button.focus();
+  });
+}
+
+async function useAssignmentHint() {
   const state = getAssignmentHintState();
 
   if (state.busy || !currentAssignment || !chess) return;
@@ -163256,50 +163710,117 @@ function useAssignmentHint() {
     state.freeRemaining -= 1;
     state.freeUsed += 1;
   } else {
-    // The localStorage read + write happens in one synchronous click handler,
-    // preventing parallel clicks from spending the same wallet balance twice.
-    state.busy = true;
+
+  state.busy = true;
+  updateAssignmentHintsDisplay();
+
+  try {
+
+    const result = await showAssignmentHintPurchaseDialog(
+      ASSIGNMENT_HINT_XP_COST,
+
+      // CHECK OR COMPLETE PURCHASE
+      (checkOnly) => {
+
+        // VERIFY SAME ASSIGNMENT AND POSITION
+        const latestContext = getCurrentAssignmentHintContext();
+
+        if (
+          window.__olympusAssignmentHints !== state ||
+          state.assignmentId !== String(currentAssignment?.id || "") ||
+          !latestContext ||
+          latestContext.positionKey !== context.positionKey
+        ) {
+          return { ok: false, stale: true };
+        }
+
+        // READ XP WALLET
+        let wallet = {};
+
+        const rawWallet = localStorage.getItem("olympusDailyXP");
+
+        if (rawWallet) {
+          wallet = JSON.parse(rawWallet);
+        }
+
+        if (!wallet || typeof wallet !== "object") {
+          wallet = {};
+        }
+
+        const currentXP = Number(wallet.xp);
+
+        const availableXP = Number.isFinite(currentXP)
+          ? currentXP
+          : 0;
+
+        // CHECK BALANCE
+        if (availableXP < ASSIGNMENT_HINT_XP_COST) {
+
+          return {
+            ok: false,
+            insufficient: true,
+            availableXP
+          };
+
+        }
+
+        // FIRST CHECK DOES NOT DEDUCT XP
+        if (checkOnly) {
+          return { ok: true };
+        }
+
+        // ACTUAL DEDUCTION AFTER PROGRESS
+        wallet.xp = availableXP - ASSIGNMENT_HINT_XP_COST;
+
+        localStorage.setItem(
+          "olympusDailyXP",
+          JSON.stringify(wallet)
+        );
+
+        // REFRESH WALLET
+        if (typeof updateDailyXPUI === "function") {
+          updateDailyXPUI(wallet.xp);
+        }
+
+        return {
+          ok: true,
+          remainingXP: wallet.xp
+        };
+
+      }
+
+    );
+
+    if (!result?.confirmed) {
+      return;
+    }
+
+    // RECORD PURCHASE
+    hintSource = "purchased";
+
+    xpCost = ASSIGNMENT_HINT_XP_COST;
+
+    state.purchasedUsed += 1;
+
+    state.xpSpent += xpCost;
+
+  } catch (error) {
+
+    console.error("Hint purchase error:", error);
+
+    showStatus("❌ Hint purchase failed.", "error");
+
+    return;
+
+  } finally {
+
+    state.busy = false;
+
     updateAssignmentHintsDisplay();
 
-    try {
-      let wallet = {};
-      const rawWallet = localStorage.getItem("olympusDailyXP");
-
-      if (rawWallet) {
-        wallet = JSON.parse(rawWallet);
-      }
-
-      const currentXP = Number(wallet?.xp);
-      const availableXP = Number.isFinite(currentXP) ? currentXP : 0;
-
-      if (availableXP < ASSIGNMENT_HINT_XP_COST) {
-        state.busy = false;
-        updateAssignmentHintsDisplay();
-        showStatus(`❌ Not enough XP. You need ${ASSIGNMENT_HINT_XP_COST} XP to buy one hint.`, "error");
-        return;
-      }
-
-      wallet.xp = availableXP - ASSIGNMENT_HINT_XP_COST;
-      localStorage.setItem("olympusDailyXP", JSON.stringify(wallet));
-
-      hintSource = "purchased";
-      xpCost = ASSIGNMENT_HINT_XP_COST;
-      state.purchasedUsed += 1;
-      state.xpSpent += xpCost;
-
-      if (typeof updateDailyXPUI === "function") {
-        updateDailyXPUI(wallet.xp);
-      }
-    } catch (error) {
-      console.error("Assignment hint XP purchase failed:", error);
-      state.busy = false;
-      updateAssignmentHintsDisplay();
-      showStatus("❌ Could not access the XP wallet. No hint was purchased.", "error");
-      return;
-    } finally {
-      state.busy = false;
-    }
   }
+
+}
 
   const chapter = getAssignmentHintChapter();
   const fenFields = chess.fen().split(" ");
