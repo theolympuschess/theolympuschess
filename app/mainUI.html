@@ -43505,10 +43505,28 @@ body.admin-view #lpDrawHelpWrapper {
     transition: transform .15s ease, filter .15s ease, box-shadow .15s ease;
   }
 
+  #timerDisplay.assignment-status-bar .assignment-hint-button.is-free {
+    border-color: rgba(34,197,94,.75);
+    background: linear-gradient(135deg,#22c55e,#15803d);
+    color: #ffffff;
+    box-shadow: 0 2px 8px rgba(34,197,94,.18);
+  }
+  #timerDisplay.assignment-status-bar .assignment-hint-button.is-buy {
+    border-color: rgba(96,165,250,.8);
+    background: linear-gradient(135deg,#60a5fa,#2563eb);
+    color: #ffffff;
+    box-shadow: 0 2px 8px rgba(59,130,246,.2);
+  }
+  #timerDisplay.assignment-status-bar .assignment-hint-button.is-locked {
+    border-color: rgba(148,163,184,.55);
+    background: linear-gradient(135deg,#64748b,#475569);
+    color: #ffffff;
+    box-shadow: none;
+  }
   #timerDisplay.assignment-status-bar .assignment-hint-button:hover:not(:disabled) {
     transform: translateY(-1px);
     filter: brightness(1.06);
-    box-shadow: 0 3px 11px rgba(255, 215, 0, .25);
+    box-shadow: 0 3px 11px rgba(96,165,250,.22);
   }
 
   #timerDisplay.assignment-status-bar .assignment-hint-button:disabled {
@@ -122458,7 +122476,7 @@ Submit solution</button>
             <div id="olympusAssignmentCreateActions" class="olympus-assignment-create-actions">
               <button class="btn-success olympus-assignment-save-btn" type="button" onclick="createAssignment()">Create / Update Assignment</button>
               <div class="olympus-assignment-secondary-actions">
-                <button class="olympus-puzzle-selection-open-btn" id="olympusPuzzleSelectionOpenBtn" type="button">🧩 Puzzle Selection</button>
+                <button class="olympus-puzzle-selection-open-btn" id="olympusPuzzleSelectionOpenBtn" type="button">⚙️ Puzzle Settings</button>
                 <button class="clear-filters-btn olympus-assignment-clear-btn" id="clearAssignmentFormBtn" type="button">Clear</button>
               </div>
             </div>
@@ -131879,6 +131897,9 @@ setTimeout(() => {
 
   });
 
+
+  // Reset hint settings for a fresh assignment.
+  setOlympusAssignmentHintDraft({ freeHints: 10, hintCost: 3, allowPurchase: true });
 
   // ==========================================================
   // 🧩 CLEAR VISIBLE PGN PUZZLE CARDS
@@ -162158,6 +162179,105 @@ window.viewAssignment = async function (assignmentId) {
 
 };
 
+// ============================================================
+// 💡 OLYMPUS ASSIGNMENT HINT SETTINGS
+// Stored in custom PGN headers inside the existing assignments.pgn field.
+// Legacy assignments default to 10 free hints and purchases enabled.
+// No new Supabase columns, tables, or channels are required.
+// ============================================================
+function normalizeOlympusAssignmentHintSettings(settings) {
+  const rawFreeHints = Number(settings?.freeHints);
+  const freeHints = Number.isFinite(rawFreeHints)
+    ? Math.max(0, Math.min(9999, Math.trunc(rawFreeHints)))
+    : 10;
+
+  const rawHintCost = Number(settings?.hintCost);
+  const hintCost = Number.isSafeInteger(rawHintCost)
+    ? Math.max(1, Math.min(999999999, rawHintCost))
+    : 3;
+
+  return {
+    freeHints,
+    hintCost,
+    allowPurchase: settings?.allowPurchase !== false
+  };
+}
+
+function readOlympusAssignmentHintSettings(pgn) {
+  const source = String(pgn || '');
+  const freeMatch = source.match(/\[OlympusFreeHints\s+"(\d+)"\]/i);
+  const purchaseMatch = source.match(/\[OlympusAllowHintPurchase\s+"(true|false)"\]/i);
+  const costMatch = source.match(/\[OlympusHintXPCost\s+"(\d+)"\]/i);
+
+  return normalizeOlympusAssignmentHintSettings({
+    freeHints: freeMatch ? Number(freeMatch[1]) : 10,
+    hintCost: costMatch ? Number(costMatch[1]) : 3,
+    allowPurchase: purchaseMatch ? purchaseMatch[1].toLowerCase() === 'true' : true
+  });
+}
+
+function getOlympusAssignmentHintDraft() {
+  if (!window.__olympusAssignmentHintDraft) {
+    window.__olympusAssignmentHintDraft = {
+      freeHints: 10,
+      hintCost: 3,
+      allowPurchase: true
+    };
+  }
+
+  window.__olympusAssignmentHintDraft = normalizeOlympusAssignmentHintSettings(
+    window.__olympusAssignmentHintDraft
+  );
+
+  return { ...window.__olympusAssignmentHintDraft };
+}
+
+function setOlympusAssignmentHintDraft(settings) {
+  window.__olympusAssignmentHintDraft = normalizeOlympusAssignmentHintSettings(settings);
+  return getOlympusAssignmentHintDraft();
+}
+
+// The Puzzle Selection picker is an isolated classic script, while the
+// assignment editor runs inside this ES module. Expose a narrow bridge so the
+// picker always reads/writes the same live draft as Create / Update Assignment.
+window.__olympusAssignmentHintSettingsBridge = Object.freeze({
+  getDraft() {
+    return getOlympusAssignmentHintDraft();
+  },
+  setDraft(settings) {
+    return setOlympusAssignmentHintDraft(settings);
+  },
+  readSettings(pgn) {
+    return readOlympusAssignmentHintSettings(pgn);
+  }
+});
+
+function encodeOlympusAssignmentHintSettingsIntoPGN(pgn, settings) {
+  const original = String(pgn || '').trim();
+  if (!original) return '';
+
+  const config = normalizeOlympusAssignmentHintSettings(settings);
+  const clean = original
+    .replace(/^\s*\[OlympusFreeHints\s+"[^"]*"\]\s*\r?\n?/gim, '')
+    .replace(/^\s*\[OlympusAllowHintPurchase\s+"[^"]*"\]\s*\r?\n?/gim, '')
+    .replace(/^\s*\[OlympusHintXPCost\s+"[^"]*"\]\s*\r?\n?/gim, '')
+    .trimStart();
+
+  const metadata =
+    `[OlympusFreeHints "${config.freeHints}"]\n` +
+    `[OlympusHintXPCost "${config.hintCost}"]\n` +
+    `[OlympusAllowHintPurchase "${config.allowPurchase ? 'true' : 'false'}"]\n`;
+
+  // Place the custom tags directly before the first Event header, without a
+  // blank line, so existing multi-game PGN splitting keeps them with game 1.
+  const firstEventIndex = clean.search(/^\[Event\s+/mi);
+  if (firstEventIndex >= 0) {
+    return clean.slice(0, firstEventIndex) + metadata + clean.slice(firstEventIndex);
+  }
+
+  return metadata + clean;
+}
+
 async function editAssignment(id) {
 
   const { data: assign, error } = await supabase
@@ -162172,6 +162292,16 @@ async function editAssignment(id) {
   }
 
   editingAssignmentId = id;
+
+  // Restore the exact hint policy saved with this assignment's PGN.
+  const savedHintSettings = readOlympusAssignmentHintSettings(assign.pgn || "");
+  setOlympusAssignmentHintDraft(savedHintSettings);
+
+  // Keep the isolated Puzzle Selection picker in sync with the assignment
+  // currently loaded for editing.
+  if (window.__olympusAssignmentHintSettingsBridge?.setDraft) {
+    window.__olympusAssignmentHintSettingsBridge.setDraft(savedHintSettings);
+  }
 
   document.getElementById("assignTitle").value =
     assign.title || "";
@@ -162254,7 +162384,9 @@ let editingAssignmentId = null;
   const task_type = document.getElementById("assignType").value;
   const due_at = document.getElementById("assignDue").value;
   const fenInput = document.getElementById("assignFEN").value.trim();
-  const pgn = document.getElementById("assignPGN").value.trim();
+  const rawPGN = document.getElementById("assignPGN").value.trim();
+  const hintSettings = getOlympusAssignmentHintDraft();
+  const pgn = encodeOlympusAssignmentHintSettingsIntoPGN(rawPGN, hintSettings);
   const assignedTo = getSelectedStudentIds();
   console.log("Selected students:", assignedTo);
 
@@ -162382,7 +162514,8 @@ if (editingAssignmentId) {
 }
 
 
-    // 🧹 Clear form
+    // 🧹 Clear form and restore defaults for the NEXT new assignment.
+    setOlympusAssignmentHintDraft({ freeHints: 10, hintCost: 3, allowPurchase: true });
     [
       "assignTitle",
       "assignDesc",
@@ -163027,21 +163160,25 @@ function updateAssignmentTurnDisplay() {
 
 // ============================================================
 // 💡 ASSIGNMENT HINT SYSTEM
-// Five free hints are shared across the ENTIRE assignment.
-// Paid hints cost 3 XP each and are deducted synchronously from
+// The configured free-hint allowance and per-hint price are shared across
+// the ENTIRE assignment. The constant is the legacy/default price only.
+// Purchased hints are deducted from
 // the existing olympusDailyXP localStorage wallet.
 // All usage is saved into the existing attempts.bulk_answers JSON.
 // No backend/table/channel changes.
 // ============================================================
 
 const ASSIGNMENT_FREE_HINTS = 10;
-const ASSIGNMENT_HINT_XP_COST = 2;
+const ASSIGNMENT_HINT_XP_COST = 3; // Default price for legacy assignments.
 
 function resetAssignmentHintState(assignment) {
+  const hintSettings = readOlympusAssignmentHintSettings(assignment?.pgn || "");
   window.__olympusAssignmentHints = {
     assignmentId: String(assignment?.id || ""),
-    freeTotal: ASSIGNMENT_FREE_HINTS,
-    freeRemaining: ASSIGNMENT_FREE_HINTS,
+    freeTotal: hintSettings.freeHints,
+    freeRemaining: hintSettings.freeHints,
+    hintCost: hintSettings.hintCost,
+    allowPurchase: hintSettings.allowPurchase,
     freeUsed: 0,
     purchasedUsed: 0,
     xpSpent: 0,
@@ -163141,6 +163278,8 @@ function updateAssignmentHintsDisplay() {
   if (!currentAssignment || !state) {
     countEl.textContent = "10 free left";
     button.textContent = "Get Hint";
+    button.classList.remove("is-free", "is-buy", "is-locked");
+    button.classList.add("is-free");
     button.disabled = false;
     return;
   }
@@ -163161,7 +163300,20 @@ function updateAssignmentHintsDisplay() {
 
   button.textContent = alreadyRevealed
     ? "Show Hint"
-   : (state.freeRemaining > 0 ? "Get Hint" : "Buy Hint");
+    : state.freeRemaining > 0
+      ? "Get Hint"
+      : state.allowPurchase
+        ? "Buy Hint"
+        : "🔒 Buy Hint";
+
+  button.classList.toggle("is-free", state.freeRemaining > 0);
+  button.classList.toggle("is-buy", state.freeRemaining <= 0 && state.allowPurchase);
+  button.classList.toggle("is-locked", state.freeRemaining <= 0 && !state.allowPurchase);
+  button.title = state.freeRemaining > 0
+    ? "Use one of your free hints"
+    : state.allowPurchase
+      ? `Purchase an extra hint for ${state.hintCost} XP`
+      : "Your coach has disabled hint purchases for this assignment";
 
   button.disabled = !!state.busy;
 }
@@ -163217,6 +163369,9 @@ function getAssignmentHintChapterRecord(chapterIndex) {
     hints_free_used: Number(chapter.freeUsed || 0),
     hints_purchased_used: Number(chapter.purchasedUsed || 0),
     hints_xp_spent: Number(chapter.xpSpent || 0),
+    hints_free_allowance: Number(state.freeTotal || 0),
+    hints_purchase_allowed: state.allowPurchase !== false,
+    hints_purchase_cost: Number(state.hintCost || ASSIGNMENT_HINT_XP_COST),
     hint_history: Array.isArray(chapter.history)
       ? chapter.history.map(item => ({ ...item }))
       : []
@@ -163521,8 +163676,8 @@ function showAssignmentHintPurchaseDialog(xpCost, purchaseNow) {
         // SHOW SUCCESS, THEN FADE AWAY
         setTimeout(() => {
 
-          overlay.style.transition = "opacity 1250ms ease";
-          card.style.transition = "opacity 1250ms ease, transform 1250ms ease";
+          overlay.style.transition = "opacity 1500ms ease";
+          card.style.transition = "opacity 1500ms ease, transform 1500ms ease";
 
           requestAnimationFrame(() => {
 
@@ -163539,9 +163694,9 @@ function showAssignmentHintPurchaseDialog(xpCost, purchaseNow) {
               remainingXP: result.remainingXP
             });
 
-          }, 1350);
+          }, 1500);
 
-        }, 1850);
+        }, 2000);
 
       }, 3000);
 
@@ -163677,6 +163832,101 @@ function showAssignmentHintInsufficientXPDialog(requiredXP, availableXP) {
   });
 }
 
+// ========================================================
+// 🔒 OLYMPUS — HINT PURCHASES DISABLED BY COACH
+// ========================================================
+function showAssignmentHintLockedDialog() {
+  return new Promise((resolve) => {
+    const overlay = document.createElement("div");
+    overlay.id = "olympusHintLockedOverlay";
+
+    Object.assign(overlay.style, {
+      position: "fixed",
+      inset: "0",
+      display: "flex",
+      alignItems: "center",
+      justifyContent: "center",
+      padding: "16px",
+      background: "rgba(0,0,0,.78)",
+      backdropFilter: "blur(5px)",
+      zIndex: "2147483647"
+    });
+
+    const card = document.createElement("div");
+    Object.assign(card.style, {
+      width: "100%",
+      maxWidth: "340px",
+      padding: "24px",
+      borderRadius: "16px",
+      textAlign: "center",
+      color: "#fff",
+      background: "linear-gradient(145deg,#242748,#11152c)",
+      border: "1px solid rgba(96,165,250,.45)",
+      boxShadow: "0 20px 60px rgba(0,0,0,.65)",
+      fontFamily: "inherit"
+    });
+
+    const icon = document.createElement("div");
+    icon.textContent = "🔒";
+    icon.style.fontSize = "36px";
+    icon.style.marginBottom = "10px";
+
+    const title = document.createElement("h3");
+    title.textContent = "Hint Purchases Disabled";
+    Object.assign(title.style, {
+      color: "#93c5fd",
+      fontSize: "19px",
+      marginBottom: "10px"
+    });
+
+    const message = document.createElement("p");
+    message.textContent = "Your coach has disabled extra hint purchases for this assignment.";
+    Object.assign(message.style, {
+      color: "#d1d5db",
+      fontSize: "13px",
+      lineHeight: "1.6",
+      marginBottom: "18px"
+    });
+
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = "OK, Got It!";
+    Object.assign(button.style, {
+      width: "100%",
+      padding: "10px 12px",
+      border: "0",
+      borderRadius: "9px",
+      color: "#fff",
+      background: "linear-gradient(135deg,#3b82f6,#1d4ed8)",
+      fontWeight: "800",
+      cursor: "pointer"
+    });
+
+    let closed = false;
+    function close() {
+      if (closed) return;
+      closed = true;
+      document.removeEventListener("keydown", onKeyDown);
+      overlay.remove();
+      resolve();
+    }
+    function onKeyDown(event) {
+      if (event.key === "Escape") close();
+    }
+
+    button.addEventListener("click", close);
+    overlay.addEventListener("click", event => {
+      if (event.target === overlay) close();
+    });
+    document.addEventListener("keydown", onKeyDown);
+
+    card.append(icon, title, message, button);
+    overlay.appendChild(card);
+    document.body.appendChild(overlay);
+    button.focus();
+  });
+}
+
 async function useAssignmentHint() {
   const state = getAssignmentHintState();
 
@@ -163709,6 +163959,20 @@ async function useAssignmentHint() {
   if (state.freeRemaining > 0) {
     state.freeRemaining -= 1;
     state.freeUsed += 1;
+  } else if (!state.allowPurchase) {
+
+    state.busy = true;
+    updateAssignmentHintsDisplay();
+
+    try {
+      await showAssignmentHintLockedDialog();
+    } finally {
+      state.busy = false;
+      updateAssignmentHintsDisplay();
+    }
+
+    return;
+
   } else {
 
   state.busy = true;
@@ -163716,8 +163980,10 @@ async function useAssignmentHint() {
 
   try {
 
+    const assignmentHintCost = Number(state.hintCost || ASSIGNMENT_HINT_XP_COST);
+
     const result = await showAssignmentHintPurchaseDialog(
-      ASSIGNMENT_HINT_XP_COST,
+      assignmentHintCost,
 
       // CHECK OR COMPLETE PURCHASE
       (checkOnly) => {
@@ -163754,7 +164020,7 @@ async function useAssignmentHint() {
           : 0;
 
         // CHECK BALANCE
-        if (availableXP < ASSIGNMENT_HINT_XP_COST) {
+        if (availableXP < assignmentHintCost) {
 
           return {
             ok: false,
@@ -163770,7 +164036,7 @@ async function useAssignmentHint() {
         }
 
         // ACTUAL DEDUCTION AFTER PROGRESS
-        wallet.xp = availableXP - ASSIGNMENT_HINT_XP_COST;
+        wallet.xp = availableXP - assignmentHintCost;
 
         localStorage.setItem(
           "olympusDailyXP",
@@ -163798,7 +164064,7 @@ async function useAssignmentHint() {
     // RECORD PURCHASE
     hintSource = "purchased";
 
-    xpCost = ASSIGNMENT_HINT_XP_COST;
+    xpCost = assignmentHintCost;
 
     state.purchasedUsed += 1;
 
@@ -166546,8 +166812,14 @@ function startAttemptsBadgeRealtime() {
       total.free += Number(answer?.hints_free_used || 0);
       total.bought += Number(answer?.hints_purchased_used || 0);
       total.xp += Number(answer?.hints_xp_spent || 0);
+      if (total.allowance === null && answer?.hints_free_allowance !== undefined) {
+        total.allowance = Number(answer.hints_free_allowance);
+      }
+      if (answer?.hints_purchase_allowed === false) {
+        total.purchasesAllowed = false;
+      }
       return total;
-    }, { used: 0, free: 0, bought: 0, xp: 0 });
+    }, { used: 0, free: 0, bought: 0, xp: 0, allowance: null, purchasesAllowed: true });
 
   return `
   <div
@@ -166679,7 +166951,7 @@ function startAttemptsBadgeRealtime() {
     ${hintStats.used}
   </span>
   <span style="color:#cbd5e1;font-size:13px;font-weight:700;">
-    (Free: ${hintStats.free} · Bought: ${hintStats.bought} · XP Spent: ${hintStats.xp} XP)
+    (Free Used: ${hintStats.free} · Bought: ${hintStats.bought} · XP Spent: ${hintStats.xp} XP · Free Allowance: ${hintStats.allowance ?? 10} · Purchases: ${hintStats.purchasesAllowed ? "Allowed" : "Locked"})
   </span>
 </p>
 
@@ -168328,7 +168600,9 @@ Object.assign(
               <span style="color:#cbd5e1;font-weight:700;">
                 (Free: ${Number(answer.hints_free_used || 0)}
                 · Bought: ${Number(answer.hints_purchased_used || 0)}
-                · XP Spent: ${Number(answer.hints_xp_spent || 0)} XP)
+                · XP Spent: ${Number(answer.hints_xp_spent || 0)} XP
+                · Free Allowance: ${Number(answer.hints_free_allowance ?? 10)}
+                · Purchases: ${answer.hints_purchase_allowed === false ? "Locked" : "Allowed"})
               </span>
             </div>
 
@@ -301531,6 +301805,67 @@ function pgnText() {
   font-size: 12px;
   font-weight: 850;
 }
+#olympusAssignmentPuzzleRangeModal .oapr-hint-settings {
+  margin: 4px 0 14px;
+  padding: 11px;
+  border: 1px solid rgba(250,204,21,.22);
+  border-radius: 10px;
+  background: rgba(250,204,21,.055);
+}
+#olympusAssignmentPuzzleRangeModal .oapr-hint-settings-row {
+  display: grid;
+  grid-template-columns: minmax(100px, .8fr) minmax(100px, .8fr) minmax(0, 1.2fr);
+  align-items: end;
+  gap: 12px;
+}
+#olympusAssignmentPuzzleRangeModal #oaprFreeHints {
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 9px 10px;
+  border: 1px solid rgba(129,140,248,.42);
+  border-radius: 8px;
+  color: #fff;
+  background: #11162b;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+#olympusAssignmentPuzzleRangeModal .oapr-purchase-toggle {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px 9px;
+  border: 1px solid rgba(129,140,248,.28);
+  border-radius: 8px;
+  background: rgba(49,58,103,.36);
+  cursor: pointer;
+}
+#olympusAssignmentPuzzleRangeModal .oapr-purchase-toggle input {
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  margin: 1px 0 0;
+  accent-color: #22c55e;
+}
+#olympusAssignmentPuzzleRangeModal .oapr-purchase-toggle span {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  color: #eef2ff;
+  font-size: 11px;
+  line-height: 1.35;
+}
+#olympusAssignmentPuzzleRangeModal .oapr-purchase-toggle small {
+  color: #aeb9d3;
+  font-size: 10px;
+}
+#olympusAssignmentPuzzleRangeModal .oapr-hint-note {
+  margin: 8px 0 0;
+  color: #9eabc9;
+  font-size: 10px;
+  line-height: 1.4;
+}
 #olympusAssignmentPuzzleRangeModal .oapr-presets {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -301630,6 +301965,7 @@ function pgnText() {
 @media (max-width: 480px) {
   #olympusAssignmentPuzzleRangeModal .oapr-dialog { padding: 15px; }
   #olympusAssignmentPuzzleRangeModal .oapr-presets { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #olympusAssignmentPuzzleRangeModal .oapr-hint-settings-row { grid-template-columns: 1fr; }
 }
 </style>
 
@@ -301654,6 +301990,29 @@ function pgnText() {
       <h3 class="oapr-header" id="oaprTitle">🧩 Puzzle Selection</h3>
       <p class="oapr-subtitle">Choose a quick preset or enter an inclusive puzzle range. Press OK to keep only that range in this assignment.</p>
       <div class="oapr-count" id="oaprAvailableCount">0 puzzles available</div>
+
+      <section class="oapr-hint-settings" aria-label="Assignment hint settings">
+        <div class="oapr-section-title">💡 Hint settings for this assignment</div>
+        <div class="oapr-hint-settings-row">
+          <div class="oapr-range-field">
+            <label for="oaprFreeHints">Free hints for the entire assignment</label>
+            <input id="oaprFreeHints" type="number" min="0" max="9999" step="1" inputmode="numeric" value="10">
+          </div>
+          <div class="oapr-range-field">
+            <label for="oaprHintXPCost">XP cost per extra hint</label>
+            <input id="oaprHintXPCost" type="number" min="1" max="999999999" step="1" inputmode="numeric" value="3">
+          </div>
+          <label class="oapr-purchase-toggle" for="oaprAllowHintPurchases">
+            <input id="oaprAllowHintPurchases" type="checkbox" checked>
+            <span>
+              <strong>Allow students to buy extra hints</strong>
+              <small>Students pay the configured XP cost per hint.</small>
+            </span>
+          </label>
+        </div>
+        <p class="oapr-hint-note">These settings are saved with the assignment when you click Create / Update Assignment.</p>
+      </section>
+
       <div class="oapr-section-title">Quick selection</div>
       <div class="oapr-presets" id="oaprPresets"></div>
       <div class="oapr-section-title" style="margin-top:15px">Manual range</div>
@@ -301683,9 +302042,100 @@ function pgnText() {
   const preview = overlay.querySelector("#oaprPreview");
   const applyButton = overlay.querySelector("#oaprApply");
   const dialog = overlay.querySelector(".oapr-dialog");
+  const freeHintsInput = overlay.querySelector("#oaprFreeHints");
+  const hintXPCostInput = overlay.querySelector("#oaprHintXPCost");
+  const allowPurchasesInput = overlay.querySelector("#oaprAllowHintPurchases");
 
   let sourcePuzzles = [];
   let lastFocusedElement = null;
+
+  // These helpers deliberately use window bridge methods: this picker is a
+  // classic script and cannot access lexical declarations inside the main
+  // type="module" script directly.
+  function getHintSettingsDraft() {
+    const bridge = window.__olympusAssignmentHintSettingsBridge;
+    if (bridge && typeof bridge.getDraft === "function") {
+      return bridge.getDraft();
+    }
+
+    const saved = window.__olympusAssignmentHintDraft || {};
+    const parsed = Number(saved.freeHints);
+    const rawCost = Number(saved.hintCost);
+    return {
+      freeHints: Number.isFinite(parsed)
+        ? Math.max(0, Math.min(9999, Math.trunc(parsed)))
+        : 10,
+      hintCost: Number.isSafeInteger(rawCost)
+        ? Math.max(1, Math.min(999999999, rawCost))
+        : 3,
+      allowPurchase: saved.allowPurchase !== false
+    };
+  }
+
+  function setHintSettingsDraft(settings) {
+    const bridge = window.__olympusAssignmentHintSettingsBridge;
+    if (bridge && typeof bridge.setDraft === "function") {
+      return bridge.setDraft(settings);
+    }
+
+    const parsed = Number(settings?.freeHints);
+    const rawCost = Number(settings?.hintCost);
+    window.__olympusAssignmentHintDraft = {
+      freeHints: Number.isFinite(parsed)
+        ? Math.max(0, Math.min(9999, Math.trunc(parsed)))
+        : 10,
+      hintCost: Number.isSafeInteger(rawCost)
+        ? Math.max(1, Math.min(999999999, rawCost))
+        : 3,
+      allowPurchase: settings?.allowPurchase !== false
+    };
+    return { ...window.__olympusAssignmentHintDraft };
+  }
+
+  function loadHintSettingsIntoModal() {
+    const config = getHintSettingsDraft();
+    freeHintsInput.value = String(config.freeHints);
+    hintXPCostInput.value = String(config.hintCost);
+    allowPurchasesInput.checked = config.allowPurchase;
+  }
+
+  function syncHintSettingsFromModal() {
+    const previous = getHintSettingsDraft();
+
+    const rawFree = freeHintsInput.value.trim();
+    const parsedFree = rawFree === "" ? NaN : Number(rawFree);
+    const freeHints = Number.isFinite(parsedFree)
+      ? Math.max(0, Math.min(9999, Math.trunc(parsedFree)))
+      : previous.freeHints;
+
+    const rawCost = hintXPCostInput.value.trim();
+    const parsedCost = rawCost === "" ? NaN : Number(rawCost);
+    const hintCost = Number.isSafeInteger(parsedCost)
+      ? Math.max(1, Math.min(999999999, parsedCost))
+      : previous.hintCost;
+
+    const config = {
+      freeHints,
+      hintCost,
+      allowPurchase: !!allowPurchasesInput.checked
+    };
+
+    return setHintSettingsDraft(config);
+  }
+
+  // Save each change immediately into the shared module draft. This means
+  // closing/reopening the picker or editing another field cannot revert it.
+  freeHintsInput.addEventListener("input", syncHintSettingsFromModal);
+  freeHintsInput.addEventListener("change", () => {
+    const config = syncHintSettingsFromModal();
+    freeHintsInput.value = String(config.freeHints);
+  });
+  hintXPCostInput.addEventListener("input", syncHintSettingsFromModal);
+  hintXPCostInput.addEventListener("change", () => {
+    const config = syncHintSettingsFromModal();
+    hintXPCostInput.value = String(config.hintCost);
+  });
+  allowPurchasesInput.addEventListener("change", syncHintSettingsFromModal);
 
   function readCurrentPuzzles() {
     const bridge = window.__olympusAssignmentPuzzleRangeBridge;
@@ -301793,6 +302243,7 @@ function pgnText() {
   }
 
   function openModal() {
+    loadHintSettingsIntoModal();
     sourcePuzzles = readCurrentPuzzles();
     const total = sourcePuzzles.length;
     availableLabel.textContent = `${total} puzzle${total === 1 ? "" : "s"} available`;
@@ -301858,6 +302309,7 @@ function pgnText() {
   });
 
   applyButton.addEventListener("click", () => {
+    syncHintSettingsFromModal();
     const range = currentRange();
     if (!range.valid) return;
 
