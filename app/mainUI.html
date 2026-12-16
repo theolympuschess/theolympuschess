@@ -307362,8 +307362,9 @@ button.addEventListener("click", openDirectory);
 <script>
 // ============================================================================
 // OLYMPUS STUDY — LICHESS BROADCAST GAMES (ISOLATED MODULE)
-// Adds one Study sub-tab after Search Games. It uses the saved Lichess token,
-// searches tournament broadcasts, loads round/game metadata progressively,
+// Adds one Study sub-tab after Search Games. Its tournament gallery is shown
+// in an isolated floating window; selected tournament/game handling is reused.
+// It uses the saved Lichess token, searches tournament broadcasts, loads round/game metadata progressively,
 // caches retrieved data locally, and imports one selected PGN as a new chapter.
 // It does not rewrite or replace the existing Study / Reference / Database code.
 // ============================================================================
@@ -307390,9 +307391,23 @@ button.addEventListener("click", openDirectory);
   const CACHE_MAX_TOTAL_CHARS = 3200000;
 
   const memoryCache = new Map();
+  const API_COOLDOWN_KEY = "olympus.study.broadcast.apiCooldownUntil.v1";
+  const API_COOLDOWN_MS = 60000;
+  let broadcastApiCooldownUntil = 0;
+
+  const BANNER_CACHE_NAME = "olympus-study-broadcast-banners-v1";
+  const BANNER_CACHE_TTL = 24 * 60 * 60 * 1000;
+  const BANNER_CACHE_MAX_ENTRIES = 80;
+  const BANNER_CACHE_MAX_BYTES = 4 * 1024 * 1024;
+  const bannerBlobPromises = new Map();
+  let bannerCorsUnavailable = false;
+
   const state = {
     installed: false,
     active: false,
+    // Remembers whether the Study Broadcast panel was showing the last
+    // selected tournament or the tournament gallery before the modal opened.
+    galleryReturnScreen: null,
     query: "",
     statusFilter: "all",
     searchPage: 1,
@@ -307416,9 +307431,15 @@ button.addEventListener("click", openDirectory);
     detailController: null,
     roundPgnMemory: new Map(),
     observer: null,
+    bannerObserver: null,
     gameObserver: null,
     liveStreams: new Map(),
     chapterObserver: null,
+    cacheFallbackActive: false,
+    cacheFallbackAt: 0,
+    lastLoadedQuery: null,
+    lastTournamentFetchAt: 0,
+    tournamentRefreshTimer: 0,
     dom: null
   };
 
@@ -307439,25 +307460,51 @@ button.addEventListener("click", openDirectory);
     catch (_) { return fallback; }
   }
 
-  function readPersistentCache(key) {
-    if (memoryCache.has(key)) {
-      const item = memoryCache.get(key);
-      if (item.expiresAt > Date.now()) return item.value;
-      memoryCache.delete(key);
-    }
+  function readPersistentCacheEntry(key) {
+    if (memoryCache.has(key)) return memoryCache.get(key);
     try {
       const raw = localStorage.getItem(CACHE_PREFIX + key);
       if (!raw) return null;
       const item = JSON.parse(raw);
-      if (!item || !item.expiresAt || item.expiresAt <= Date.now()) {
-        localStorage.removeItem(CACHE_PREFIX + key);
-        return null;
-      }
+      if (!item || typeof item !== "object" || !Object.prototype.hasOwnProperty.call(item, "value")) return null;
       memoryCache.set(key, item);
-      return item.value;
+      return item;
     } catch (_) {
       return null;
     }
+  }
+
+  function readPersistentCache(key) {
+    const item = readPersistentCacheEntry(key);
+    return item && Number(item.expiresAt) > Date.now() ? item.value : null;
+  }
+
+  // Expired data is deliberately retained as an offline/rate-limit fallback.
+  // A successful refresh replaces it; normal cache eviction still bounds storage.
+  function readStalePersistentCache(key) {
+    const item = readPersistentCacheEntry(key);
+    return item && Object.prototype.hasOwnProperty.call(item, "value") ? item.value : null;
+  }
+
+  function currentBroadcastCooldownUntil() {
+    let stored = 0;
+    try { stored = Number(localStorage.getItem(API_COOLDOWN_KEY)) || 0; } catch (_) {}
+    broadcastApiCooldownUntil = Math.max(broadcastApiCooldownUntil, stored);
+    return broadcastApiCooldownUntil;
+  }
+
+  function startBroadcastApiCooldown() {
+    broadcastApiCooldownUntil = Date.now() + API_COOLDOWN_MS;
+    try { localStorage.setItem(API_COOLDOWN_KEY, String(broadcastApiCooldownUntil)); } catch (_) {}
+    return broadcastApiCooldownUntil;
+  }
+
+  function rateLimitError() {
+    const retryAt = currentBroadcastCooldownUntil();
+    const error = new Error("Lichess is temporarily rate-limiting broadcast requests. Saved tournament data will be shown where available; automatic checks will resume after the cooldown.");
+    error.status = 429;
+    error.retryAt = retryAt;
+    return error;
   }
 
   function writePersistentCache(key, value, ttl) {
@@ -307534,6 +307581,7 @@ button.addEventListener("click", openDirectory);
 
 
   async function apiRequest(url, accept = "application/json", signal = null) {
+    if (Date.now() < currentBroadcastCooldownUntil()) throw rateLimitError();
     const auth = token();
     const controller = new AbortController();
     const abortFromParent = () => {
@@ -307569,6 +307617,10 @@ button.addEventListener("click", openDirectory);
       if (auth && (response.status === 401 || response.status === 403)) {
         response = await request(false);
       }
+      if (response.status === 429) {
+        startBroadcastApiCooldown();
+        throw rateLimitError();
+      }
       const body = await response.text();
       if (!response.ok) {
         const permissionMessage = "Lichess denied this broadcast request. Some endpoints require a token with at least the study:read permission. Check the saved token in Study → Database.";
@@ -307588,13 +307640,28 @@ button.addEventListener("click", openDirectory);
   }
 
   async function fetchJsonCached(url, cacheKey, ttl, signal = null, force = false) {
-    const cached = force ? null : readPersistentCache(cacheKey);
-    if (cached !== null) return cached;
-    const body = await apiRequest(url, "application/json", signal);
-    const data = safeJsonParse(body, null);
-    if (!data || typeof data !== "object") throw new Error("Lichess returned an invalid broadcast response.");
-    writePersistentCache(cacheKey, data, ttl);
-    return data;
+    const cachedEntry = readPersistentCacheEntry(cacheKey);
+    if (!force && cachedEntry && Number(cachedEntry.expiresAt) > Date.now()) {
+      return cachedEntry.value;
+    }
+
+    try {
+      const body = await apiRequest(url, "application/json", signal);
+      const data = safeJsonParse(body, null);
+      if (!data || typeof data !== "object") throw new Error("Lichess returned an invalid broadcast response.");
+      writePersistentCache(cacheKey, data, ttl);
+      state.cacheFallbackActive = false;
+      state.cacheFallbackAt = 0;
+      return data;
+    } catch (error) {
+      // Keep and show the last known-good response when offline or rate-limited.
+      if (cachedEntry && Object.prototype.hasOwnProperty.call(cachedEntry, "value")) {
+        state.cacheFallbackActive = true;
+        state.cacheFallbackAt = Date.now();
+        return cachedEntry.value;
+      }
+      throw error;
+    }
   }
 
   function textValue(...values) {
@@ -307616,6 +307683,39 @@ button.addEventListener("click", openDirectory);
     return String(value || "broadcast").toLowerCase()
       .normalize("NFKD").replace(/[\u0300-\u036f]/g, "")
       .replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "broadcast";
+  }
+
+  // Only use an image URL actually supplied by Lichess broadcast metadata.
+  // Uploaded broadcast images are served from Lichess image hosts. We do not
+  // scrape third-party event sites or invent artwork when the field is absent.
+  function safeTournamentImageUrl(candidate) {
+    let value = candidate;
+    if (value && typeof value === "object") {
+      value = textValue(value.url, value.src, value.href, value.original, value.large, value.medium);
+    }
+    if (typeof value !== "string" || !value.trim()) return "";
+    value = value.trim();
+    if (value.startsWith("//")) value = "https:" + value;
+    let url;
+    try { url = new URL(value, LICHESS); } catch (_) { return ""; }
+    if (url.protocol !== "https:") return "";
+    const host = url.hostname.toLowerCase();
+    const isLichessImageHost = host === "lichess.org" || host.endsWith(".lichess.org") ||
+      host === "lichess1.org" || host.endsWith(".lichess1.org");
+    return isLichessImageHost ? url.href : "";
+  }
+
+  function tournamentImageUrl(outer, tour, info) {
+    const scopes = [tour, outer, info, tour?.info, outer?.tour, outer?.broadcast, outer?.tournament];
+    const keys = ["image", "imageUrl", "imageURL", "banner", "bannerUrl", "cover", "coverUrl", "thumbnail"];
+    for (const scope of scopes) {
+      if (!scope || typeof scope !== "object") continue;
+      for (const key of keys) {
+        const candidate = safeTournamentImageUrl(scope[key]);
+        if (candidate) return candidate;
+      }
+    }
+    return "";
   }
 
   function asTimestamp(value) {
@@ -307686,6 +307786,7 @@ button.addEventListener("click", openDirectory);
       rounds,
       url: textValue(tour.url, outer.url),
       description: textValue(info.format, info.timeControl, tour.description, outer.description),
+      imageUrl: tournamentImageUrl(outer, tour, info),
       raw: outer
     };
   }
@@ -307731,17 +307832,18 @@ button.addEventListener("click", openDirectory);
 
   // --------------------------------------------------------------------------
   // Read-only live-game count badges for tournament cards.
-  // Cards are observed lazily; only cards near the visible list are checked.
-  // One request runs at a time, round data is refreshed every 20s, and
-  // tournament/round metadata is refreshed every 60s. No PGN downloads or
-  // additional SSE streams are created by this feature.
+  // Cards are observed lazily; only a few visible LIVE tournaments are checked.
+  // Counts are refreshed at a low frequency; old counts remain visible during
+  // cooldowns/offline periods. This is polling, not push delivery: a new count
+  // can only be detected when the next permitted API check runs.
   // --------------------------------------------------------------------------
-  const TOUR_ACTIVITY_REFRESH_MS = 20000;
-  const TOUR_ACTIVITY_META_REFRESH_MS = 60000;
-  const TOUR_ACTIVITY_REQUEST_GAP_MS = 650;
-  const TOUR_ACTIVITY_MAX_VISIBLE = 6;
+  const TOUR_LIST_REVALIDATE_MS = 5 * 60 * 1000;
+  const TOUR_ACTIVITY_REFRESH_MS = 3 * 60 * 1000;
+  const TOUR_ACTIVITY_META_REFRESH_MS = 5 * 60 * 1000;
+  const TOUR_ACTIVITY_REQUEST_GAP_MS = 2000;
+  const TOUR_ACTIVITY_MAX_VISIBLE = 3;
   const TOUR_ACTIVITY_MAX_ROUNDS = 2;
-  const TOUR_ACTIVITY_CACHE_TTL = 120000;
+  const TOUR_ACTIVITY_CACHE_TTL = 24 * 60 * 60 * 1000;
   const tourActivity = {
     trackers: new Map(),
     observer: null,
@@ -307756,7 +307858,8 @@ button.addEventListener("click", openDirectory);
   }
 
   function tourActivityCanRun() {
-    return !!(state.active && state.dom && !state.dom.searchScreen.hidden && !document.hidden);
+    return !!(state.active && state.dom && !state.dom.searchScreen.hidden &&
+      state.dom.overlay && !state.dom.overlay.hidden && !document.hidden);
   }
 
   function paintTourActivityBadge(tracker, count) {
@@ -307768,8 +307871,11 @@ button.addEventListener("click", openDirectory);
     if (value > 0) {
       const text = badge.querySelector(".obg-tour-ongoing-text");
       if (text) text.textContent = "ONGOING " + value;
-      badge.title = value + (value === 1 ? " game is" : " games are") + " currently in progress";
+      const ageMs = tracker.updatedAt ? Math.max(0, Date.now() - tracker.updatedAt) : 0;
+      const ageLabel = ageMs >= 60000 ? " · last checked " + Math.floor(ageMs / 60000) + " min ago" : " · recently checked";
+      badge.title = value + (value === 1 ? " game is" : " games are") + " currently in progress" + ageLabel;
       badge.setAttribute("aria-label", badge.title);
+      badge.classList.toggle("obg-tour-ongoing-stale", ageMs > TOUR_ACTIVITY_REFRESH_MS);
     }
   }
 
@@ -307778,17 +307884,17 @@ button.addEventListener("click", openDirectory);
     if (!id) return null;
     let tracker = tourActivity.trackers.get(id);
     if (!tracker) {
-      const cached = readPersistentCache(tourActivityCacheKey(id));
+      const cached = readStalePersistentCache(tourActivityCacheKey(id));
       const cachedAt = Number(cached?.updatedAt) || 0;
       const cachedRounds = Array.isArray(cached?.rounds) ? cached.rounds : null;
-      const cachedFresh = cachedAt > 0 && Date.now() - cachedAt < TOUR_ACTIVITY_REFRESH_MS;
       tracker = {
         id,
         tournament,
         card,
         badge,
         visible: false,
-        count: cachedFresh ? Math.max(0, Math.floor(Number(cached?.count) || 0)) : 0,
+        // Always paint the last known value first, even when it is old.
+        count: cachedAt ? Math.max(0, Math.floor(Number(cached?.count) || 0)) : 0,
         rounds: cachedRounds,
         updatedAt: cachedAt,
         nextRoundAt: cachedAt ? cachedAt + TOUR_ACTIVITY_REFRESH_MS : 0,
@@ -307864,6 +307970,18 @@ button.addEventListener("click", openDirectory);
     if (!isTourActivityTrackerVisible(tracker)) return;
     const now = Date.now();
 
+    // Upcoming and past broadcasts do not need live-game polling.
+    if (tracker.tournament?.status !== "live") {
+      tracker.count = 0;
+      tracker.rounds = Array.isArray(tracker.rounds) ? tracker.rounds : [];
+      tracker.updatedAt = now;
+      tracker.nextRoundAt = now + TOUR_ACTIVITY_META_REFRESH_MS;
+      tracker.nextTourAt = now + TOUR_ACTIVITY_META_REFRESH_MS;
+      paintTourActivityBadge(tracker, 0);
+      storeTourActivitySnapshot(tracker);
+      return;
+    }
+
     if (!Array.isArray(tracker.rounds) || !tracker.nextTourAt || now >= tracker.nextTourAt) {
       const detail = await fetchTourActivityJson(
         LICHESS + "/api/broadcast/" + encodeURIComponent(tracker.id)
@@ -307911,6 +308029,26 @@ button.addEventListener("click", openDirectory);
     storeTourActivitySnapshot(tracker);
   }
 
+  function pauseTournamentRevalidation() {
+    if (state.tournamentRefreshTimer) clearTimeout(state.tournamentRefreshTimer);
+    state.tournamentRefreshTimer = 0;
+  }
+
+  function scheduleTournamentRevalidation() {
+    pauseTournamentRevalidation();
+    if (!tourActivityCanRun()) return;
+    state.tournamentRefreshTimer = setTimeout(() => {
+      state.tournamentRefreshTimer = 0;
+      if (!tourActivityCanRun()) return;
+      const age = Date.now() - (state.lastTournamentFetchAt || 0);
+      if (!state.searchBusy && age >= TOUR_LIST_REVALIDATE_MS) {
+        loadTournamentPage(false, false);
+      } else {
+        scheduleTournamentRevalidation();
+      }
+    }, TOUR_LIST_REVALIDATE_MS);
+  }
+
   function scheduleTourActivityPump(delay = 0) {
     if (!tourActivityCanRun()) {
       if (tourActivity.timer) clearTimeout(tourActivity.timer);
@@ -307925,13 +308063,15 @@ button.addEventListener("click", openDirectory);
     tourActivity.timer = 0;
     if (!tourActivityCanRun() || tourActivity.busy) return;
     updateTourActivityVisibilityFallback();
+    const sharedCooldown = currentBroadcastCooldownUntil();
+    tourActivity.cooldownUntil = Math.max(tourActivity.cooldownUntil, sharedCooldown);
     if (Date.now() < tourActivity.cooldownUntil) {
       scheduleTourActivityPump(tourActivity.cooldownUntil - Date.now());
       return;
     }
 
     const visible = Array.from(tourActivity.trackers.values())
-      .filter(tracker => isTourActivityTrackerVisible(tracker))
+      .filter(tracker => tracker.tournament?.status === "live" && isTourActivityTrackerVisible(tracker))
       .sort((a, b) => (a.lastAttemptAt || 0) - (b.lastAttemptAt || 0))
       .slice(0, TOUR_ACTIVITY_MAX_VISIBLE);
     if (!visible.length) return;
@@ -307956,11 +308096,16 @@ button.addEventListener("click", openDirectory);
       await refreshTourActivityTracker(tracker);
     } catch (error) {
       if (error?.status === 429) {
-        tourActivity.cooldownUntil = Date.now() + 60000;
+        tourActivity.cooldownUntil = Math.max(Date.now() + API_COOLDOWN_MS, Number(error.retryAt) || 0, currentBroadcastCooldownUntil());
         visible.forEach(item => {
           item.nextRoundAt = tourActivity.cooldownUntil;
           item.nextTourAt = tourActivity.cooldownUntil;
+          // Deliberately preserve item.count and its cached timestamp.
+          paintTourActivityBadge(item, item.count);
         });
+        if (state.dom && tourActivityCanRun()) {
+          setStatus("Showing saved live-game counts. Lichess checks are paused briefly after a rate limit.", "");
+        }
       } else {
         tracker.nextRoundAt = Date.now() + 45000;
         tracker.nextTourAt = Math.max(tracker.nextTourAt || 0, Date.now() + 45000);
@@ -307981,13 +308126,102 @@ button.addEventListener("click", openDirectory);
           const tracker = tourActivity.trackers.get(id);
           if (!tracker) return;
           tracker.visible = !!entry.isIntersecting;
-          if (tracker.visible && Date.now() - (tracker.updatedAt || 0) > 8000) {
+          if (tracker.visible && (!tracker.updatedAt || Date.now() - tracker.updatedAt >= TOUR_ACTIVITY_REFRESH_MS)) {
             tracker.nextRoundAt = Math.min(tracker.nextRoundAt || Date.now(), Date.now());
           }
         });
         scheduleTourActivityPump(0);
       }, { root: scrollRoot, rootMargin: "65px 0px" });
     }
+  }
+
+  async function readOrFetchCachedBannerBlob(source) {
+    if (!source || bannerCorsUnavailable || !window.caches || typeof fetch !== "function") return null;
+    if (bannerBlobPromises.has(source)) return bannerBlobPromises.get(source);
+
+    const task = (async () => {
+      try {
+        const cache = await caches.open(BANNER_CACHE_NAME);
+        const cached = await cache.match(source);
+        if (cached) {
+          const cachedAt = Number(cached.headers.get("X-Olympus-Cached-At")) || 0;
+          if (cachedAt && Date.now() - cachedAt <= BANNER_CACHE_TTL) {
+            const blob = await cached.blob();
+            if (blob && blob.size > 0) return blob;
+          }
+          await cache.delete(source);
+        }
+
+        const response = await fetch(source, {
+          method: "GET", mode: "cors", credentials: "omit", cache: "default"
+        });
+        if (!response.ok || response.type === "opaque") return null;
+        const blob = await response.blob();
+        if (!blob || !blob.size || blob.size > BANNER_CACHE_MAX_BYTES) return null;
+
+        try {
+          const stored = new Response(blob.slice(0, blob.size, blob.type), {
+            status: 200,
+            headers: {
+              "Content-Type": blob.type || "image/jpeg",
+              "X-Olympus-Cached-At": String(Date.now())
+            }
+          });
+          await cache.put(source, stored);
+          const keys = await cache.keys();
+          while (keys.length > BANNER_CACHE_MAX_ENTRIES) {
+            const oldest = keys.shift();
+            await cache.delete(oldest);
+          }
+        } catch (_) {
+          // A blocked/limited Cache Storage implementation must not break images.
+        }
+        return blob;
+      } catch (_) {
+        // A CORS/network failure means normal <img> loading is the safe fallback.
+        bannerCorsUnavailable = true;
+        return null;
+      }
+    })();
+
+    bannerBlobPromises.set(source, task);
+    try { return await task; }
+    finally { bannerBlobPromises.delete(source); }
+  }
+
+  async function loadCachedTournamentBanner(image, source) {
+    if (!image || !source || image.getAttribute("src") || image.dataset.obgLoading === "1") return;
+    image.dataset.obgLoading = "1";
+    let blob = null;
+    try { blob = await readOrFetchCachedBannerBlob(source); } catch (_) {}
+    if (!image.isConnected || image.dataset.obgSrc !== source || image.getAttribute("src")) return;
+
+    if (blob) {
+      const objectUrl = URL.createObjectURL(blob);
+      image.dataset.obgObjectUrl = objectUrl;
+      image.addEventListener("load", () => {
+        try { URL.revokeObjectURL(objectUrl); } catch (_) {}
+        delete image.dataset.obgObjectUrl;
+      }, { once: true });
+      image.src = objectUrl;
+    } else {
+      image.src = source;
+    }
+  }
+
+  function setupTourBannerObserver(scrollRoot) {
+    try { state.bannerObserver?.disconnect(); } catch (_) {}
+    state.bannerObserver = null;
+    if (!("IntersectionObserver" in window)) return;
+    state.bannerObserver = new IntersectionObserver(entries => {
+      entries.forEach(entry => {
+        if (!entry.isIntersecting) return;
+        const image = entry.target;
+        const source = image?.dataset?.obgSrc;
+        if (source && !image.getAttribute("src")) loadCachedTournamentBanner(image, source);
+        state.bannerObserver?.unobserve(image);
+      });
+    }, { root: scrollRoot, rootMargin: "260px 0px" });
   }
 
   function updateTourActivityVisibilityFallback() {
@@ -308010,6 +308244,48 @@ button.addEventListener("click", openDirectory);
     const card = el("button", "obg-tour-card");
     card.type = "button";
     card.dataset.tourId = tournament.id;
+    card.setAttribute("aria-label", "Open " + tournament.name + " broadcast");
+
+    const media = el("span", "obg-tour-media");
+    const fallback = el("span", "obg-tour-banner-fallback");
+    fallback.append(
+      el("span", "obg-tour-banner-mark", "♟"),
+      el("span", "obg-tour-banner-note", "Tournament banner unavailable")
+    );
+    media.appendChild(fallback);
+
+    if (tournament.imageUrl) {
+      const banner = el("img", "obg-tour-banner");
+      banner.alt = tournament.name + " tournament banner";
+      banner.loading = "lazy";
+      banner.decoding = "async";
+      banner.referrerPolicy = "no-referrer";
+      banner.setAttribute("fetchpriority", "low");
+      banner.addEventListener("load", () => media.classList.add("obg-has-banner"), { once: true });
+      banner.addEventListener("error", () => {
+        const cachedObjectUrl = banner.dataset.obgObjectUrl;
+        if (cachedObjectUrl) {
+          try { URL.revokeObjectURL(cachedObjectUrl); } catch (_) {}
+          delete banner.dataset.obgObjectUrl;
+          banner.removeAttribute("src");
+          banner.src = tournament.imageUrl;
+          return;
+        }
+        banner.remove();
+        media.classList.remove("obg-has-banner");
+      });
+      banner.dataset.obgSrc = tournament.imageUrl;
+      media.appendChild(banner);
+      if (state.bannerObserver) state.bannerObserver.observe(banner);
+      else loadCachedTournamentBanner(banner, tournament.imageUrl);
+    }
+
+    const content = el("span", "obg-tour-content");
+    const topLine = el("span", "obg-tour-topline");
+    const status = el("span", "obg-tour-status obg-status-" + tournament.status, tournament.status.toUpperCase());
+    const arrow = el("span", "obg-tour-arrow", "›");
+    topLine.append(status, arrow);
+
     const main = el("span", "obg-tour-main");
     const title = el("span", "obg-tour-title", tournament.name);
     const activityBadge = el("span", "obg-tour-ongoing");
@@ -308020,6 +308296,7 @@ button.addEventListener("click", openDirectory);
     );
     activityBadge.setAttribute("aria-live", "polite");
     title.append(document.createTextNode(" "), activityBadge);
+
     const metadata = el("span", "obg-tour-meta");
     metadata.appendChild(el("span", "obg-tour-date", tournament.date || "Date unavailable"));
     if (tournament.location) metadata.appendChild(el("span", "obg-tour-location", "📍 " + tournament.location));
@@ -308027,9 +308304,9 @@ button.addEventListener("click", openDirectory);
     if (tournament.roundCount) metadata.appendChild(el("span", "obg-tour-rounds", tournament.roundCount + (tournament.roundCount === 1 ? " round" : " rounds")));
     if (tournament.description) metadata.appendChild(el("span", "obg-tour-format", tournament.description));
     main.append(title, metadata);
-    const status = el("span", "obg-tour-status obg-status-" + tournament.status, tournament.status.toUpperCase());
-    const arrow = el("span", "obg-tour-arrow", "›");
-    card.append(main, status, arrow);
+    content.append(topLine, main);
+    card.append(media, content);
+
     const activityTracker = getTourActivityTracker(tournament, card, activityBadge);
     if (activityTracker && tourActivity.observer) tourActivity.observer.observe(card);
     card.addEventListener("click", () => openTournament(tournament));
@@ -308039,7 +308316,10 @@ button.addEventListener("click", openDirectory);
   function renderTournamentList(append = false) {
     if (!state.dom) return;
     const list = state.dom.tournamentList;
-    if (!append) list.replaceChildren();
+    if (!append) {
+      list.replaceChildren();
+      setupTourBannerObserver(state.dom.tournamentScroll);
+    }
     const visible = state.tournamentItems.filter(tournamentPassesStatus);
     const already = append ? list.querySelectorAll(".obg-tour-card").length : 0;
     visible.slice(already).forEach(tournament => list.appendChild(tournamentCard(tournament)));
@@ -308061,21 +308341,26 @@ button.addEventListener("click", openDirectory);
 
   async function loadTournamentPage(append = false, force = false) {
     if (!state.dom || (append && state.searchBusy)) return;
+    const query = state.query.trim();
+    const preserveVisibleList = !append && state.lastLoadedQuery === query && state.tournamentItems.length > 0;
     if (!append) {
+      state.cacheFallbackActive = false;
       state.searchRequestId++;
       try { state.searchController?.abort(); } catch (_) {}
       state.searchController = new AbortController();
-      state.tournamentItems = [];
-      state.tournamentIds.clear();
+      if (!preserveVisibleList) {
+        state.tournamentItems = [];
+        state.tournamentIds.clear();
+        state.dom.tournamentList.replaceChildren(
+          el("div", "obg-empty", queryPlaceholder(state.query))
+        );
+      }
       state.searchPage = 1;
       state.searchHasMore = false;
-      state.dom.tournamentList.replaceChildren(
-        el("div", "obg-empty", queryPlaceholder(state.query))
-      );
+      state.dom.searchMore.hidden = true;
     }
     const requestId = state.searchRequestId;
     const page = append ? state.searchPage + 1 : 1;
-    const query = state.query.trim();
     const params = new URLSearchParams({ page: String(page) });
     let url;
     if (query) {
@@ -308094,12 +308379,18 @@ button.addEventListener("click", openDirectory);
       );
       if (requestId !== state.searchRequestId) return;
       const rows = extractTourItems(data, !!query, page);
+      if (!append) {
+        state.tournamentItems = [];
+        state.tournamentIds.clear();
+      }
       rows.forEach(tournament => {
         if (state.tournamentIds.has(tournament.id)) return;
         state.tournamentIds.add(tournament.id);
         state.tournamentItems.push(tournament);
       });
       state.searchPage = page;
+      state.lastLoadedQuery = query;
+      state.lastTournamentFetchAt = Date.now();
       const explicitNext = data?.past && Object.prototype.hasOwnProperty.call(data.past, "nextPage")
         ? data.past.nextPage
         : (Object.prototype.hasOwnProperty.call(data || {}, "nextPage") ? data.nextPage : data?.next);
@@ -308113,19 +308404,28 @@ button.addEventListener("click", openDirectory);
       }
       if (!append) state.dom.tournamentList.scrollTop = 0;
       renderTournamentList(append);
-      setStatus(rows.length
-        ? "Lichess broadcasts loaded. Select a tournament to view its rounds and games."
-        : "No tournaments were found on this page.", rows.length ? "good" : "");
+      setStatus(state.cacheFallbackActive
+        ? "Showing saved tournament data. Lichess refresh is temporarily paused; the gallery will retry after the cooldown."
+        : (rows.length
+            ? "Lichess broadcasts loaded. Select a tournament to view its rounds and games."
+            : "No tournaments were found on this page."),
+        state.cacheFallbackActive ? "" : (rows.length ? "good" : ""));
     } catch (error) {
       if (error?.name === "AbortError" || requestId !== state.searchRequestId) return;
       console.warn("Olympus Broadcast Games: tournament search failed", error);
       state.searchHasMore = false;
-      setStatus(error.message || "Could not load Lichess broadcast tournaments.", "error");
-      if (!state.tournamentItems.length) {
-        state.dom.tournamentList.replaceChildren(el("div", "obg-empty", error.message || "Could not reach Lichess."));
+      const safeMessage = error?.status === 429
+        ? "Lichess has temporarily limited broadcast requests. Please wait about one minute; saved tournaments will remain available when cached."
+        : (error.message || "Could not load Lichess broadcast tournaments.");
+      setStatus(safeMessage, "error");
+      if (!state.tournamentItems.length && !state.dom.tournamentList.querySelector(".obg-tour-card")) {
+        state.dom.tournamentList.replaceChildren(el("div", "obg-empty", safeMessage));
       }
     } finally {
-      if (requestId === state.searchRequestId) setSearchBusy(false);
+      if (requestId === state.searchRequestId) {
+        setSearchBusy(false);
+        scheduleTournamentRevalidation();
+      }
     }
   }
 
@@ -308557,6 +308857,9 @@ function normalizeBroadcastTitle(...values) {
 
   async function openTournament(tournament) {
     if (!state.dom || !tournament) return;
+    // A deliberate tournament selection replaces the previously displayed one.
+    hideBroadcastGallery(true, false);
+    state.dom.panel.classList.add("obg-show");
     state.searchRequestId++;
     try { state.searchController?.abort(); } catch (_) {}
     state.searchBusy = false;
@@ -310293,6 +310596,7 @@ function normalizeBroadcastTitle(...values) {
     clearGameList();
     state.dom.gamesScreen.hidden = true;
     state.dom.searchScreen.hidden = false;
+    if (state.active) showBroadcastGallery();
     scheduleTourActivityPump(0);
     if (clearQuery) {
       state.query = "";
@@ -310303,17 +310607,90 @@ function normalizeBroadcastTitle(...values) {
     }
   }
 
+  function moveBroadcastPanelHome() {
+    const dom = state.dom;
+    if (!dom?.panel || !dom.panelHome?.parentNode) return;
+    const home = dom.panelHome;
+    if (dom.panel.parentNode !== home.parentNode || dom.panel.previousSibling !== home) {
+      home.parentNode.insertBefore(dom.panel, home.nextSibling);
+    }
+  }
+
+  function showBroadcastGallery() {
+    const dom = state.dom;
+    if (!dom?.overlay || !dom?.overlayWindow) return;
+
+    // Capture the currently displayed Study panel exactly once per opening.
+    // If the user closes the gallery without choosing another tournament,
+    // the last selected tournament and its loaded game cards are restored.
+    if (dom.overlay.hidden) {
+      state.galleryReturnScreen = {
+        searchHidden: !!dom.searchScreen.hidden,
+        gamesHidden: !!dom.gamesScreen.hidden
+      };
+    }
+
+    dom.searchScreen.hidden = false;
+    dom.gamesScreen.hidden = true;
+    dom.overlayWindow.appendChild(dom.panel);
+    dom.panel.classList.add("obg-show");
+    dom.overlay.hidden = false;
+    dom.overlay.setAttribute("aria-hidden", "false");
+    dom.scrollTopButton.hidden = dom.tournamentScroll.scrollTop < 260;
+    dom.closeButton.focus({ preventScroll: true });
+  }
+
+  function hideBroadcastGallery(restorePanel = true, restorePreviousScreen = true) {
+    const dom = state.dom;
+    if (!dom?.overlay) return;
+    dom.overlay.hidden = true;
+    dom.overlay.setAttribute("aria-hidden", "true");
+
+    // Restore the last panel view unless a new tournament has just been
+    // selected. The games DOM, scroll position and selected tournament state
+    // are deliberately left untouched.
+    if (state.galleryReturnScreen) {
+      if (restorePreviousScreen) {
+        dom.searchScreen.hidden = state.galleryReturnScreen.searchHidden;
+        dom.gamesScreen.hidden = state.galleryReturnScreen.gamesHidden;
+      }
+      state.galleryReturnScreen = null;
+    }
+
+    if (restorePanel) moveBroadcastPanelHome();
+    pauseTourActivityPolling();
+    pauseTournamentRevalidation();
+  }
+
+  function closeGalleryToStudyPanel() {
+    const dom = state.dom;
+    if (!dom?.overlay) return;
+
+    // Closing the floating gallery is not the same as leaving the Broadcast
+    // tab. Keep the tab active and return to the previous Study panel view.
+    hideBroadcastGallery(true, true);
+    state.active = true;
+    dom.panel.classList.add("obg-show");
+    dom.tab.classList.add("active");
+    dom.tab.setAttribute("aria-selected", "true");
+    dom.searchGamesTab?.classList.remove("active");
+    dom.databaseTab?.classList.remove("active");
+    dom.notationTab?.classList.remove("active");
+  }
+
   function setPaneActive(active) {
     state.active = !!active;
     if (!state.dom) return;
     state.dom.tab.classList.toggle("active", state.active);
     state.dom.tab.setAttribute("aria-selected", state.active ? "true" : "false");
-    state.dom.panel.classList.toggle("obg-show", state.active);
+
     if (state.active) {
+      // Preserve the original Study hand-off: Search Games clears its own
+      // selection and prepares the shared Study pane before the gallery opens.
+      // Its broadcast-tab listener briefly closes this module; we re-activate
+      // immediately below without changing the existing game-import pipeline.
       state.dom.searchGamesTab?.click();
       state.active = true;
-      // The Search Games handler activates its own panel; this panel then owns
-      // the same Study notation column and hides the two previous panes.
       state.dom.databasePanel?.classList.remove("osdb-show");
       state.dom.referencePanel.style.display = "none";
       state.dom.notation.style.display = "none";
@@ -310322,12 +310699,18 @@ function normalizeBroadcastTitle(...values) {
       state.dom.notationTab?.classList.remove("active");
       state.dom.tab.classList.add("active");
       state.dom.tab.setAttribute("aria-selected", "true");
-      state.dom.panel.classList.add("obg-show");
-      if (!state.tournamentItems.length && !state.searchBusy) loadTournamentPage(false, false);
+      if ((!state.tournamentItems.length || Date.now() - (state.lastTournamentFetchAt || 0) >= TOUR_LIST_REVALIDATE_MS) && !state.searchBusy) {
+        loadTournamentPage(false, false);
+      }
+      showBroadcastGallery();
+      scheduleTournamentRevalidation();
       scheduleTourActivityPump(0);
     } else {
       pauseTourActivityPolling();
+      hideBroadcastGallery(true);
       state.dom.panel.classList.remove("obg-show");
+      state.dom.tab.classList.remove("active");
+      state.dom.tab.setAttribute("aria-selected", "false");
     }
   }
 
@@ -310564,6 +310947,146 @@ function normalizeBroadcastTitle(...values) {
         #${ROOT} .obg-player { padding:6px; }
       }
     `;
+
+    // The panel normally lives under #study-section, but is temporarily
+    // portalled to <body>. Mirror the existing, unique obg-* rules under the
+    // modal root so neither the dashboard nor any other UI is affected.
+    const modalScopedStyles = style.textContent.replaceAll(`#${ROOT} `, "#olympusStudyBroadcastOverlay ");
+    style.textContent += "\n" + modalScopedStyles + `
+
+      #olympusStudyBroadcastOverlay[hidden] { display:none !important; }
+      #olympusStudyBroadcastOverlay {
+        position:fixed; inset:0; z-index:2147483000; display:flex;
+        align-items:center; justify-content:center; padding:24px;
+        background:rgba(3,6,18,.78); backdrop-filter:blur(8px);
+        -webkit-backdrop-filter:blur(8px); isolation:isolate;
+      }
+      #olympusStudyBroadcastOverlay .obg-modal-window {
+        position:relative; display:flex; flex-direction:column; overflow:hidden;
+        width:min(1480px, calc(100vw - 48px)); height:min(940px, calc(100dvh - 48px));
+        min-width:0; min-height:0; border:1px solid rgba(138,166,230,.27);
+        border-radius:20px; color:#edf2ff;
+        background:radial-gradient(circle at 8% 0%,rgba(72,117,205,.17),transparent 42%),linear-gradient(155deg,#151b36 0%,#0d142a 100%);
+        box-shadow:0 30px 100px rgba(0,0,0,.62),0 0 36px rgba(76,128,225,.10);
+      }
+      #olympusStudyBroadcastOverlay .obg-modal-header {
+        display:flex; flex:0 0 auto; align-items:center; justify-content:space-between; gap:16px;
+        min-height:70px; padding:13px 22px;
+        border-bottom:1px solid rgba(160,181,225,.15);
+        background:linear-gradient(110deg,rgba(31,43,80,.96),rgba(16,24,49,.96));
+      }
+      #olympusStudyBroadcastOverlay .obg-modal-heading { display:flex; flex-direction:column; gap:3px; min-width:0; }
+      #olympusStudyBroadcastOverlay .obg-modal-kicker { color:#8aa6d3; font-size:9px; font-weight:950; letter-spacing:.16em; }
+      #olympusStudyBroadcastOverlay .obg-modal-title { color:#f4f6ff; font-size:clamp(20px,2vw,28px); font-weight:900; letter-spacing:-.025em; }
+      #olympusStudyBroadcastOverlay .obg-modal-close {
+        flex:0 0 40px; width:40px; height:40px; border:1px solid rgba(255,255,255,.14);
+        border-radius:11px; color:#eaf0ff; background:rgba(255,255,255,.07);
+        font-size:27px; line-height:1; cursor:pointer;
+      }
+      #olympusStudyBroadcastOverlay .obg-modal-close:hover { color:#fff; border-color:rgba(255,220,100,.45); background:rgba(255,215,73,.12); }
+      #olympusStudyBroadcastOverlay .obg-panel,
+      #olympusStudyBroadcastOverlay .obg-panel.obg-show {
+        display:flex; flex:1 1 auto; width:100%; height:auto; min-height:0; min-width:0;
+        flex-direction:column; overflow:hidden; padding:0;
+      }
+      #olympusStudyBroadcastOverlay .obg-screen { flex:1 1 auto; width:100%; min-height:0; }
+      #olympusStudyBroadcastOverlay .obg-search-head {
+        padding:15px 20px 13px !important;
+        border-bottom:1px solid rgba(160,181,225,.12);
+        background:linear-gradient(120deg,rgba(30,42,77,.88),rgba(17,25,51,.95));
+      }
+      #olympusStudyBroadcastOverlay .obg-title { font-size:17px !important; }
+      #olympusStudyBroadcastOverlay .obg-subtitle { font-size:11px !important; }
+      #olympusStudyBroadcastOverlay .obg-search-tools { grid-template-columns:minmax(0,1fr) auto auto minmax(150px,190px); gap:8px; }
+      #olympusStudyBroadcastOverlay .obg-search-input,
+      #olympusStudyBroadcastOverlay .obg-status-select { height:40px !important; font-size:13px !important; }
+      #olympusStudyBroadcastOverlay .obg-search-head .obg-btn { min-height:36px !important; font-size:11px !important; padding:7px 12px !important; }
+      #olympusStudyBroadcastOverlay .obg-filter-row { margin-top:9px !important; }
+      #olympusStudyBroadcastOverlay .obg-help,
+      #olympusStudyBroadcastOverlay .obg-count { font-size:10px !important; }
+      #olympusStudyBroadcastOverlay .obg-scroll {
+        flex:1 1 auto; height:auto; min-height:0; overflow-y:auto; overflow-x:hidden;
+        padding:18px 20px 28px; scrollbar-width:thin;
+        scrollbar-color:rgba(140,169,224,.55) rgba(255,255,255,.035);
+      }
+      #olympusStudyBroadcastOverlay .obg-tour-list {
+        display:grid; grid-template-columns:repeat(auto-fill,minmax(min(100%,290px),1fr));
+        align-items:stretch; gap:16px;
+      }
+      #olympusStudyBroadcastOverlay .obg-tour-card {
+        display:flex; flex-direction:column; align-items:stretch; gap:0; width:100%; min-width:0;
+        padding:0; overflow:hidden; text-align:left; border:1px solid rgba(142,166,220,.18);
+        border-radius:13px; color:#eef3ff;
+        background:linear-gradient(155deg,rgba(29,42,77,.97),rgba(16,25,49,.99));
+        box-shadow:0 5px 16px rgba(0,0,0,.20); transform:translateZ(0);
+      }
+      #olympusStudyBroadcastOverlay .obg-tour-card:nth-child(even) { background:linear-gradient(155deg,rgba(29,42,77,.97),rgba(16,25,49,.99)); }
+      #olympusStudyBroadcastOverlay .obg-tour-card:hover {
+        transform:translateY(-2px); border-color:rgba(255,218,91,.48);
+        background:linear-gradient(155deg,rgba(35,52,93,.98),rgba(17,28,54,.99));
+        box-shadow:0 10px 24px rgba(0,0,0,.28),0 0 0 1px rgba(255,218,91,.06);
+      }
+      #olympusStudyBroadcastOverlay .obg-tour-media {
+        position:relative; display:flex; align-items:center; justify-content:center;
+        width:100%; aspect-ratio:2 / 1; overflow:hidden; flex:0 0 auto;
+        background:radial-gradient(circle at 22% 16%,rgba(88,137,213,.36),transparent 50%),linear-gradient(135deg,#26385e,#111b38 70%);
+      }
+      #olympusStudyBroadcastOverlay .obg-tour-banner {
+        position:absolute; inset:0; display:block; width:100%; height:100%;
+        object-fit:cover; object-position:center; opacity:0; transition:opacity .2s ease,transform .28s ease;
+      }
+      #olympusStudyBroadcastOverlay .obg-tour-media.obg-has-banner .obg-tour-banner { opacity:1; }
+      #olympusStudyBroadcastOverlay .obg-tour-banner-fallback {
+        position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center;
+        gap:5px; color:#9fb7e2; background:repeating-linear-gradient(135deg,rgba(255,255,255,.018) 0 12px,transparent 12px 24px);
+      }
+      #olympusStudyBroadcastOverlay .obg-tour-media.obg-has-banner .obg-tour-banner-fallback { display:none; }
+      #olympusStudyBroadcastOverlay .obg-tour-banner-mark { color:#e3d17e; font-size:clamp(34px,4vw,54px); line-height:1; text-shadow:0 6px 22px rgba(0,0,0,.35); }
+      #olympusStudyBroadcastOverlay .obg-tour-banner-note { color:#b7c8e6; font-size:10px; font-weight:800; letter-spacing:.04em; }
+      #olympusStudyBroadcastOverlay .obg-tour-card:hover .obg-tour-banner { transform:scale(1.025); }
+      #olympusStudyBroadcastOverlay .obg-tour-content { display:flex; flex:1 1 auto; flex-direction:column; gap:10px; min-width:0; padding:13px 15px 16px; }
+      #olympusStudyBroadcastOverlay .obg-tour-topline { display:flex; align-items:center; justify-content:space-between; gap:10px; min-height:22px; }
+      #olympusStudyBroadcastOverlay .obg-tour-main { display:flex; flex:1 1 auto; min-width:0; flex-direction:column; gap:9px; }
+      #olympusStudyBroadcastOverlay .obg-tour-title { color:#f5f7ff; font-size:clamp(15px,1.15vw,18px) !important; line-height:1.3; font-weight:900; overflow-wrap:anywhere; }
+      #olympusStudyBroadcastOverlay .obg-tour-meta { display:flex; flex-wrap:wrap; gap:5px 11px; color:#aabbd9; font-size:11px; line-height:1.45; }
+      #olympusStudyBroadcastOverlay .obg-tour-date { color:#e3d18b; }
+      #olympusStudyBroadcastOverlay .obg-tour-location { color:#b1d8f6; }
+      #olympusStudyBroadcastOverlay .obg-tour-total { color:#8de7b7; }
+      #olympusStudyBroadcastOverlay .obg-tour-status { padding:5px 8px; font-size:9px; }
+      #olympusStudyBroadcastOverlay .obg-tour-arrow { font-size:21px; }
+      #olympusStudyBroadcastOverlay .obg-tour-ongoing { font-size:9px; padding:3px 6px; }
+      #olympusStudyBroadcastOverlay .obg-scroll-top {
+        position:absolute; right:24px; bottom:24px; z-index:4; display:flex;
+        align-items:center; justify-content:center; width:43px; height:43px;
+        border:1px solid rgba(255,222,113,.45); border-radius:50%;
+        color:#151a31; background:linear-gradient(135deg,#fff09b,#f4cc4c 60%,#d7a52b);
+        box-shadow:0 7px 22px rgba(0,0,0,.42); font-size:24px; font-weight:950; cursor:pointer;
+      }
+      #olympusStudyBroadcastOverlay .obg-scroll-top[hidden] { display:none !important; }
+      #olympusStudyBroadcastOverlay .obg-scroll-top:hover { transform:translateY(-2px); filter:brightness(1.06); }
+      @media(max-width:900px) {
+        #olympusStudyBroadcastOverlay { padding:14px; }
+        #olympusStudyBroadcastOverlay .obg-modal-window { width:calc(100vw - 28px); height:calc(100dvh - 28px); }
+        #olympusStudyBroadcastOverlay .obg-search-tools { grid-template-columns:minmax(0,1fr) auto auto; }
+        #olympusStudyBroadcastOverlay .obg-status-select { grid-column:1 / -1; grid-row:2; }
+      }
+      @media(max-width:620px) {
+        #olympusStudyBroadcastOverlay { padding:0; }
+        #olympusStudyBroadcastOverlay .obg-modal-window { width:100vw; height:100dvh; border-radius:0; border:0; }
+        #olympusStudyBroadcastOverlay .obg-modal-header { min-height:60px; padding:10px 14px; }
+        #olympusStudyBroadcastOverlay .obg-modal-title { font-size:19px; }
+        #olympusStudyBroadcastOverlay .obg-search-head { padding:11px 12px 10px !important; }
+        #olympusStudyBroadcastOverlay .obg-scroll { padding:12px 12px 24px; }
+        #olympusStudyBroadcastOverlay .obg-tour-list { grid-template-columns:minmax(0,1fr); gap:12px; }
+        #olympusStudyBroadcastOverlay .obg-tour-title { font-size:16px !important; }
+        #olympusStudyBroadcastOverlay .obg-scroll-top { right:16px; bottom:16px; width:40px; height:40px; }
+      }
+      @media(prefers-reduced-motion:reduce) {
+        #olympusStudyBroadcastOverlay .obg-tour-card,
+        #olympusStudyBroadcastOverlay .obg-tour-banner,
+        #olympusStudyBroadcastOverlay .obg-scroll-top { transition:none; }
+      }
+    `;
     document.head.appendChild(style);
   }
 
@@ -310666,11 +311189,48 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
 
     const status = el("div", "obg-status", "Lichess Broadcast API · cached in this browser.");
     panel.append(searchScreen, gamesScreen, status);
-    databasePanel.insertAdjacentElement("afterend", panel);
+
+    // Keep the original Study mount point. The exact same panel is portalled
+    // into the floating window for browsing, then returned here for game view.
+    const panelHome = document.createComment(" Olympus broadcast panel mount ");
+    databasePanel.parentNode.insertBefore(panelHome, databasePanel.nextSibling);
+    panelHome.parentNode.insertBefore(panel, panelHome.nextSibling);
+
+    const overlay = el("div", "obg-overlay");
+    overlay.id = "olympusStudyBroadcastOverlay";
+    overlay.hidden = true;
+    overlay.setAttribute("role", "dialog");
+    overlay.setAttribute("aria-modal", "true");
+    overlay.setAttribute("aria-label", "Live tournament broadcasts");
+    overlay.setAttribute("aria-hidden", "true");
+
+    const overlayWindow = el("div", "obg-modal-window");
+    const overlayHeader = el("div", "obg-modal-header");
+    const overlayHeading = el("div", "obg-modal-heading");
+    overlayHeading.append(
+      el("span", "obg-modal-kicker", "OLYMPUS CHESS ACADEMY"),
+      el("span", "obg-modal-title", "Live tournament broadcasts")
+    );
+    const closeButton = el("button", "obg-modal-close", "×");
+    closeButton.type = "button";
+    closeButton.setAttribute("aria-label", "Close live tournament broadcasts");
+    closeButton.title = "Close";
+    overlayHeader.append(overlayHeading, closeButton);
+
+    const scrollTopButton = el("button", "obg-scroll-top", "↑");
+    scrollTopButton.type = "button";
+    scrollTopButton.hidden = true;
+    scrollTopButton.title = "Back to top";
+    scrollTopButton.setAttribute("aria-label", "Scroll tournament list to top");
+
+    overlayWindow.append(overlayHeader, panel, scrollTopButton);
+    overlay.appendChild(overlayWindow);
+    document.body.appendChild(overlay);
 
     state.dom = {
       section, tabs, notationWrap, notation, notationTab, databaseTab,
-      referencePanel, databasePanel, searchGamesTab, tab, panel, searchScreen, gamesScreen,
+      referencePanel, databasePanel, searchGamesTab, tab, panel, panelHome,
+      overlay, overlayWindow, closeButton, scrollTopButton, searchScreen, gamesScreen,
       searchInput, searchButton, resetButton, statusFilter, refreshButton,
       searchProgress, searchProgressLabel, tournamentScroll, tournamentList,
       tournamentCount, searchMore, backButton, selectedTourTitle,
@@ -310678,8 +311238,22 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
       gameProgress, gameProgressLabel, status
     };
     setupTourActivityObserver(tournamentScroll);
+    setupTourBannerObserver(tournamentScroll);
 
     tab.addEventListener("click", () => setPaneActive(true));
+    closeButton.addEventListener("click", () => closeGalleryToStudyPanel());
+    overlay.addEventListener("click", event => {
+      if (event.target === overlay) closeGalleryToStudyPanel();
+    });
+    document.addEventListener("keydown", event => {
+      if (event.key === "Escape" && !overlay.hidden) closeGalleryToStudyPanel();
+    });
+    scrollTopButton.addEventListener("click", () => {
+      tournamentScroll.scrollTo({ top: 0, behavior: window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+    });
+    tournamentScroll.addEventListener("scroll", () => {
+      scrollTopButton.hidden = tournamentScroll.scrollTop < 260;
+    }, { passive: true });
     searchGamesTab.addEventListener("click", () => setPaneActive(false));
     databaseTab.addEventListener("click", () => setPaneActive(false));
     notationTab.addEventListener("click", () => setPaneActive(false));
@@ -310769,8 +311343,13 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
   }
 
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) pauseTourActivityPolling();
-    else scheduleTourActivityPump(0);
+    if (document.hidden) {
+      pauseTourActivityPolling();
+      pauseTournamentRevalidation();
+    } else {
+      scheduleTournamentRevalidation();
+      scheduleTourActivityPump(0);
+    }
   });
 
   const installObserver = new MutationObserver(() => {
@@ -310815,12 +311394,14 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
   window.addEventListener("pagehide", () => {
     clearTimeout(state.searchTimer);
     pauseTourActivityPolling();
+    pauseTournamentRevalidation();
     try { tourActivity.observer?.disconnect(); } catch (_) {}
     state.searchRequestId++;
     state.detailRequestId++;
     try { state.searchController?.abort(); } catch (_) {}
     try { state.detailController?.abort(); } catch (_) {}
     try { state.observer?.disconnect(); } catch (_) {}
+    try { state.bannerObserver?.disconnect(); } catch (_) {}
     try { state.gameObserver?.disconnect(); } catch (_) {}
     try { state.chapterObserver?.disconnect(); } catch (_) {}
     stopMiniGridAutoRefresh();
