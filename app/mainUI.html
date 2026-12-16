@@ -124961,7 +124961,7 @@ async function applyAssignmentRating(assignmentTitle) {
 
   // ✅ visual feedback for kids
   showRatingDelta(ratingGain);
-addDailyXP(15);   // ⭐ REWARD 20 DAILY XP
+addDailyXP(ratingGain);   // ⭐ ADD THIS
 
     // 📜 XP HISTORY LOG (NEW)
   if (window.logRatingEvent) {
@@ -163214,6 +163214,39 @@ assignmentCursor++;
 
 
 // BULK FUNCTIONS START//
+// ============================================================
+// ♟️ ASSIGNMENT REVIEW — RESOLVE THE ORIGINAL START POSITION
+//
+// Older/standard-start assignments may store an empty FEN or
+// the sentinel string "start". Chess.js requires a real FEN.
+// Preserve every valid custom FEN; otherwise use a PGN FEN
+// header when present, then fall back to the normal start setup.
+// ============================================================
+function getAssignmentReviewStartFen(fenValue, rawPGN = "") {
+  const candidate =
+    typeof fenValue === "string"
+      ? fenValue.trim()
+      : "";
+
+  if (
+    candidate &&
+    !/^(?:start|startpos)$/i.test(candidate)
+  ) {
+    return candidate;
+  }
+
+  const pgnFenMatch = String(rawPGN || "").match(
+    /^\s*\[FEN\s+"([^"]+)"\]/im
+  );
+
+  if (pgnFenMatch?.[1]) {
+    return pgnFenMatch[1].trim();
+  }
+
+  return new Chess().fen();
+}
+
+
 function splitBulkPGNIntoPuzzles(rawPGN) {
 
   const games = rawPGN
@@ -163243,9 +163276,10 @@ function splitBulkPGNIntoPuzzles(rawPGN) {
     const fenMatch =
       gamePGN.match(/\[FEN\s+"([^"]+)"\]/i);
 
-    const fen = fenMatch
-      ? fenMatch[1]
-      : "start";
+    const fen = getAssignmentReviewStartFen(
+      fenMatch?.[1],
+      gamePGN
+    );
 
     const temp = new Chess(fen);
 
@@ -165796,12 +165830,10 @@ function initBulkBoards(_, bulkAnswers) {
         return;
       }
 
-      if (!answer.fen) {
-        console.warn("Missing FEN for index:", idx);
-        return;
-      }
+      const reviewStartFen =
+        getAssignmentReviewStartFen(answer.fen);
 
-      const game = new Chess(answer.fen);
+      const game = new Chess(reviewStartFen);
 
       // Mate in 1 → single move solution
       const moves = answer.correct_move
@@ -165814,7 +165846,7 @@ function initBulkBoards(_, bulkAnswers) {
       bulkSteps[idx] = 0;
 
       bulkBoards[idx] = Chessboard(el, {
-        position: answer.fen,
+        position: reviewStartFen,
         draggable: false,
         showNotation: false,
         pieceTheme: getPieceThemePath(currentPieceTheme)
@@ -169516,15 +169548,10 @@ if (
               }
 
 
-              if (!answer.fen) {
-
-                console.warn(
-                  "Missing FEN for attempt puzzle:",
-                  idx
-                );
-
-                return;
-              }
+              // Resolve blank / "start" FEN values to the normal
+              // chess starting position while preserving custom FENs.
+              const reviewStartFen =
+                getAssignmentReviewStartFen(answer.fen);
 
 
               // ==================================================
@@ -169580,7 +169607,7 @@ if (
 
 
               localGames[idx] =
-                new Chess(answer.fen);
+                new Chess(reviewStartFen);
 
 
               // ==================================================
@@ -169593,7 +169620,7 @@ if (
     {
 
       position:
-        answer.fen,
+        reviewStartFen,
 
       // ==================================================
       // ♟️ ADMIN ATTEMPT REVIEW POV
@@ -169608,7 +169635,7 @@ if (
       // It does NOT flip after a move is replayed.
       // ==================================================
       orientation:
-        new Chess(answer.fen).turn() === "b"
+        new Chess(reviewStartFen).turn() === "b"
           ? "black"
           : "white",
 
@@ -169761,7 +169788,7 @@ if (
 
 
                 const reviewGame =
-                  new Chess(answer.fen);
+                  new Chess(reviewStartFen);
 
 
                 for (
@@ -214909,18 +214936,12 @@ function renderAssignmentBulkBoards(bulkAnswers) {
           }
 
 
-          if (!a.fen) {
-            console.warn(
-              "Missing FEN for assignment puzzle:",
-              idx
-            );
-            return;
-          }
-
+          const reviewStartFen =
+            getAssignmentReviewStartFen(a.fen);
 
           games[idx] =
             new Chess(
-              a.fen
+              reviewStartFen
             );
 
 
@@ -214940,7 +214961,7 @@ function renderAssignmentBulkBoards(bulkAnswers) {
               {
 
                 position:
-                  a.fen,
+                  reviewStartFen,
 
                 draggable:
                   false,
@@ -224186,63 +224207,16 @@ grid.parentNode.insertBefore(
 // This is the same source Admin uses.
 // ======================================================
 
-let startingFen = null;
-
-
-// ------------------------------------------------------
-// BULK ASSIGNMENT — USE SAVED FEN
-// ------------------------------------------------------
-
-if (
-  answer &&
-  answer.fen
-) {
-
-  startingFen =
-    answer.fen;
-
-}
-
-
-// ------------------------------------------------------
-// FALLBACK — NON-BULK / OLD DATA
-// ------------------------------------------------------
-
-if (!startingFen) {
-
-  const game =
-    new Chess();
-
-  try {
-
-    game.load_pgn(raw);
-
-    startingFen =
-      game.fen();
-
-  } catch (err) {
-
-    console.warn(
-      "⚠️ Could not load puzzle PGN:",
-      puzzleNumber,
-      err
-    );
-
-  }
-
-}
-
-
-// ------------------------------------------------------
-// FINAL FALLBACK
-// ------------------------------------------------------
-
-if (!startingFen) {
-
-  startingFen =
-    new Chess().fen();
-
-}
+// Use the saved exact FEN for custom positions. For standard-start
+// assignments (including older records with an empty FEN or "start"),
+// use the PGN's [FEN] header when available, otherwise the normal
+// starting position. Never use game.fen() after load_pgn() here because
+// that is the final PGN position, not the position before move one.
+const startingFen =
+  getAssignmentReviewStartFen(
+    answer?.fen,
+    raw
+  );
 
 
         // ======================================================
