@@ -312379,7 +312379,7 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
     lp: null, lpBase: "", lpAt: 0, lpFailUntil: 0,
     detail: new Map(),           // playerKey -> { at, data, failUntil }
     model: null, tab: "standings", roundNo: 0, view: null,
-    busy: false, loaded: false, error: "", updatedAt: 0, gen: 0, timer: 0, lastHtml: "",
+    busy: false, loaded: false, error: "", updatedAt: 0, gen: 0, loadGen: 0, timer: 0, lastHtml: "",
     controller: null, returnFocus: null,
     // Lightweight, UI-only progress state for the initial Overview load.
     progressActive: false, progressPercent: 0, progressLabel: "", progressDetail: "",
@@ -312473,7 +312473,7 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
     S.progressStartedAt = Date.now();
 
     S.progressTimer = setInterval(() => {
-      if (!S.progressActive || !S.open) return;
+      if (!S.progressActive) return;
       const elapsed = document.querySelector("#ovw-root [data-ovw-progress-elapsed]");
       if (elapsed) {
         elapsed.textContent = ((Date.now() - S.progressStartedAt) / 1000).toFixed(1) + "s elapsed";
@@ -312497,11 +312497,11 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
     // Let the 100% fill transition finish before revealing the actual Overview.
     clearTimeout(S.progressFinishTimer);
     S.progressFinishTimer = setTimeout(() => {
-      if (!S.open || generation !== S.gen) return;
+      if (generation !== S.loadGen) return;
       S.progressActive = false;
       S.progressFinishTimer = 0;
       S.lastHtml = "";
-      render();
+      if (S.open) render();
     }, 380);
   }
 
@@ -312515,7 +312515,8 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
         '<div class="ovw-progress-fill" data-ovw-progress-fill style="width:' + percent + '%"></div>' +
       '</div>' +
       '<div class="ovw-progress-meta"><strong data-ovw-progress-value>' + percent + '%</strong><span data-ovw-progress-detail>' + esc(S.progressDetail || "Waiting for Lichess…") + '</span></div>' +
-      '<div class="ovw-progress-elapsed" data-ovw-progress-elapsed>0.0s elapsed</div>' +
+      '<div class="ovw-progress-elapsed" data-ovw-progress-elapsed>' +
+        ((S.progressStartedAt ? (Date.now() - S.progressStartedAt) / 1000 : 0).toFixed(1)) + 's elapsed</div>' +
       '<div class="ovw-progress-note">Progress updates as tournament data is actually processed. A slow Lichess response may pause the percentage until that step completes.</div>' +
     '</div>';
   }
@@ -312636,15 +312637,17 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
   }
 
   async function refresh(force) {
-    if (!S.open || !S.tour) return;
+    // The selected tournament's first load is allowed to finish in the background
+    // after the Overview window closes. Only a newer tournament selection cancels it.
+    if (!S.tour) return;
     if (S.busy) return;
     S.busy = true;
-    const gen = S.gen;
+    const loadGen = S.loadGen;
     const signal = S.controller && S.controller.signal;
     try {
       updateOverviewProgress(S.progressPercent, "Loading tournament information", "Requesting tournament details from Lichess");
       S.tourJson = await getJson(LICHESS + "/api/broadcast/" + enc(S.tour.id), signal);
-      if (gen !== S.gen) return;
+      if (loadGen !== S.loadGen) return;
       const rounds = Array.isArray(S.tourJson.rounds) ? S.tourJson.rounds : [];
       const queue = rounds.slice();
       const worker = async () => { while (queue.length) { const r = queue.shift(); await loadRound(r, force, signal); } };
@@ -312658,7 +312661,7 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
       const roundTotal = rounds.length;
 
       for (const r of rounds) {
-        if (gen !== S.gen) return;
+        if (loadGen !== S.loadGen) return;
 
         updateOverviewProgress(
           S.progressPercent,
@@ -312684,11 +312687,11 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
         updateOverviewProgress(90, "Tournament rounds processed", "No rounds required loading");
       }
 
-      if (gen !== S.gen) return;
+      if (loadGen !== S.loadGen) return;
 
       updateOverviewProgress(90, "Loading tournament players", "Retrieving player standings information");
       await loadPlayersList(signal, force);
-      if (gen !== S.gen) return;
+      if (loadGen !== S.loadGen) return;
       updateOverviewProgress(97, "Player information processed", "Preparing standings and tournament statistics");
 
       const allPhotos = Object.assign({}, S.tourJson.photos || {});
@@ -312701,14 +312704,15 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
       updateOverviewProgress(99, "Finalizing tournament overview", "Standings and tournament statistics are ready");
       if (!S.roundNo) S.roundNo = defaultRound();
       if (S.view && S.view.type === "player") await loadDetail(S.view.key, force, signal);
-      if (gen !== S.gen) return;
+      if (loadGen !== S.loadGen) return;
       S.loaded = true; S.error = ""; S.updatedAt = Date.now();
       saveTournamentCache();
-      if (S.progressActive) finishOverviewProgress(gen);
+      if (S.progressActive) finishOverviewProgress(loadGen);
     } catch (e) {
-      if (gen !== S.gen) return;
+      if (loadGen !== S.loadGen) return;
       if (e.name === "AbortError") {
-        if (S.open && !(signal && signal.aborted)) {
+        // A request timeout is different from cancellation by a newer tournament.
+        if (!(signal && signal.aborted)) {
           if (S.progressActive) stopOverviewProgress();
           S.error = "A Lichess request timed out. Please try the Overview again.";
         }
@@ -312719,7 +312723,20 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
         ? "Lichess denied this request. A token with study:read may be needed (Study → Database)."
         : (e.message || "Could not load the tournament overview.");
     } finally {
-      if (gen === S.gen) { S.busy = false; render(); }
+      if (loadGen === S.loadGen) {
+        S.busy = false;
+        saveTournamentCache();
+        if (S.open) {
+          render();
+          // If the window was reopened while this background load was active,
+          // begin normal live polling only after the active load has finished.
+          if (!S.timer) {
+            S.timer = setInterval(() => {
+              if (S.open && !document.hidden) refresh(false);
+            }, POLL_MS);
+          }
+        }
+      }
     }
   }
 
@@ -312988,9 +313005,12 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
 
   async function loadDetailNow() {
     if (!S.view || S.view.type !== "player") return;
-    const gen = S.gen;
+    const loadGen = S.loadGen;
     try { await loadDetail(S.view.key, true, S.controller && S.controller.signal); } catch (_) { return; }
-    if (gen === S.gen) { saveTournamentCache(); render(); }
+    if (loadGen === S.loadGen) {
+      saveTournamentCache();
+      if (S.open) render();
+    }
   }
 
   function onKey(e) {
@@ -313016,6 +313036,9 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
       : null;
     const knownTour = trackedTour || activeTour;
     const knownCache = knownTour && tournamentCache.get(String(knownTour.id));
+    const sameInFlight = !!(knownTour && S.tour &&
+      String(S.tour.id) === String(knownTour.id) && S.busy &&
+      S.controller && !S.controller.signal.aborted);
     const knownActive = !!(knownTour && S.loaded && S.model && S.tour &&
       String(S.tour.id) === String(knownTour.id));
     const canShowImmediately = knownActive || !!(knownCache && knownCache.loaded && knownCache.model);
@@ -313024,19 +313047,28 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
     saveTournamentCache();
 
     S.gen++;
-    try { S.controller && S.controller.abort(); } catch (_) {}
-    S.controller = new AbortController();
+    const uiGen = S.gen;
+
+    // Do not interrupt the same tournament's active request when merely hiding
+    // or reopening its Overview. A different tournament takes over the loader.
+    if (!sameInFlight) {
+      try { S.controller && S.controller.abort(); } catch (_) {}
+      S.loadGen++;
+      S.controller = new AbortController();
+      S.busy = false;
+      if (S.progressActive) stopOverviewProgress();
+    }
+
     S.open = true;
-    S.busy = false;
     S.error = '';
     S.lastHtml = '';
     S.view = null;
     root.hidden = false;
     document.documentElement.classList.add('ovw-lock');
 
-    // A known cached tournament is rendered immediately; only uncached data
-    // needs the initial progressive loading screen.
-    if (canShowImmediately) {
+    if (sameInFlight) {
+      // Preserve the exact percentage, elapsed timer and active request.
+    } else if (canShowImmediately) {
       if (!knownActive) restoreTournamentCache(knownTour);
       else S.view = null;
       if (S.progressActive) stopOverviewProgress();
@@ -313049,7 +313081,8 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
     if (win) win.focus({ preventScroll: true });
     window.addEventListener('keydown', onKey, true);
     window.addEventListener('keyup', onKey, true);
-    const gen = S.gen;
+
+    const loadGen = S.loadGen;
     let tour;
 
     try {
@@ -313060,13 +313093,15 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
         updateOverviewProgress(0, 'Identifying selected tournament', 'Using the selected Broadcast tournament');
         tour = await resolveTour(S.controller.signal);
       }
-      if (gen !== S.gen) return;
+      if (loadGen !== S.loadGen) return;
 
       S.lastTour = { id: String(tour.id), name: tour.name || selectedName || '' };
 
       const activeMatches = !!(S.loaded && S.model && S.tour &&
         String(S.tour.id) === String(tour.id));
-      const restored = activeMatches || restoreTournamentCache(tour);
+      const loadMatches = !!(S.busy && S.tour &&
+        String(S.tour.id) === String(tour.id) && S.controller && !S.controller.signal.aborted);
+      const restored = activeMatches || loadMatches || restoreTournamentCache(tour);
 
       if (!restored) {
         if (!S.progressActive) startOverviewProgress();
@@ -313085,40 +313120,44 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
         S.view = null;
         S.loaded = false;
         S.updatedAt = 0;
-      } else if (S.progressActive) {
+      } else if (S.progressActive && !loadMatches) {
         stopOverviewProgress();
       }
 
       S.lastHtml = '';
-      render();
+      if (S.open) render();
     } catch (e) {
-      if (gen !== S.gen) return;
+      if (loadGen !== S.loadGen) return;
       if (e.name === 'AbortError') {
-        if (S.open && !(S.controller && S.controller.signal.aborted)) {
+        if (!(S.controller && S.controller.signal.aborted)) {
           stopOverviewProgress();
           S.error = 'The Lichess tournament lookup timed out. Please try again.';
-          render();
+          if (S.open && uiGen === S.gen) render();
         }
         return;
       }
       stopOverviewProgress();
       S.error = e.message || 'Could not open the overview.';
-      render();
+      if (S.open && uiGen === S.gen) render();
       return;
     }
 
     if (S.loaded && S.model) {
       // Keep cached standings visible and quietly revalidate only when due.
-      if (!S.updatedAt || Date.now() - S.updatedAt >= POLL_MS) refresh(false);
-    } else {
+      if (!S.updatedAt || Date.now() - S.updatedAt >= POLL_MS) await refresh(false);
+    } else if (!S.busy) {
+      // The first load starts once. It continues if this window is closed.
       await refresh(false);
     }
 
-    if (gen !== S.gen) return;
-    clearInterval(S.timer);
-    S.timer = setInterval(() => {
-      if (S.open && !document.hidden) refresh(false);
-    }, POLL_MS);
+    // When reattaching to an already-running background load, let its finally
+    // block install polling after completion instead of starting another timer.
+    if (!S.open || uiGen !== S.gen || S.busy) return;
+    if (!S.timer) {
+      S.timer = setInterval(() => {
+        if (S.open && !document.hidden) refresh(false);
+      }, POLL_MS);
+    }
   }
 
   function close() {
@@ -313126,8 +313165,8 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
     saveTournamentCache();
     S.open = false; S.gen++;
     clearInterval(S.timer); S.timer = 0;
-    stopOverviewProgress();
-    try { S.controller && S.controller.abort(); } catch (_) {}
+    // Keep S.controller, S.busy and the progress timer alive. The active load
+    // continues invisibly and is cancelled only when another tournament takes over.
     window.removeEventListener("keydown", onKey, true);
     window.removeEventListener("keyup", onKey, true);
     const root = document.getElementById("ovw-root");
