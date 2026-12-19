@@ -309303,7 +309303,11 @@ function normalizeBroadcastTitle(...values) {
       else addGameToStudy(game, round, null);
     });
     bottom.appendChild(watch);
-    card.append(top, matchup, meta, bottom);
+    const openingLine = game.result !== "*" && game.openingLine
+      ? el("div", "obg-opening-line", game.openingLine)
+      : null;
+    if (openingLine) card.append(top, matchup, openingLine, meta, bottom);
+    else card.append(top, matchup, meta, bottom);
     // The full game row is a quick-import surface; the explicit button remains
     // visible for clarity. Its click handler stops propagation to avoid a
     // duplicate chapter import.
@@ -309472,6 +309476,69 @@ function normalizeBroadcastTitle(...values) {
     return plies;
   }
 
+  // Extract a short, mainline-only SAN preview from an already fetched PGN.
+  // This performs no network work and deliberately ignores comments/variations.
+  function openingLineFromPgn(pgn, maxFullMoves) {
+    let movetext = String(pgn || "").replace(/^\s*\[[^\n]*\]\s*$/gm, " ");
+    movetext = movetext.replace(/\{[^}]*\}/g, " ").replace(/;[^\n]*/g, " ")
+      .replace(/\[%[^\]]*\]/g, " ");
+    let previous = "";
+    while (previous !== movetext) {
+      previous = movetext;
+      movetext = movetext.replace(/\([^()]*\)/g, " ");
+    }
+
+    const sanPattern = /^(?:O-O(?:-O)?|0-0(?:-0)?|[KQRBN]?(?:[a-h][1-8]?|[1-8])?x?[a-h][1-8](?:=?[QRBN])?[+#]?|[a-h][1-8][a-h][1-8][qrbn]?)$/i;
+    const tokens = movetext.split(/\s+/).filter(Boolean);
+    const output = [];
+    const limit = Math.max(1, Number(maxFullMoves) || 10);
+    let moveNo = 1;
+    let sideToMove = "w";
+    let pendingWhite = "";
+
+    for (let token of tokens) {
+      // PGN uses one dot for White (1.) and three total dots for Black (1...).
+      // The optional Black marker is therefore exactly two dots after the first.
+      const numbered = token.match(/^(\d+)\.(\.\.)?(.*)$/);
+      if (numbered) {
+        const parsedMoveNo = Number(numbered[1]);
+        const nextSide = numbered[2] ? "b" : "w";
+        if (nextSide === "w" && pendingWhite) {
+          if (moveNo <= limit) output.push(moveNo + ". " + pendingWhite);
+          pendingWhite = "";
+        }
+        if (parsedMoveNo) moveNo = parsedMoveNo;
+        sideToMove = nextSide;
+        token = numbered[3] || "";
+        if (!token) continue;
+      }
+
+      token = token.replace(/[!?]+$/g, "");
+      if (!token || /^(?:1-0|0-1|1\/2-1\/2|\*)$/.test(token)) continue;
+      if (/^\$\d+$/.test(token) || /^(?:e\.p\.|ep)$/i.test(token)) continue;
+      if (/^(?:%?clk|eval|emt)[:=]/i.test(token)) continue;
+      if (!sanPattern.test(token)) continue;
+      if (moveNo > limit) break;
+
+      if (sideToMove === "w") {
+        if (pendingWhite && moveNo <= limit) output.push(moveNo + ". " + pendingWhite);
+        pendingWhite = token;
+        sideToMove = "b";
+      } else {
+        output.push(pendingWhite
+          ? moveNo + ". " + pendingWhite + " " + token
+          : moveNo + "... " + token);
+        pendingWhite = "";
+        sideToMove = "w";
+        moveNo++;
+        if (moveNo > limit) break;
+      }
+    }
+
+    if (pendingWhite && moveNo <= limit) output.push(moveNo + ". " + pendingWhite);
+    return output.join(" ");
+  }
+
   function buildRoundPgnIndex(roundPgn) {
     const byPair = new Map();
     const byId = new Map();
@@ -309516,6 +309583,7 @@ function normalizeBroadcastTitle(...values) {
     if (pgnBoard > 0) game.boardNo = pgnBoard;
     else if (roundBoard > 0) game.boardNo = roundBoard;
     game.result = textValue(tags.Result, game.result);
+    game.openingLine = game.result !== "*" ? openingLineFromPgn(pgn, 10) : "";
     game.eco = textValue(tags.ECO, game.eco);
     game.opening = textValue(tags.Opening, tags.ECOOpening, game.opening);
     const ply = numericValue(tags.PlyCount);
@@ -309593,7 +309661,7 @@ function normalizeBroadcastTitle(...values) {
   "whiteTitle", "blackTitle",
   "whiteRating", "blackRating", "whiteFideId", "blackFideId", "boardNo",
   "result", "date", "eco", "opening",
-  "moves", "status"
+  "moves", "status", "openingLine"
 ].forEach(key => {
           if (meta[key] !== undefined && meta[key] !== null && meta[key] !== "") game[key] = meta[key];
         });
@@ -309601,11 +309669,13 @@ function normalizeBroadcastTitle(...values) {
       });
     }
 
-    // Fetch the round PGN once (only when this round is reached) to enrich
-    // rows with exact player ratings, result, move count, ECO and opening.
-    // A compact metadata snapshot makes subsequent visits instant without
-    // needing to download the entire round PGN again.
-    if (normalizedGames.length && (forcePgn || restoredCount < normalizedGames.length)) {
+    // Fetch the round PGN only when this round is reached. The same PGN also
+    // supplies a tiny SAN preview for completed games; no per-game requests.
+    // Old metadata snapshots are upgraded from the existing PGN cache when needed.
+    const missingOpeningLine = normalizedGames.some(game =>
+      game.result !== "*" && !game.openingLine
+    );
+    if (normalizedGames.length && (forcePgn || restoredCount < normalizedGames.length || missingOpeningLine)) {
       try {
         const roundPgn = await getRoundPgnText(actualRound, id, state.detailController?.signal, forcePgn);
         enrichRoundGames(normalizedGames, roundPgn);
@@ -309618,7 +309688,8 @@ function normalizeBroadcastTitle(...values) {
           whiteRating: game.whiteRating, blackRating: game.blackRating,
           whiteFideId: game.whiteFideId, blackFideId: game.blackFideId, boardNo: game.boardNo,
           result: game.result, date: game.date, eco: game.eco,
-          opening: game.opening, moves: game.moves, status: game.status
+          opening: game.opening, moves: game.moves, status: game.status,
+          openingLine: game.openingLine || ""
         }));
         writePersistentCache(metaKey, metadata, (actualRound?.finished || actualRound?.finishedAt)
           ? CACHE_TTL.roundFinished : CACHE_TTL.roundLive);
@@ -309947,6 +310018,95 @@ function normalizeBroadcastTitle(...values) {
     }
     await addGameToStudy(game, round, null);
     return findStudyChapterIndexByBroadcastKey(gameKey) >= 0;
+  };
+
+  // Narrow bridge used by the isolated Overview's "View Round Games" action.
+  // It reuses the selected tournament's existing lazy round loader and caches.
+  window.olympusStudyBroadcastViewRound = async function (payload) {
+    if (!state.dom || !state.selectedTournament) {
+      throw new Error("Open a Broadcast tournament first.");
+    }
+
+    const requestedTourId = String(payload && payload.tournamentId || "");
+    const selectedTourId = String(state.selectedTournament.id || "");
+    if (requestedTourId && selectedTourId !== requestedTourId) {
+      throw new Error("The selected Broadcast tournament has changed. Reopen its Overview and try again.");
+    }
+
+    const roundId = String(payload && payload.roundId || "");
+    const roundIndex = state.rounds.findIndex(round =>
+      String(round && (round.id || round.roundId) || "") === roundId
+    );
+    if (!roundId || roundIndex < 0) {
+      throw new Error("This round is not available in the selected Broadcast tournament.");
+    }
+
+    state.detailRequestId++;
+    const requestId = state.detailRequestId;
+    try { state.detailController && state.detailController.abort(); } catch (_) {}
+    state.detailController = new AbortController();
+
+    state.dom.panel.classList.add("obg-show");
+    state.dom.searchScreen.hidden = true;
+    state.dom.gamesScreen.hidden = false;
+    state.gameBusy = true;
+    state.dom.gameMore.disabled = true;
+    state.roundIndex = roundIndex + 1;
+    state.currentRound = null;
+    state.currentGames = [];
+    state.gameIndex = 0;
+    state.totalGamesLoaded = 0;
+    state.dom.gameList.replaceChildren(
+      el("div", "obg-empty", "Loading " + textValue(state.rounds[roundIndex] && state.rounds[roundIndex].name, "selected round") + "…")
+    );
+    state.dom.gameCount.textContent = "0 games";
+    state.dom.gameMore.hidden = true;
+    state.dom.gameProgress.hidden = false;
+    state.dom.gameProgressLabel.textContent = "Opening selected round…";
+
+    if (state.dom.gameScroll) state.dom.gameScroll.scrollTop = 0;
+
+    try {
+      const loaded = await fetchRoundInfo(state.rounds[roundIndex], roundIndex);
+      if (requestId !== state.detailRequestId || !state.selectedTournament) return false;
+
+      state.currentRound = loaded;
+      state.currentGames = Array.isArray(loaded.games) ? loaded.games : [];
+      state.gameIndex = 0;
+      state.dom.gameList.replaceChildren();
+      if (!state.currentGames.length) {
+        state.dom.gameList.appendChild(el("div", "obg-empty", "No games are available in this round yet."));
+      } else {
+        appendRoundHeading(loaded.round);
+        appendNextGameBatch();
+      }
+
+      updateGameCount();
+      state.dom.gameMore.hidden =
+        state.gameIndex >= state.currentGames.length &&
+        state.roundIndex >= state.rounds.length;
+      setStatus(
+        "Showing " + textValue(loaded.round && loaded.round.name, "selected round") +
+        " games. Scroll to load the remaining games.",
+        "good"
+      );
+      return true;
+    } catch (error) {
+      if (error && error.name === "AbortError") return false;
+      if (requestId === state.detailRequestId) {
+        state.dom.gameList.replaceChildren(
+          el("div", "obg-empty obg-empty-error", error && error.message || "Could not open this round.")
+        );
+        setStatus(error && error.message || "Could not open this round.", "error");
+      }
+      throw error;
+    } finally {
+      if (requestId === state.detailRequestId) {
+        state.dom.gameProgress.hidden = true;
+        state.gameBusy = false;
+        state.dom.gameMore.disabled = false;
+      }
+    }
   };
 
   // --------------------------------------------------------------------------
@@ -311442,6 +311602,7 @@ function normalizeBroadcastTitle(...values) {
       #${ROOT} .obg-game-meta { display:flex; flex-wrap:wrap; gap:2px 7px; margin-top:4px; color:#aebbd5; font-size:9px; font-weight:750; line-height:1.2; }
       #${ROOT} .obg-meta-moves { color:#9de2b8; }
       #${ROOT} .obg-meta-opening { color:#8dd6ff; }
+      #${ROOT} .obg-opening-line { display:block; min-width:0; margin-top:5px; padding:5px 7px; border-radius:6px; color:#f4c430; background:rgba(5,10,25,.42); font:900 12px/1.3 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; letter-spacing:.01em; text-shadow:0 0 7px rgba(244,196,48,.14); }
       #${ROOT} .obg-game-bottom { display:flex; align-items:center; justify-content:space-between; gap:6px; margin-top:4px; }
       #${ROOT} .obg-game-source { color:#7889aa; font-size:8px; font-weight:800; }
       #${ROOT} .obg-add { flex:0 0 auto; min-height:25px; padding:4px 8px; border:1px solid rgba(255,219,86,.35); border-radius:7px; color:#ffe27c; background:linear-gradient(135deg,rgba(255,215,73,.16),rgba(188,137,31,.11)); font-size:9px; font-weight:950; cursor:pointer; }
@@ -311931,7 +312092,7 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
 // ============================================================================
 // OLYMPUS STUDY — BROADCAST TOURNAMENT OVERVIEW (ISOLATED ADD-ON)
 // Adds one "Overview" button to the Broadcast tournament header card. It opens
-// a floating window with standings, players, a cross table, rounds and a full
+// a floating window with standings, players, rounds and a full
 // per-player page (opponents, results, performance, rating change), refreshed
 // automatically while the window is open.
 //
@@ -311979,6 +312140,69 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
   }
 
   // -------------------------------------------------------------- PGN parsing
+  // Convert the already-fetched PGN movetext into a compact mainline preview.
+  // Only the first ten full moves are retained; variations/comments are ignored.
+  function overviewOpeningLine(pgn, maxFullMoves) {
+    let movetext = String(pgn || "").replace(/^\s*\[[^\n]*\]\s*$/gm, " ");
+    movetext = movetext.replace(/\{[^}]*\}/g, " ").replace(/;[^\n]*/g, " ")
+      .replace(/\[%[^\]]*\]/g, " ");
+    let previous = "";
+    while (previous !== movetext) {
+      previous = movetext;
+      movetext = movetext.replace(/\([^()]*\)/g, " ");
+    }
+
+    const sanPattern = /^(?:O-O(?:-O)?|0-0(?:-0)?|[KQRBN]?(?:[a-h][1-8]?|[1-8])?x?[a-h][1-8](?:=?[QRBN])?[+#]?|[a-h][1-8][a-h][1-8][qrbn]?)$/i;
+    const tokens = movetext.split(/\s+/).filter(Boolean);
+    const output = [];
+    const limit = Math.max(1, Number(maxFullMoves) || 10);
+    let moveNo = 1;
+    let sideToMove = "w";
+    let pendingWhite = "";
+
+    for (let token of tokens) {
+      // PGN uses one dot for White (1.) and three total dots for Black (1...).
+      // The optional Black marker is therefore exactly two dots after the first.
+      const numbered = token.match(/^(\d+)\.(\.\.)?(.*)$/);
+      if (numbered) {
+        const parsedMoveNo = Number(numbered[1]);
+        const nextSide = numbered[2] ? "b" : "w";
+        if (nextSide === "w" && pendingWhite) {
+          if (moveNo <= limit) output.push(moveNo + ". " + pendingWhite);
+          pendingWhite = "";
+        }
+        if (parsedMoveNo) moveNo = parsedMoveNo;
+        sideToMove = nextSide;
+        token = numbered[3] || "";
+        if (!token) continue;
+      }
+
+      token = token.replace(/[!?]+$/g, "");
+      if (!token || /^(?:1-0|0-1|1\/2-1\/2|\*)$/.test(token)) continue;
+      if (/^\$\d+$/.test(token) || /^(?:e\.p\.|ep)$/i.test(token)) continue;
+      if (/^(?:%?clk|eval|emt)[:=]/i.test(token)) continue;
+      if (!sanPattern.test(token)) continue;
+      if (moveNo > limit) break;
+
+      if (sideToMove === "w") {
+        if (pendingWhite && moveNo <= limit) output.push(moveNo + ". " + pendingWhite);
+        pendingWhite = token;
+        sideToMove = "b";
+      } else {
+        output.push(pendingWhite
+          ? moveNo + ". " + pendingWhite + " " + token
+          : moveNo + "... " + token);
+        pendingWhite = "";
+        sideToMove = "w";
+        moveNo++;
+        if (moveNo > limit) break;
+      }
+    }
+
+    if (pendingWhite && moveNo <= limit) output.push(moveNo + ". " + pendingWhite);
+    return output.join(" ");
+  }
+
   function parsePgn(text) {
     const out = [];
     const chunks = String(text || "").split(/(?:^|\r?\n)(?=\[Event\s)/).filter(c => /\[White\s/.test(c));
@@ -311997,7 +312221,8 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
         boardNo: explicitBoard > 0 ? explicitBoard : (roundBoard > 0 ? roundBoard : index + 1),
         white: { name: tags.White || "Unknown", title: normTitle(tags.WhiteTitle), rating: num(tags.WhiteElo), fideId: String(tags.WhiteFideId || tags.WhiteFIDEId || ""), fed: String(tags.WhiteFederation || tags.WhiteFed || "") },
         black: { name: tags.Black || "Unknown", title: normTitle(tags.BlackTitle), rating: num(tags.BlackElo), fideId: String(tags.BlackFideId || tags.BlackFIDEId || ""), fed: String(tags.BlackFederation || tags.BlackFed || "") },
-        result: normRes(tags.Result)
+        result: normRes(tags.Result),
+        openingLine: overviewOpeningLine(chunk, 10)
       });
     });
     return out;
@@ -312077,10 +312302,10 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
         const live = !decided && !!r.ongoing;
         const pw = res === "1-0" ? 1 : res === "0-1" ? 0 : res === "1/2-1/2" ? 0.5 : null;
         const watchKey = String(r.id || ("round-" + (ri + 1))) + ":" + String(g.id || ("game-" + (gameIndex + 1)));
-        const game = { id: g.id, watchKey, round: ri + 1, roundId: r.id, roundName: rr.name, boardNo, white: w.key, black: b.key, whiteRating: g.white.rating, blackRating: g.black.rating, result: res, decided, live };
+        const game = { id: g.id, watchKey, round: ri + 1, roundId: r.id, roundName: rr.name, boardNo, white: w.key, black: b.key, whiteRating: g.white.rating, blackRating: g.black.rating, result: res, decided, live, openingLine: g.openingLine || "" };
         rr.games.push(game); allGames.push(game);
-        w.games.push({ round: ri + 1, roundId: r.id, boardNo, gameId: g.id, watchKey, color: "w", opp: b.key, oppRating: g.black.rating, points: pw, decided, live });
-        b.games.push({ round: ri + 1, roundId: r.id, boardNo, gameId: g.id, watchKey, color: "b", opp: w.key, oppRating: g.white.rating, points: pw == null ? null : 1 - pw, decided, live });
+        w.games.push({ round: ri + 1, roundId: r.id, boardNo, gameId: g.id, watchKey, color: "w", opp: b.key, oppRating: g.black.rating, points: pw, decided, live, openingLine: g.openingLine || "" });
+        b.games.push({ round: ri + 1, roundId: r.id, boardNo, gameId: g.id, watchKey, color: "b", opp: w.key, oppRating: g.white.rating, points: pw == null ? null : 1 - pw, decided, live, openingLine: g.openingLine || "" });
       });
       R.push(rr);
     });
@@ -312197,7 +312422,7 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
     S.lpFailUntil = cached.lpFailUntil || 0;
     S.detail = cached.detail || new Map();
     S.model = cached.model;
-    S.tab = cached.tab || 'standings';
+    S.tab = cached.tab === 'rounds' ? 'rounds' : 'standings';
     S.roundNo = cached.roundNo || 0;
     S.view = null;
     S.loaded = true;
@@ -312557,67 +312782,26 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
       '<th class="ovw-n">Perf</th><th class="ovw-n">Score</th><th class="ovw-n">Games</th><th>Results</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
   }
 
-  function renderPlayers(m) {
-    const list = m.players.slice().sort((a, b) => b.rating - a.rating || a.name.localeCompare(b.name));
-    return '<div class="ovw-cards">' + list.map(p => '<div class="ovw-pcardrow"><button type="button" class="ovw-pcard" data-ovw-p="' + esc(p.key) + '">' + avatar(p, "m") +
-      '<span class="ovw-pc-main"><span class="ovw-pc-name">' + titleChip(p) + esc(p.name) + '</span><span class="ovw-pc-sub">' + fedChip(p) + '<span>Elo ' + (p.rating || "–") + '</span><span class="ovw-pc-rank">#' + p.rank + "</span></span></span>" +
-      '<span class="ovw-pc-stat"><b>' + fmtPts(p.score) + "</b>/" + p.played + (p.livePlaying ? '<span class="ovw-livepill">LIVE</span>' : "") + "</span></button>" +
-      (p.livePlaying ? watchButton(S.model.games.find(g => String(g.watchKey) === String(p.livePlaying.watchKey)) || { id: p.livePlaying.gameId, watchKey: p.livePlaying.watchKey, live: true, boardNo: p.livePlaying.boardNo }, false) : "") + '</div>').join("") + "</div>";
-  }
-
-  function renderCross(m) {
-    // One simple cross table: one row per player, one column per round.
-    // Each played cell contains only the board number and the player's score.
-    // Player names remain clickable and open their full player profile.
-    const maxR = m.rounds.length;
-    const head = m.rounds.map(r => '<th title="' + esc(r.name) + '">' + r.number + '</th>').join("");
-
-    const rows = m.players.map(p => {
-      const cells = [];
-      for (let roundNo = 1; roundNo <= maxR; roundNo++) {
-        const g = p.games.find(x => x.round === roundNo);
-        if (!g) {
-          cells.push('<td class="ovw-cross-data ovw-cross-empty">·</td>');
-          continue;
-        }
-        const opponent = m.byKey.get(g.opp);
-        const board = num(g.boardNo) > 0 ? num(g.boardNo) : "?";
-        const score = g.live ? "…" : g.decided ? fmtPts(g.points) : "–";
-        const resultClass = g.live ? "ovw-cross-live" : !g.decided ? "ovw-cross-pending" :
-          g.points === 1 ? "ovw-cross-win" : g.points === 0.5 ? "ovw-cross-draw" : "ovw-cross-loss";
-        const title = 'Round ' + roundNo + ' · Board ' + board +
-          (opponent ? ' · vs ' + opponent.name : '') + ' · ' + (g.live ? 'Live game' : 'Score ' + score);
-        cells.push('<td class="ovw-cross-data"><div class="ovw-cross-cell" title="' + esc(title) + '">' +
-          '<span class="ovw-board-mini">B' + board + '</span>' +
-          '<span class="ovw-cross-point ' + resultClass + '">' + score + '</span></div></td>');
-      }
-
-      return '<tr><td class="ovw-rk ' + medal(p.rank) + '">' + p.rank + '</td>' +
-        '<td class="ovw-xl"><div class="ovw-cross-player">' + avatar(p, "s") + nameBtn(p) + '</div></td>' +
-        '<td class="ovw-n">' + (p.rating || '–') + '</td>' + cells.join("") +
-        '<td class="ovw-n ovw-sc">' + fmtPts(p.score) + '</td></tr>';
-    }).join("");
-
-    return '<div class="ovw-tablewrap"><table class="ovw-table ovw-cross"><thead><tr>' +
-      '<th class="ovw-cross-rank">#</th><th class="ovw-xl">Player</th><th class="ovw-n">Elo</th>' +
-      head + '<th class="ovw-n">Pts</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
-  }
-
   function renderRounds(m) {
     if (!m.rounds.length) return '<div class="ovw-empty">No rounds yet.</div>';
     const chips = '<div class="ovw-chips">' + m.rounds.map(r => '<button type="button" data-ovw-round="' + r.number + '" class="' + (r.number === S.roundNo ? "on" : "") + '">' + esc(r.name) + (r.ongoing ? '<span class="ovw-dotlive"></span>' : '') + '</button>').join("") + '</div>';
     const r = m.rounds.find(x => x.number === S.roundNo) || m.rounds[0];
-    if (!r.games.length) return chips + '<div class="ovw-empty">No games published for this round yet.</div>';
+    const viewRound = '<div class="ovw-round-actions"><button type="button" class="ovw-view-round-btn" data-ovw-view-round="1">View Round Games →</button></div>';
+    if (!r.games.length) return chips + viewRound + '<div class="ovw-empty">No games published for this round yet.</div>';
     const rows = r.games.map(g => {
       const w = m.byKey.get(g.white), b = m.byKey.get(g.black);
-      const res = g.live ? '<span class="ovw-livepill">LIVE</span>' : g.result === "1-0" ? "1 – 0" : g.result === "0-1" ? "0 – 1" : g.result === "1/2-1/2" ? "½ – ½" : "*";
-      return '<div class="ovw-game"><span class="ovw-bd">B' + g.boardNo + '</span>' +
+      const res = g.live ? "LIVE" : g.result === "1-0" ? "1 – 0" : g.result === "0-1" ? "0 – 1" : g.result === "1/2-1/2" ? "½ – ½" : "*";
+      const resClass = g.live ? "ovw-gres-live" : g.result === "1-0" ? "ovw-gres-white-win" : g.result === "0-1" ? "ovw-gres-black-win" : g.result === "1/2-1/2" ? "ovw-gres-draw" : "ovw-gres-none";
+      const opening = g.decided && g.openingLine
+        ? '<div class="ovw-game-opening">' + esc(g.openingLine) + '</div>'
+        : '';
+      return '<div class="ovw-game-wrap"><div class="ovw-game"><span class="ovw-bd">B' + g.boardNo + '</span>' +
         '<span class="ovw-gp ovw-gw">' + (w ? avatar(w, "s") + nameBtn(w) : "") + '<em>' + (g.whiteRating || "") + '</em></span>' +
-        '<span class="ovw-gres ' + (g.live ? "ovw-gl" : "") + '">' + res + '</span>' +
+        '<span class="ovw-gres ' + resClass + '">' + res + '</span>' +
         '<span class="ovw-gp ovw-gb">' + (b ? avatar(b, "s") + nameBtn(b) : "") + '<em>' + (g.blackRating || "") + '</em></span>' +
-        watchButton(g, false) + '</div>';
+        watchButton(g, false) + '</div>' + opening + '</div>';
     }).join("");
-    return chips + '<div class="ovw-games">' + rows + '</div>';
+    return chips + viewRound + '<div class="ovw-games">' + rows + '</div>';
   }
 
   function spark(p) {
@@ -312649,8 +312833,12 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
     const rows = p.games.slice().sort((a, b) => b.round - a.round).map(g => {
       const o = m.byKey.get(g.opp);
       const d = byGameDiff.has(String(g.gameId)) ? byGameDiff.get(String(g.gameId)) : null;
+      const opponent = o
+        ? '<div class="ovw-opponent-main">' + avatar(o) + nameBtn(o) + fedChip(o) + '</div>' +
+          (g.decided && g.openingLine ? '<div class="ovw-player-opening">' + esc(g.openingLine) + '</div>' : '')
+        : '';
       return '<tr class="' + (g.live ? "ovw-live-row" : "") + '"><td class="ovw-n">' + g.round + "</td><td class=\"ovw-n\"><span class=\"ovw-board-mini\">B" + g.boardNo + "</span></td><td>" + colorDot(g.color) + "</td>" +
-        '<td class="ovw-pl">' + (o ? avatar(o) + nameBtn(o) + fedChip(o) : "") + '</td><td class="ovw-n">' + (g.oppRating || "–") + "</td><td>" + chipRes(g) + '</td><td class="ovw-n ' + dcls(d) + '">' + (d == null ? "" : sign(d)) + "</td><td>" + watchButton({ id: g.gameId, watchKey: g.watchKey, live: g.live, boardNo: g.boardNo }, true) + "</td></tr>";
+        '<td class="ovw-pl">' + opponent + '</td><td class="ovw-n">' + (g.oppRating || "–") + "</td><td>" + chipRes(g) + '</td><td class="ovw-n ' + dcls(d) + '">' + (d == null ? "" : sign(d)) + "</td><td>" + watchButton({ id: g.gameId, watchKey: g.watchKey, live: g.live, boardNo: g.boardNo }, true) + "</td></tr>";
     }).join("");
     const tb = p.tiebreaks.length ? '<div class="ovw-tbs">' + p.tiebreaks.map(t => "<span><em>" + esc(t.extendedCode || t.code || t.description || "TB") + "</em><b>" + esc(t.points != null ? t.points : "") + "</b></span>").join("") + "</div>" : "";
     return '<div class="ovw-pv"><button type="button" class="ovw-backbtn" data-ovw-back="1">← ' + esc(tabLabel(S.tab)) + "</button>" +
@@ -312665,7 +312853,7 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
       (tb ? '<div class="ovw-box"><h4>Tiebreaks</h4>' + tb + "</div>" : "") + "</div>" +
       '<h4 class="ovw-h">Games in this tournament</h4><div class="ovw-tablewrap"><table class="ovw-table"><thead><tr><th class="ovw-n">Rd</th><th>Board</th><th></th><th>Opponent</th><th class="ovw-n">Elo</th><th>Result</th><th class="ovw-n">+/−</th><th>Watch</th></tr></thead><tbody>' + (rows || '<tr><td colspan="8" class="ovw-empty">No games yet.</td></tr>') + "</tbody></table></div></div>";
   }
-  const tabLabel = t => ({ standings: "Standings", players: "Players", cross: "Cross table", rounds: "Rounds" }[t] || "Back");
+  const tabLabel = t => ({ standings: "Standings", rounds: "Rounds" }[t] || "Back");
 
   function headHtml() {
     const t = S.tourJson && S.tourJson.tour ? S.tourJson.tour : {};
@@ -312692,9 +312880,9 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
     } else if (S.view && S.view.type === "player") {
       body = renderPlayer(m, S.view.key);
     } else {
-      const tabs = ["standings", "players", "cross", "rounds"].map(t => '<button type="button" data-ovw-tab="' + t + '" class="' + (S.tab === t ? "on" : "") + '">' + tabLabel(t) + "</button>").join("");
+      const tabs = ["standings", "rounds"].map(t => '<button type="button" data-ovw-tab="' + t + '" class="' + (S.tab === t ? "on" : "") + '">' + tabLabel(t) + "</button>").join("");
       const inner = !m.players.length ? '<div class="ovw-empty">No players or games have been published yet.</div>'
-        : S.tab === "players" ? renderPlayers(m) : S.tab === "cross" ? renderCross(m) : S.tab === "rounds" ? renderRounds(m) : renderStandings(m);
+        : S.tab === "rounds" ? renderRounds(m) : renderStandings(m);
       body = '<div class="ovw-tabs">' + tabs + "</div>" + (S.error ? '<div class="ovw-warn">' + esc(S.error) + " Showing the last data received.</div>" : "") + inner +
         '<div class="ovw-foot">Standings are calculated from broadcast games and may differ from official results.' + (S.lp ? "" : " Rating change (e) is estimated.") + "</div>";
     }
@@ -312733,17 +312921,42 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
   }
 
   function onClick(e) {
-    const t = e.target.closest && e.target.closest("[data-ovw-watch],[data-ovw-p],[data-ovw-tab],[data-ovw-round],[data-ovw-back],[data-ovw-close],[data-ovw-refresh]");
+    const t = e.target.closest && e.target.closest("[data-ovw-watch],[data-ovw-p],[data-ovw-tab],[data-ovw-round],[data-ovw-back],[data-ovw-close],[data-ovw-refresh],[data-ovw-view-round]");
     if (!t) return;
     e.preventDefault();
     if (t.dataset.ovwWatch) { handleWatchClick(t.dataset.ovwWatch); return; }
     if (t.dataset.ovwClose) return close();
     if (t.dataset.ovwRefresh) { S.error = ""; refresh(true); render(); return; }
+    if (t.dataset.ovwViewRound) { viewSelectedRoundInBroadcast(); return; }
     if (t.dataset.ovwP) { S.view = { type: "player", key: t.dataset.ovwP }; S.lastHtml = ""; render(); loadDetailNow(); const b = document.getElementById("ovw-body"); if (b) b.scrollTop = 0; return; }
     if (t.dataset.ovwBack) { S.view = null; S.lastHtml = ""; render(); return; }
     if (t.dataset.ovwTab) { S.tab = t.dataset.ovwTab; S.lastHtml = ""; render(); return; }
     if (t.dataset.ovwRound) { S.roundNo = num(t.dataset.ovwRound); render(); return; }
   }
+  function viewSelectedRoundInBroadcast() {
+    const m = S.model;
+    const round = m && (m.rounds.find(item => item.number === S.roundNo) || m.rounds[0]);
+    if (!round || !round.id) {
+      alert("The selected round is not available.");
+      return;
+    }
+    if (typeof window.olympusStudyBroadcastViewRound !== "function") {
+      alert("The Broadcast game-list view is not ready. Reopen Broadcast Games and try again.");
+      return;
+    }
+
+    const payload = {
+      tournamentId: String(S.tour && S.tour.id || ""),
+      roundId: String(round.id),
+      roundNumber: round.number
+    };
+    close();
+    window.olympusStudyBroadcastViewRound(payload).catch(error => {
+      console.warn("Olympus Broadcast Overview: could not open selected round", error);
+      alert(error && error.message ? error.message : "Could not open the selected round.");
+    });
+  }
+
   async function handleWatchClick(gameId) {
     const m = S.model;
     const g = m && m.games.find(game => String(game.watchKey || game.id) === String(gameId)) || (m && m.games.find(game => String(game.id) === String(gameId)));
@@ -313000,26 +313213,6 @@ html.ovw-lock{overflow:hidden}
 .ovw-standings .ovw-name span:last-child{max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ovw-standings .ovw-board-result{min-width:40px;height:28px;font-size:11px}
 
-/* Cross table: one compact, consistently aligned result cell per round. */
-.ovw-cross{width:max-content;min-width:100%;table-layout:auto}
-.ovw-cross th,.ovw-cross td{text-align:center;padding:6px 7px;min-width:64px}
-.ovw-cross th.ovw-xl,.ovw-cross td.ovw-xl{text-align:left;min-width:245px}
-.ovw-cross th.ovw-cross-rank,.ovw-cross td.ovw-rk{min-width:40px;width:40px}
-.ovw-cross th.ovw-n,.ovw-cross td.ovw-n{min-width:72px;text-align:right}
-.ovw-cross td.ovw-cross-data{min-width:62px;padding:4px 5px!important}
-.ovw-cross-player{display:flex;align-items:center;gap:8px;min-width:0}
-.ovw-cross-player .ovw-name{min-width:0;max-width:100%}
-.ovw-cross-player .ovw-name span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.ovw-cross-cell{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;min-width:52px;padding:4px 2px;border-radius:8px}
-.ovw-cross-cell .ovw-board-mini{font-size:10px;padding:2px 6px;line-height:1.2}
-.ovw-cross-point{display:inline-flex;align-items:center;justify-content:center;min-width:34px;height:28px;padding:2px 7px;border-radius:7px;font-size:15px;font-weight:950;line-height:1;color:#fff;font-variant-numeric:tabular-nums}
-.ovw-cross-win{background:linear-gradient(135deg,#2fbf71,#1d8f55);color:#fff}
-.ovw-cross-draw{background:linear-gradient(135deg,#8298d1,#536ba8);color:#fff}
-.ovw-cross-loss{background:linear-gradient(135deg,#e5534b,#b32f2a);color:#fff}
-.ovw-cross-live{background:linear-gradient(135deg,#ffc34d,#ec941c);color:#2b1d00}
-.ovw-cross-pending{background:#263252;color:#b9c6e4}
-.ovw-cross-empty{color:#465477;text-align:center}
-
 .ovw-n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
 .ovw-rk{width:38px;text-align:center;font-weight:900;color:#9fb2dc}
 .ovw-r1{color:#ffd24d}.ovw-r2{color:#dfe6f5}.ovw-r3{color:#e8a066}
@@ -313059,47 +313252,6 @@ td.ovw-pl{display:table-cell}
 .ovw-c-none{background:#232c52;color:#7f8fb8}.ovw-c-live{background:#ffb02e;color:#2b1d00;animation:ovwBlink 1.1s infinite}
 .ovw-cd{display:inline-block;width:10px;height:10px;margin-right:5px;border-radius:3px;border:1px solid rgba(255,255,255,.5)}
 .ovw-cd-w{background:#f4f6fb}.ovw-cd-b{background:#141824}
-/* Player cards: wider, less crowded columns */
-.ovw-cards{
-  display:grid;
-  grid-template-columns:repeat(auto-fill,minmax(min(100%,360px),1fr));
-  gap:12px;
-}
-
-/* Compact Watch Live button */
-.ovw-pcardrow .ovw-watch{
-  flex:0 0 82px;
-  min-width:82px;
-  padding:5px 4px;
-  font-size:9px;
-  line-height:1.15;
-  white-space:normal;
-  text-align:center;
-}
-.ovw-pcardrow{display:flex;align-items:stretch;gap:6px;min-width:0}
-.ovw-pcard{display:flex;align-items:center;gap:12px;flex:1 1 auto;min-width:0;padding:10px 12px;border:1px solid rgba(125,165,255,.20);border-radius:12px;background:linear-gradient(120deg,rgba(60,90,170,.22),rgba(20,28,60,.6));color:#eaf0ff;text-align:left;cursor:pointer;transition:transform .15s,border-color .15s}
-.ovw-pcard:hover{transform:translateY(-2px);border-color:rgba(255,218,91,.6)}
-.ovw-pc-main{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:3px}
-.ovw-pc-name{font-weight:800;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.ovw-pc-name .ovw-title{margin-right:6px}
-.ovw-pc-sub{display:flex;align-items:center;gap:8px;color:#9fb2dc;font-size:11px}
-.ovw-pc-sub .ovw-fed{margin-left:0}
-.ovw-pc-rank{color:#ffd24d;font-weight:800}
-.ovw-pc-stat{font-size:12px;color:#c9d7fb;white-space:nowrap}.ovw-pc-stat b{font-size:17px;color:#fff}
-.ovw-cross th,.ovw-cross td{text-align:center;padding:5px 6px;min-width:45px}
-.ovw-cross th.ovw-xl,.ovw-cross td.ovw-pl{text-align:left}
-.ovw-cross .ovw-pl{min-width:190px}
-.ovw-xl{white-space:nowrap}
-.ovw-xl .ovw-av{vertical-align:middle;margin:0 4px}
-.ovw-mx-head{min-width:46px;text-align:center!important}
-.ovw-mx-head>span{display:flex;justify-content:center;margin-bottom:2px}
-.ovw-mx-head .ovw-av-s{width:24px;height:24px}
-.ovw-mx-head>b{font-size:9px;color:#afc3ec}
-.ovw-round-cell{display:flex;flex-direction:column;align-items:center;gap:3px;min-width:72px}
-.ovw-round-opponent{display:flex;align-items:center;justify-content:center;gap:2px;max-width:100%;overflow:hidden}
-.ovw-round-opponent .ovw-av-s{width:20px;height:20px;border-radius:5px}
-.ovw-name-sm{font-size:9px;max-width:62px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:1px}
-.ovw-round-cell-foot{display:flex;align-items:center;justify-content:center;gap:3px}
 .ovw-board-mini{display:inline-flex;align-items:center;justify-content:center;padding:2px 4px;border:1px solid rgba(111,184,255,.28);border-radius:4px;color:#9bdcff;background:rgba(45,130,210,.12);font-size:9px;font-weight:950;white-space:nowrap}
 .ovw-cell{display:inline-flex;flex-direction:column;align-items:center;gap:3px;padding:3px 5px;border:0;border-radius:8px;background:rgba(255,255,255,.04);color:#c9d7fb;font-size:10px;cursor:pointer}
 .ovw-cell:hover{background:rgba(120,170,255,.22)}
@@ -313112,12 +313264,25 @@ td.ovw-pl{display:table-cell}
 .ovw-x{background:repeating-linear-gradient(45deg,#101731,#101731 5px,#161f40 5px,#161f40 10px)}
 .ovw-none{color:#4a5784}
 .ovw-games{display:flex;flex-direction:column;gap:7px}
+.ovw-game-wrap{overflow:hidden;border:1px solid rgba(125,165,255,.16);border-radius:11px;background:linear-gradient(110deg,rgba(40,60,120,.28),rgba(15,22,48,.7))}
+.ovw-game-wrap .ovw-game{border:0;border-radius:0;background:transparent}
+.ovw-game-opening{padding:0 12px 8px 72px;color:#f4c430;font:900 13px/1.35 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-shadow:0 0 7px rgba(244,196,48,.14)}
+.ovw-round-actions{display:flex;justify-content:flex-end;margin:-3px 0 12px}
+.ovw-view-round-btn{padding:7px 13px;border:1px solid rgba(110,200,255,.42);border-radius:8px;color:#c8ecff;background:linear-gradient(135deg,rgba(45,130,220,.22),rgba(95,75,190,.18));font-size:11px;font-weight:900;cursor:pointer}
+.ovw-view-round-btn:hover{background:rgba(55,150,230,.30)}
+.ovw-opponent-main{display:flex;align-items:center;gap:8px;min-width:0}
+.ovw-player-opening{display:block;max-width:460px;margin:4px 0 1px 32px;color:#f4c430;font:900 12px/1.35 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-shadow:0 0 7px rgba(244,196,48,.14)}
 .ovw-game{display:grid;grid-template-columns:52px minmax(0,1fr) 82px minmax(0,1fr) auto;align-items:center;gap:8px;padding:9px 12px;border:1px solid rgba(125,165,255,.16);border-radius:11px;background:linear-gradient(110deg,rgba(40,60,120,.28),rgba(15,22,48,.7))}
 .ovw-bd{color:#7f93c9;font-weight:800;text-align:center}
 .ovw-gp{display:flex;align-items:center;gap:8px;min-width:0}
 .ovw-gb{justify-content:flex-end;flex-direction:row-reverse}
 .ovw-gp em{font-style:normal;color:#8fa4d0;font-variant-numeric:tabular-nums}
-.ovw-gres{text-align:center;font-weight:900;font-size:15px;color:#fff}
+.ovw-gres{display:inline-flex;align-items:center;justify-content:center;min-width:58px;padding:5px 8px;border:1px solid transparent;border-radius:7px;text-align:center;font-weight:950;font-size:13px;line-height:1.15;font-variant-numeric:tabular-nums;white-space:nowrap}
+.ovw-gres-white-win{color:#73f0a9;border-color:rgba(67,226,139,.30);background:rgba(36,182,100,.18)}
+.ovw-gres-black-win{color:#ff9aa7;border-color:rgba(255,101,125,.30);background:rgba(209,56,83,.18)}
+.ovw-gres-draw{color:#ffe083;border-color:rgba(243,193,74,.30);background:rgba(181,130,33,.18)}
+.ovw-gres-live{color:#8bdcff;border-color:rgba(78,181,241,.28);background:rgba(43,136,191,.17)}
+.ovw-gres-none{color:#aab7d4;border-color:rgba(125,165,255,.20);background:rgba(255,255,255,.05)}
 .ovw-watch{display:inline-flex;align-items:center;justify-content:center;gap:4px;padding:5px 9px;border:1px solid rgba(90,183,255,.35);border-radius:7px;color:#bce8ff;background:linear-gradient(135deg,rgba(45,140,220,.20),rgba(82,90,190,.16));font-size:10px;font-weight:900;white-space:nowrap;cursor:pointer}
 .ovw-watch:hover{background:rgba(45,145,230,.30);border-color:rgba(110,200,255,.58)}
 .ovw-watch-sm{padding:3px 6px;font-size:9px}
@@ -313176,9 +313341,8 @@ td.ovw-pl{display:table-cell}
 @media (max-width:760px){
   .ovw-backdrop{padding:0}.ovw-window{width:100vw;height:100vh;border-radius:0}
   .ovw-title-t{font-size:16px}.ovw-hero{flex-direction:column;align-items:flex-start}.ovw-av-l{width:80px;height:80px}.ovw-hero-name{font-size:21px}
-  .ovw-game{grid-template-columns:38px minmax(0,1fr) 58px minmax(0,1fr);padding:8px}.ovw-game .ovw-watch{grid-column:2 / -1;justify-self:end}.ovw-game .ovw-gp{gap:4px}.ovw-game .ovw-gp .ovw-name{font-size:10px}.ovw-tiles3{grid-template-columns:1fr 1fr 1fr}
+  .ovw-game{grid-template-columns:38px minmax(0,1fr) 58px minmax(0,1fr);padding:8px}.ovw-game .ovw-watch{grid-column:2 / -1;justify-self:end}.ovw-game .ovw-gp{gap:4px}.ovw-game .ovw-gp .ovw-name{font-size:10px}.ovw-game-opening{padding-left:48px;font-size:11px}.ovw-player-opening{margin-left:4px;max-width:250px;font-size:11px}.ovw-tiles3{grid-template-columns:1fr 1fr 1fr}
 }
-@media(max-width:760px){.ovw-pcardrow{flex-wrap:wrap}.ovw-pcardrow .ovw-watch{margin-left:auto}.ovw-round-cell{min-width:65px}.ovw-cross .ovw-xl{min-width:160px}}
 @media (prefers-reduced-motion:reduce){.ovw-window,.ovw-backdrop,.ovw-livepill,.ovw-dotlive,.ovw-s-live,.ovw-c-live{animation:none}}
 `;
 })();
