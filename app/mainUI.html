@@ -312144,10 +312144,14 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
   }
 
   // ------------------------------------------------------------------- state
+  // Each tournament keeps its own in-memory snapshot, keyed by its Lichess ID.
+  // Switching tournaments no longer evicts the previously loaded Overview.
+  const tournamentCache = new Map();
+
   const S = {
     open: false, tour: null, lastTour: null, tourJson: null,
     rounds: new Map(),           // roundId -> { games, photos, jsonAt, pgnAt, final }
-    lp: null, lpBase: "", lpFailUntil: 0,
+    lp: null, lpBase: "", lpAt: 0, lpFailUntil: 0,
     detail: new Map(),           // playerKey -> { at, data, failUntil }
     model: null, tab: "standings", roundNo: 0, view: null,
     busy: false, loaded: false, error: "", updatedAt: 0, gen: 0, timer: 0, lastHtml: "",
@@ -312156,6 +312160,53 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
     progressActive: false, progressPercent: 0, progressLabel: "", progressDetail: "",
     progressStartedAt: 0, progressTimer: 0, progressFinishTimer: 0
   };
+
+  function saveTournamentCache() {
+    if (!S.tour || !S.loaded || !S.model) return;
+    const id = String(S.tour.id || '');
+    if (!id) return;
+
+    tournamentCache.set(id, {
+      tour: { id, name: S.tour.name || '' },
+      tourJson: S.tourJson,
+      rounds: S.rounds,
+      lp: S.lp,
+      lpBase: S.lpBase,
+      lpAt: S.lpAt,
+      lpFailUntil: S.lpFailUntil,
+      detail: S.detail,
+      model: S.model,
+      tab: S.tab,
+      roundNo: S.roundNo,
+      updatedAt: S.updatedAt,
+      loaded: true
+    });
+  }
+
+  function restoreTournamentCache(tour) {
+    const id = String(tour && tour.id || '');
+    const cached = id && tournamentCache.get(id);
+    if (!cached || !cached.loaded || !cached.model) return false;
+
+    S.tour = { id, name: (tour && tour.name) || cached.tour.name || '' };
+    S.tourJson = cached.tourJson || null;
+    S.rounds = cached.rounds || new Map();
+    S.lp = cached.lp || null;
+    S.lpBase = cached.lpBase || '';
+    S.lpAt = cached.lpAt || 0;
+    S.lpFailUntil = cached.lpFailUntil || 0;
+    S.detail = cached.detail || new Map();
+    S.model = cached.model;
+    S.tab = cached.tab || 'standings';
+    S.roundNo = cached.roundNo || 0;
+    S.view = null;
+    S.loaded = true;
+    S.error = '';
+    S.updatedAt = cached.updatedAt || 0;
+    S.busy = false;
+    S.lastHtml = '';
+    return true;
+  }
 
   // ------------------------------------------------------ isolated load progress
   function updateOverviewProgress(percent, label, detail) {
@@ -312277,7 +312328,7 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
   }
   async function resolveTour(signal) {
     const name = currentTitleText();
-    if (S.lastTour && (!name || normName(S.lastTour.name) === normName(name))) return S.lastTour;
+    if (S.lastTour && (!name || !S.lastTour.name || normName(S.lastTour.name) === normName(name))) return S.lastTour;
     if (!name) throw new Error("Open a tournament first.");
     const j = await getJson(LICHESS + "/api/broadcast/search?q=" + enc(name.slice(0, 100)), signal);
     const items = Array.isArray(j) ? j : (j.items || j.broadcasts || j.tours || j.currentPageResults || []);
@@ -312328,14 +312379,17 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
     cur.final = !!r.finished && cur.games.length > 0 && cur.games.every(g => g.result !== "*");
   }
 
-  async function loadPlayersList(signal) {
-    if (S.lpFailUntil > Date.now()) return;
+  async function loadPlayersList(signal, force) {
+    const now = Date.now();
+    // Keep the player list in memory; only re-fetch it when its cache is stale.
+    if (!force && S.lp && S.lpAt && now - S.lpAt < POLL_MS) return;
+    if (S.lpFailUntil > now) return;
     const bases = S.lpBase ? [S.lpBase] : ["/broadcast/{id}/players", "/api/broadcast/{id}/players"];
     for (const base of bases) {
       try {
         const j = await getJson(LICHESS + base.replace("{id}", enc(S.tour.id)), signal);
         const arr = Array.isArray(j) ? j : (Array.isArray(j && j.players) ? j.players : null);
-        if (arr) { S.lp = arr; S.lpBase = base; S.lpFailUntil = 0; return; }
+        if (arr) { S.lp = arr; S.lpBase = base; S.lpAt = Date.now(); S.lpFailUntil = 0; return; }
       } catch (e) { if (e.name === "AbortError") throw e; }
     }
     S.lpFailUntil = Date.now() + RETRY_MS;
@@ -312408,7 +312462,7 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
       if (gen !== S.gen) return;
 
       updateOverviewProgress(90, "Loading tournament players", "Retrieving player standings information");
-      await loadPlayersList(signal);
+      await loadPlayersList(signal, force);
       if (gen !== S.gen) return;
       updateOverviewProgress(97, "Player information processed", "Preparing standings and tournament statistics");
 
@@ -312424,6 +312478,7 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
       if (S.view && S.view.type === "player") await loadDetail(S.view.key, force, signal);
       if (gen !== S.gen) return;
       S.loaded = true; S.error = ""; S.updatedAt = Date.now();
+      saveTournamentCache();
       if (S.progressActive) finishOverviewProgress(gen);
     } catch (e) {
       if (gen !== S.gen) return;
@@ -312722,7 +312777,7 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
     if (!S.view || S.view.type !== "player") return;
     const gen = S.gen;
     try { await loadDetail(S.view.key, true, S.controller && S.controller.signal); } catch (_) { return; }
-    if (gen === S.gen) render();
+    if (gen === S.gen) { saveTournamentCache(); render(); }
   }
 
   function onKey(e) {
@@ -312736,49 +312791,126 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
     ensureStyle();
     const root = ensureRoot();
     S.returnFocus = document.activeElement;
+
+    const selectedName = currentTitleText();
+    const trackedTour = S.lastTour &&
+      (!selectedName || !S.lastTour.name || normName(S.lastTour.name) === normName(selectedName))
+      ? { id: String(S.lastTour.id), name: S.lastTour.name || selectedName || '' }
+      : null;
+    const activeTour = S.tour &&
+      (!selectedName || normName(S.tour.name) === normName(selectedName))
+      ? { id: String(S.tour.id), name: S.tour.name || selectedName || '' }
+      : null;
+    const knownTour = trackedTour || activeTour;
+    const knownCache = knownTour && tournamentCache.get(String(knownTour.id));
+    const knownActive = !!(knownTour && S.loaded && S.model && S.tour &&
+      String(S.tour.id) === String(knownTour.id));
+    const canShowImmediately = knownActive || !!(knownCache && knownCache.loaded && knownCache.model);
+
+    // Preserve the currently displayed tournament before selecting another one.
+    saveTournamentCache();
+
     S.gen++;
     try { S.controller && S.controller.abort(); } catch (_) {}
     S.controller = new AbortController();
-    S.open = true; S.busy = false; S.error = ""; S.lastHtml = ""; S.view = null;
+    S.open = true;
+    S.busy = false;
+    S.error = '';
+    S.lastHtml = '';
+    S.view = null;
     root.hidden = false;
-    document.documentElement.classList.add("ovw-lock");
-    startOverviewProgress();
+    document.documentElement.classList.add('ovw-lock');
+
+    // A known cached tournament is rendered immediately; only uncached data
+    // needs the initial progressive loading screen.
+    if (canShowImmediately) {
+      if (!knownActive) restoreTournamentCache(knownTour);
+      else S.view = null;
+      if (S.progressActive) stopOverviewProgress();
+    } else {
+      startOverviewProgress();
+    }
     render();
-    const win = root.querySelector(".ovw-window");
+
+    const win = root.querySelector('.ovw-window');
     if (win) win.focus({ preventScroll: true });
-    window.addEventListener("keydown", onKey, true);
-    window.addEventListener("keyup", onKey, true);
+    window.addEventListener('keydown', onKey, true);
+    window.addEventListener('keyup', onKey, true);
     const gen = S.gen;
+    let tour;
+
     try {
-      updateOverviewProgress(0, "Identifying selected tournament", "Using the selected Broadcast tournament");
-      const tour = await resolveTour(S.controller.signal);
-      if (gen !== S.gen) return;
-      updateOverviewProgress(5, "Tournament identified", "Loading " + (tour.name || "selected tournament"));
-      if (!S.tour || S.tour.id !== tour.id) {
-        S.tour = tour; S.tourJson = null; S.model = null; S.rounds = new Map(); S.lp = null; S.lpBase = ""; S.lpFailUntil = 0;
-        S.detail = new Map(); S.tab = "standings"; S.roundNo = 0; S.loaded = false;
+      if (knownTour) {
+        // The selected Broadcast card already supplies the Lichess tournament ID.
+        tour = knownTour;
+      } else {
+        updateOverviewProgress(0, 'Identifying selected tournament', 'Using the selected Broadcast tournament');
+        tour = await resolveTour(S.controller.signal);
       }
+      if (gen !== S.gen) return;
+
+      S.lastTour = { id: String(tour.id), name: tour.name || selectedName || '' };
+
+      const activeMatches = !!(S.loaded && S.model && S.tour &&
+        String(S.tour.id) === String(tour.id));
+      const restored = activeMatches || restoreTournamentCache(tour);
+
+      if (!restored) {
+        if (!S.progressActive) startOverviewProgress();
+        updateOverviewProgress(5, 'Tournament identified', 'Loading ' + (tour.name || 'selected tournament'));
+        S.tour = { id: String(tour.id), name: tour.name || selectedName || '' };
+        S.tourJson = null;
+        S.model = null;
+        S.rounds = new Map();
+        S.lp = null;
+        S.lpBase = '';
+        S.lpAt = 0;
+        S.lpFailUntil = 0;
+        S.detail = new Map();
+        S.tab = 'standings';
+        S.roundNo = 0;
+        S.view = null;
+        S.loaded = false;
+        S.updatedAt = 0;
+      } else if (S.progressActive) {
+        stopOverviewProgress();
+      }
+
+      S.lastHtml = '';
+      render();
     } catch (e) {
       if (gen !== S.gen) return;
-      if (e.name === "AbortError") {
+      if (e.name === 'AbortError') {
         if (S.open && !(S.controller && S.controller.signal.aborted)) {
           stopOverviewProgress();
-          S.error = "The Lichess tournament lookup timed out. Please try again.";
+          S.error = 'The Lichess tournament lookup timed out. Please try again.';
           render();
         }
         return;
       }
       stopOverviewProgress();
-      S.error = e.message || "Could not open the overview."; render(); return;
+      S.error = e.message || 'Could not open the overview.';
+      render();
+      return;
     }
-    await refresh(false);
+
+    if (S.loaded && S.model) {
+      // Keep cached standings visible and quietly revalidate only when due.
+      if (!S.updatedAt || Date.now() - S.updatedAt >= POLL_MS) refresh(false);
+    } else {
+      await refresh(false);
+    }
+
     if (gen !== S.gen) return;
     clearInterval(S.timer);
-    S.timer = setInterval(() => { if (S.open && !document.hidden) refresh(false); }, POLL_MS);
+    S.timer = setInterval(() => {
+      if (S.open && !document.hidden) refresh(false);
+    }, POLL_MS);
   }
 
   function close() {
     if (!S.open) return;
+    saveTournamentCache();
     S.open = false; S.gen++;
     clearInterval(S.timer); S.timer = 0;
     stopOverviewProgress();
