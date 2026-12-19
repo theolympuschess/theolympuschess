@@ -312151,8 +312151,98 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
     detail: new Map(),           // playerKey -> { at, data, failUntil }
     model: null, tab: "standings", roundNo: 0, view: null,
     busy: false, loaded: false, error: "", updatedAt: 0, gen: 0, timer: 0, lastHtml: "",
-    controller: null, returnFocus: null
+    controller: null, returnFocus: null,
+    // Lightweight, UI-only progress state for the initial Overview load.
+    progressActive: false, progressPercent: 0, progressLabel: "", progressDetail: "",
+    progressStartedAt: 0, progressTimer: 0, progressFinishTimer: 0
   };
+
+  // ------------------------------------------------------ isolated load progress
+  function updateOverviewProgress(percent, label, detail) {
+    if (!S.progressActive) return;
+
+    const next = Math.max(
+      S.progressPercent,
+      Math.min(100, Math.round(Number(percent) || 0))
+    );
+
+    S.progressPercent = next;
+    if (label != null) S.progressLabel = String(label);
+    if (detail != null) S.progressDetail = String(detail);
+
+    const root = document.getElementById("ovw-root");
+    if (!root) return;
+
+    const fill = root.querySelector("[data-ovw-progress-fill]");
+    const value = root.querySelector("[data-ovw-progress-value]");
+    const labelNode = root.querySelector("[data-ovw-progress-label]");
+    const detailNode = root.querySelector("[data-ovw-progress-detail]");
+    const bar = root.querySelector("[data-ovw-progress-bar]");
+
+    if (fill) fill.style.width = next + "%";
+    if (value) value.textContent = next + "%";
+    if (labelNode) labelNode.textContent = S.progressLabel;
+    if (detailNode) detailNode.textContent = S.progressDetail;
+    if (bar) bar.setAttribute("aria-valuenow", String(next));
+  }
+
+  function startOverviewProgress() {
+    clearInterval(S.progressTimer);
+    clearTimeout(S.progressFinishTimer);
+
+    S.progressActive = true;
+    S.progressPercent = 0;
+    S.progressLabel = "Preparing tournament overview…";
+    S.progressDetail = "Starting the selected tournament load";
+    S.progressStartedAt = Date.now();
+
+    S.progressTimer = setInterval(() => {
+      if (!S.progressActive || !S.open) return;
+      const elapsed = document.querySelector("#ovw-root [data-ovw-progress-elapsed]");
+      if (elapsed) {
+        elapsed.textContent = ((Date.now() - S.progressStartedAt) / 1000).toFixed(1) + "s elapsed";
+      }
+    }, 500);
+  }
+
+  function stopOverviewProgress() {
+    clearInterval(S.progressTimer);
+    clearTimeout(S.progressFinishTimer);
+    S.progressTimer = 0;
+    S.progressFinishTimer = 0;
+    S.progressActive = false;
+  }
+
+  function finishOverviewProgress(generation) {
+    updateOverviewProgress(100, "Tournament overview ready", "All Overview loading steps have completed");
+    clearInterval(S.progressTimer);
+    S.progressTimer = 0;
+
+    // Let the 100% fill transition finish before revealing the actual Overview.
+    clearTimeout(S.progressFinishTimer);
+    S.progressFinishTimer = setTimeout(() => {
+      if (!S.open || generation !== S.gen) return;
+      S.progressActive = false;
+      S.progressFinishTimer = 0;
+      S.lastHtml = "";
+      render();
+    }, 380);
+  }
+
+  function progressMarkup() {
+    const percent = Math.max(0, Math.min(100, Math.round(S.progressPercent || 0)));
+    return '<div class="ovw-progress-screen" role="status" aria-live="polite">' +
+      '<div class="ovw-progress-emblem" aria-hidden="true">♟</div>' +
+      '<div class="ovw-progress-title">Preparing Tournament Overview</div>' +
+      '<div class="ovw-progress-label" data-ovw-progress-label>' + esc(S.progressLabel || "Preparing…") + '</div>' +
+      '<div class="ovw-progress-track" data-ovw-progress-bar role="progressbar" aria-label="Tournament overview loading progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + percent + '">' +
+        '<div class="ovw-progress-fill" data-ovw-progress-fill style="width:' + percent + '%"></div>' +
+      '</div>' +
+      '<div class="ovw-progress-meta"><strong data-ovw-progress-value>' + percent + '%</strong><span data-ovw-progress-detail>' + esc(S.progressDetail || "Waiting for Lichess…") + '</span></div>' +
+      '<div class="ovw-progress-elapsed" data-ovw-progress-elapsed>0.0s elapsed</div>' +
+      '<div class="ovw-progress-note">Progress updates as tournament data is actually processed. A slow Lichess response may pause the percentage until that step completes.</div>' +
+    '</div>';
+  }
 
   // --------------------------------------------------------------------- API
   const token = () => { try { return (localStorage.getItem(TOKEN_KEY) || "").trim(); } catch (_) { return ""; } };
@@ -312273,31 +312363,78 @@ tab.innerHTML = `<span style="color:#7CFF9B;font-weight:900;">LIVE</span> Broadc
     const gen = S.gen;
     const signal = S.controller && S.controller.signal;
     try {
+      updateOverviewProgress(S.progressPercent, "Loading tournament information", "Requesting tournament details from Lichess");
       S.tourJson = await getJson(LICHESS + "/api/broadcast/" + enc(S.tour.id), signal);
       if (gen !== S.gen) return;
       const rounds = Array.isArray(S.tourJson.rounds) ? S.tourJson.rounds : [];
       const queue = rounds.slice();
       const worker = async () => { while (queue.length) { const r = queue.shift(); await loadRound(r, force, signal); } };
-    for (const r of rounds) {
-  if (gen !== S.gen) return;
 
-  await loadRound(r, force, signal);
-}
+      updateOverviewProgress(10, "Tournament information received", rounds.length
+        ? rounds.length + " tournament rounds to process"
+        : "No rounds have been published yet");
 
-await loadPlayersList(signal);
+      // Progress is based on rounds actually completed, not an animated time estimate.
+      let completedRounds = 0;
+      const roundTotal = rounds.length;
+
+      for (const r of rounds) {
+        if (gen !== S.gen) return;
+
+        updateOverviewProgress(
+          S.progressPercent,
+          "Loading tournament rounds",
+          "Processing round " + (completedRounds + 1) + " of " + roundTotal
+        );
+
+        await loadRound(r, force, signal);
+
+        completedRounds++;
+        const roundPercent = roundTotal
+          ? 10 + (completedRounds / roundTotal) * 80
+          : 90;
+
+        updateOverviewProgress(
+          roundPercent,
+          "Tournament rounds processed",
+          completedRounds + " of " + roundTotal + " rounds processed"
+        );
+      }
+
+      if (!roundTotal) {
+        updateOverviewProgress(90, "Tournament rounds processed", "No rounds required loading");
+      }
+
       if (gen !== S.gen) return;
+
+      updateOverviewProgress(90, "Loading tournament players", "Retrieving player standings information");
+      await loadPlayersList(signal);
+      if (gen !== S.gen) return;
+      updateOverviewProgress(97, "Player information processed", "Preparing standings and tournament statistics");
+
       const allPhotos = Object.assign({}, S.tourJson.photos || {});
       S.rounds.forEach(roundData => {
         if (roundData && roundData.photos) Object.assign(allPhotos, roundData.photos);
       });
+      updateOverviewProgress(S.progressPercent, "Calculating tournament standings", "Combining round results and player information");
       S.model = buildModel(rounds.map(r => ({ id: r.id, name: r.name, ongoing: !!r.ongoing, finished: !!r.finished, games: (S.rounds.get(r.id) || {}).games || [] })),
         S.lp, allPhotos);
+      updateOverviewProgress(99, "Finalizing tournament overview", "Standings and tournament statistics are ready");
       if (!S.roundNo) S.roundNo = defaultRound();
       if (S.view && S.view.type === "player") await loadDetail(S.view.key, force, signal);
       if (gen !== S.gen) return;
       S.loaded = true; S.error = ""; S.updatedAt = Date.now();
+      if (S.progressActive) finishOverviewProgress(gen);
     } catch (e) {
-      if (e.name === "AbortError" || gen !== S.gen) return;
+      if (gen !== S.gen) return;
+      if (e.name === "AbortError") {
+        if (S.open && !(signal && signal.aborted)) {
+          if (S.progressActive) stopOverviewProgress();
+          S.error = "A Lichess request timed out. Please try the Overview again.";
+        }
+        return;
+      }
+      if (S.progressActive) stopOverviewProgress();
       S.error = e.status === 401 || e.status === 403
         ? "Lichess denied this request. A token with study:read may be needed (Study → Database)."
         : (e.message || "Could not load the tournament overview.");
@@ -312492,7 +312629,9 @@ await loadPlayersList(signal);
     if (!root || !S.open) return;
     const m = S.model;
     let body;
-    if (!m) {
+    if (S.progressActive) {
+      body = progressMarkup();
+    } else if (!m) {
       body = S.error ? '<div class="ovw-empty ovw-err">' + esc(S.error) + '<br><button type="button" class="ovw-retry" data-ovw-refresh="1">Try again</button></div>'
         : '<div class="ovw-empty"><span class="ovw-spin"></span>Loading tournament overview…</div>';
     } else if (S.view && S.view.type === "player") {
@@ -312603,6 +312742,7 @@ await loadPlayersList(signal);
     S.open = true; S.busy = false; S.error = ""; S.lastHtml = ""; S.view = null;
     root.hidden = false;
     document.documentElement.classList.add("ovw-lock");
+    startOverviewProgress();
     render();
     const win = root.querySelector(".ovw-window");
     if (win) win.focus({ preventScroll: true });
@@ -312610,14 +312750,25 @@ await loadPlayersList(signal);
     window.addEventListener("keyup", onKey, true);
     const gen = S.gen;
     try {
+      updateOverviewProgress(0, "Identifying selected tournament", "Using the selected Broadcast tournament");
       const tour = await resolveTour(S.controller.signal);
       if (gen !== S.gen) return;
+      updateOverviewProgress(5, "Tournament identified", "Loading " + (tour.name || "selected tournament"));
       if (!S.tour || S.tour.id !== tour.id) {
         S.tour = tour; S.tourJson = null; S.model = null; S.rounds = new Map(); S.lp = null; S.lpBase = ""; S.lpFailUntil = 0;
         S.detail = new Map(); S.tab = "standings"; S.roundNo = 0; S.loaded = false;
       }
     } catch (e) {
-      if (e.name === "AbortError" || gen !== S.gen) return;
+      if (gen !== S.gen) return;
+      if (e.name === "AbortError") {
+        if (S.open && !(S.controller && S.controller.signal.aborted)) {
+          stopOverviewProgress();
+          S.error = "The Lichess tournament lookup timed out. Please try again.";
+          render();
+        }
+        return;
+      }
+      stopOverviewProgress();
       S.error = e.message || "Could not open the overview."; render(); return;
     }
     await refresh(false);
@@ -312630,6 +312781,7 @@ await loadPlayersList(signal);
     if (!S.open) return;
     S.open = false; S.gen++;
     clearInterval(S.timer); S.timer = 0;
+    stopOverviewProgress();
     try { S.controller && S.controller.abort(); } catch (_) {}
     window.removeEventListener("keydown", onKey, true);
     window.removeEventListener("keyup", onKey, true);
@@ -312874,6 +313026,21 @@ td.ovw-pl{display:table-cell}
 .ovw-foot{margin-top:12px;color:#7f8fb8;font-size:11px;text-align:center}
 .ovw-spin{display:inline-block;width:12px;height:12px;margin-right:8px;border:2px solid rgba(255,255,255,.25);border-top-color:#74b3ff;border-radius:50%;animation:ovwSpin .8s linear infinite;vertical-align:middle}
 @keyframes ovwSpin{to{transform:rotate(360deg)}}
+
+/* Isolated initial-load progress UI — Tournament Overview only. */
+.ovw-progress-screen{min-height:390px;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:34px 22px;text-align:center}
+.ovw-progress-emblem{display:flex;align-items:center;justify-content:center;width:54px;height:54px;margin-bottom:17px;border:1px solid rgba(255,215,120,.34);border-radius:16px;background:linear-gradient(145deg,rgba(255,215,100,.14),rgba(90,130,220,.12));color:#ffe27a;font-size:29px;box-shadow:0 8px 24px rgba(0,0,0,.22)}
+.ovw-progress-title{color:#f4e3a0;font-size:17px;font-weight:900;letter-spacing:.01em}
+.ovw-progress-label{margin-top:9px;color:#c4d2f2;font-size:12px;font-weight:800}
+.ovw-progress-track{position:relative;width:min(470px,88%);height:11px;margin-top:21px;overflow:hidden;border:1px solid rgba(130,165,235,.24);border-radius:999px;background:rgba(255,255,255,.07);box-shadow:inset 0 2px 5px rgba(0,0,0,.26)}
+.ovw-progress-fill{position:relative;width:0;height:100%;overflow:hidden;border-radius:inherit;background:linear-gradient(90deg,#4b91eb,#61d7cf 55%,#f3d36a);transition:width .32s cubic-bezier(.22,1,.36,1);will-change:width}
+.ovw-progress-fill:after{content:"";position:absolute;inset:0;width:45%;background:linear-gradient(90deg,transparent,rgba(255,255,255,.38),transparent);transform:translateX(-120%);animation:ovwProgressShimmer 1.5s ease-in-out infinite}
+@keyframes ovwProgressShimmer{to{transform:translateX(320%)}}
+.ovw-progress-meta{display:flex;align-items:center;justify-content:space-between;gap:14px;width:min(470px,88%);margin-top:9px;text-align:left}
+.ovw-progress-meta strong{color:#ffe27a;font-size:14px;font-weight:950;font-variant-numeric:tabular-nums}
+.ovw-progress-meta span{min-width:0;color:#93a8d8;font-size:11px;text-align:right}
+.ovw-progress-elapsed{margin-top:16px;color:#aab9d8;font:700 11px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-variant-numeric:tabular-nums}
+.ovw-progress-note{max-width:440px;margin-top:12px;color:#7183aa;font-size:10px;line-height:1.5}
 @media (max-width:760px){
   .ovw-backdrop{padding:0}.ovw-window{width:100vw;height:100vh;border-radius:0}
   .ovw-title-t{font-size:16px}.ovw-hero{flex-direction:column;align-items:flex-start}.ovw-av-l{width:80px;height:80px}.ovw-hero-name{font-size:21px}
