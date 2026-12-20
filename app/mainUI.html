@@ -127455,10 +127455,23 @@ if (tab === "classSchedule") {
     olympusEnsureLazyDataset("adminAttempts", () => loadAttempts()).catch(() => {});
   }
 
-  // Live Classroom student selector: defer its student list until the
-  // classroom is actually opened. Live-session status/access checks stay active.
+  // Live Classroom student selector and session checks are deferred until
+  // the classroom is actually opened.
   if (tab === "livePuzzle" && currentProfile?.role === "admin") {
     olympusEnsureLazyDataset("liveClassStudents", loadStudentsForLiveClass).catch(() => {});
+  }
+  if (tab === "livePuzzle") {
+    // These queries only update controls inside Live Classroom. Run them when
+    // the classroom is opened instead of spending startup time on a hidden tab.
+    updateLiveClassStatus().catch(error => {
+      console.error("Live Classroom status refresh failed:", error);
+    });
+
+    if (currentProfile?.role === "student") {
+      checkStudentLiveAccess().catch(error => {
+        console.error("Live Classroom access check failed:", error);
+      });
+    }
   }
   if (tab === "livePuzzle" && typeof window.loadLibraryDropdown === "function") {
     if (!window.__olympusClassroomLibraryLoaded) window.loadLibraryDropdown();
@@ -132224,6 +132237,27 @@ async function initStudentAppBroadcast() {
 
 
     // ==========================================================
+    // ❎ Bind the close control before the background query begins.
+    // This keeps the announcement banner usable even if a realtime event
+    // displays it before the initial active-announcement query completes.
+    // ==========================================================
+
+    const banner =
+      document.getElementById("studentAppBroadcast");
+
+    const messageEl =
+      document.getElementById("studentAppBroadcastMessage");
+
+    const closeBtn =
+      document.getElementById("studentAppBroadcastClose");
+
+    if (closeBtn && banner) {
+      closeBtn.onclick = function () {
+        banner.style.display = "none";
+      };
+    }
+
+    // ==========================================================
     // 📢 LOAD CURRENT ACTIVE ANNOUNCEMENT
     // ==========================================================
 
@@ -132244,20 +132278,6 @@ async function initStudentAppBroadcast() {
 
       return;
     }
-
-
-    // ==========================================================
-    // 📢 ANNOUNCEMENT DOM ELEMENTS
-    // ==========================================================
-
-    const banner =
-      document.getElementById("studentAppBroadcast");
-
-    const messageEl =
-      document.getElementById("studentAppBroadcastMessage");
-
-    const closeBtn =
-      document.getElementById("studentAppBroadcastClose");
 
 
     // ==========================================================
@@ -132292,24 +132312,6 @@ async function initStudentAppBroadcast() {
       console.log(
         "📢 Active announcement loaded."
       );
-
-    }
-
-
-    // ==========================================================
-    // ❎ CLOSE ANNOUNCEMENT LOCALLY
-    // ==========================================================
-
-    if (
-      closeBtn &&
-      banner
-    ) {
-
-      closeBtn.onclick = function () {
-
-        banner.style.display = "none";
-
-      };
 
     }
 
@@ -132422,12 +132424,10 @@ async function initArtworkSystem() {
 
         updateRatingsFromProfile(currentProfile);
 
-       // 🏆 Best Scores and Mini Stats use independent queries.
-       // Run them together so the slower request does not delay the other.
-await Promise.all([
-  loadMyBestScores(),
-  loadMiniStats()
-]);
+       // Dashboard metrics are loaded after the application becomes ready.
+       // They are not required for authentication, permissions, or navigation.
+       // Keep badge storage initialization synchronous because badge state is
+       // used by existing UI code later in this same startup sequence.
 
 // 🔐 PER-STUDENT BADGE STORAGE
 BADGE_STORAGE_KEY = `unlocked_badges_${currentProfile.id}`;
@@ -132463,18 +132463,22 @@ if (profile.role === "student") {
     if (myAttendanceBtn) {
         myAttendanceBtn.style.display = "inline-block";
     }
-    // 📢 Start announcement loading immediately; its query can run while
-// local artwork settings and the account-status realtime channel initialize.
-const studentBroadcastInit = initStudentAppBroadcast();
+    // Start the announcement realtime channel and initial fetch immediately.
+    // initStudentAppBroadcast() subscribes before its first awaited database
+    // request, so the banner can populate in the background without delaying
+    // the application-ready gate.
+    initStudentAppBroadcast().catch(error => {
+      console.error("Student announcement startup failed:", error);
+    });
 
     // Personal attendance data is initialized when the student opens
     // My Attendance. Assignment history is loaded when Assignments opens.
-    await initArtworkSystem();
+    // Artwork preferences are applied in the post-startup idle task.
     startStudentGradeRealtime();
-    await Promise.all([
-      studentBroadcastInit,
-      startStudentAccountStatusRealtime()
-    ]);
+
+    // Keep this awaited: account deactivation protection must be subscribed
+    // before the student application is declared ready.
+    await startStudentAccountStatusRealtime();
     // 📢 APP ANNOUNCEMENT
 
 }
@@ -132597,13 +132601,9 @@ switchTab(randomStartupTab);
         // Classic board Stockfish is initialized on the first Analyze click.
         // Study and Live Classroom keep their own existing engine-toggle flows.
 
-        // 🔴🟢 Live classroom status
-        updateLiveClassStatus();
+        // Wire Live Classroom controls during startup, but defer its hidden-tab
+        // status/access queries until switchTab("livePuzzle") opens the tab.
         wireLiveClassButtons();
-       
-        // Live Classroom student selector is loaded on first classroom visit.
-        checkStudentLiveAccess();
-
 
         showCreateFormIfAdmin();
 
@@ -284128,6 +284128,42 @@ window.testSlowNetwork = function(){
 // SAFE START APP (WAIT FOR SUPABASE SESSION)
 // ============================================
 
+function olympusSchedulePostBootTasks() {
+  if (window.__olympusPostBootTasksScheduled || !currentProfile) return;
+  window.__olympusPostBootTasksScheduled = true;
+
+  const runTasks = () => {
+    const tasks = [
+      ["mini-game best scores", () => loadMyBestScores()],
+      ["mini dashboard statistics", () => loadMiniStats()]
+    ];
+
+    if (currentProfile?.role === "student") {
+      tasks.push(["student artwork preferences", () => initArtworkSystem()]);
+    }
+
+    // Each task is independent. A failure in a non-essential panel must not
+    // interrupt navigation or trigger the full application initialization
+    // failure handler.
+    Promise.allSettled(tasks.map(async ([name, task]) => {
+      try {
+        await task();
+      } catch (error) {
+        console.error(`Post-startup task failed (${name}):`, error);
+      }
+    }));
+  };
+
+  // Let the first application frame render before starting secondary queries
+  // and visual preferences. requestIdleCallback has a timeout so these tasks
+  // are not postponed indefinitely on busy/low-end devices.
+  if (typeof window.requestIdleCallback === "function") {
+    window.requestIdleCallback(runTasks, { timeout: 1400 });
+  } else {
+    window.setTimeout(runTasks, 700);
+  }
+}
+
 async function startApp() {
 
   console.log("⏳ Waiting for Supabase session...");
@@ -284156,7 +284192,11 @@ async function startApp() {
   console.log("✅ Session ready");
 
   await initApp();
-  window.markWelcomeAppReady && window.markWelcomeAppReady(); // 👈 add this line
+  window.markWelcomeAppReady && window.markWelcomeAppReady(); // existing ready signal
+
+  // Non-essential panel data and student artwork now run after the app-ready
+  // signal, during an idle period rather than delaying initial interaction.
+  olympusSchedulePostBootTasks();
 
 }
 
