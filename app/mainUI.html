@@ -124990,6 +124990,44 @@ Submit solution</button>
     let currentUser = null;
     let currentProfile = null;
 
+    // Assignment cards are fetched only when the Assignments tab is first opened.
+    // Badge counts and realtime notifications continue to run independently.
+    let olympusAssignmentsTabHasOpened = false;
+    let olympusAssignmentsListLoaded = false;
+    let olympusAssignmentsLoadPromise = null;
+
+    async function ensureAssignmentsLoadedOnDemand() {
+      olympusAssignmentsTabHasOpened = true;
+
+      if (olympusAssignmentsListLoaded) return true;
+      if (olympusAssignmentsLoadPromise) return olympusAssignmentsLoadPromise;
+
+      olympusAssignmentsLoadPromise = (async () => {
+        const loaded = await loadAssignments();
+        return loaded === true;
+      })();
+
+      try {
+        return await olympusAssignmentsLoadPromise;
+      } finally {
+        olympusAssignmentsLoadPromise = null;
+      }
+    }
+
+    async function refreshAssignmentsListIfOpened() {
+      // Realtime keeps badges/status current, but does not build hidden cards
+      // until the user has actually visited the Assignments tab.
+      if (!olympusAssignmentsTabHasOpened) return;
+
+      if (olympusAssignmentsLoadPromise) {
+        await olympusAssignmentsLoadPromise;
+      }
+
+      // Re-fetch after the in-flight first load as well, so a realtime event
+      // arriving during the first open cannot leave the visible list stale.
+      await loadAssignments();
+    }
+
     // Declared with the module globals because the admin auth callback
     // can request the first attempts page before the attempts renderer
     // definition is reached later in this large module.
@@ -127195,6 +127233,28 @@ if (tab === "classSchedule") {
   loadAdminClassSchedule();
 
 }
+  // Assignment cards and Bulk PGN metadata are loaded only when Assignments opens.
+  // Both requests start without blocking the tab switch and use their own caches.
+  if (tab === "assignments") {
+    ensureAssignmentsLoadedOnDemand().catch(error => {
+      console.error("Lazy assignment-list load failed:", error);
+    });
+
+    if (typeof loadPGNLibrary === "function") {
+      loadPGNLibrary().catch(() => {});
+    }
+  }
+  if (tab === "livePuzzle" && typeof window.loadLibraryDropdown === "function") {
+    if (!window.__olympusClassroomLibraryLoaded) window.loadLibraryDropdown();
+  }
+  if (tab === "study" && !window.__olympusSavedStudyLoadStarted && typeof window.loadSavedStudyChapters === "function") {
+    window.__olympusSavedStudyLoadStarted = true;
+    window.loadSavedStudyChapters().catch(error => {
+      console.error("Saved Study lazy-load failed:", error);
+      window.__olympusSavedStudyLoadStarted = false;
+    });
+  }
+
   // show target section
   const section = document.getElementById(`${tab}-section`);
   if (section) {
@@ -131777,7 +131837,7 @@ setTimeout(() => {
   closeModal();
 }, 1500);
 
-loadPGNLibrary();
+loadPGNLibrary({ refresh: true });
 
 });
 
@@ -131805,24 +131865,36 @@ setTimeout(() => {
   closeModal();
 }, 1500);
 
-loadPGNLibrary();
+loadPGNLibrary({ refresh: true });
 
   });
 });
 
 const analyzeBtn = document.getElementById("analyzeBtn");
 if (analyzeBtn) {
-  analyzeBtn.addEventListener("click", () => {
-    if (!engineReady) {
-      console.warn("⏳ Engine not ready");
+  analyzeBtn.addEventListener("click", async () => {
+    if (isAssignmentMode && currentProfile.role === "student") {
+      console.warn("⛔ Student engine blocked during assignment");
       return;
     }
 
-    if (isAssignmentMode && currentProfile.role === "student") {
-  console.warn("⛔ Student engine blocked during assignment");
-  return;
-}
+    // Lazy-start the classic board worker on its first real use.
+    // The same worker/readiness promise is reused for later analysis sessions.
+    if (!engineReady) {
+      const previousLabel = analyzeBtn.textContent;
+      analyzeBtn.disabled = true;
+      analyzeBtn.textContent = "Loading Engine...";
 
+      try {
+        await initStockfish();
+      } catch (error) {
+        console.error("❌ Could not initialize Stockfish:", error);
+        analyzeBtn.textContent = previousLabel || "Start Analysis";
+        return;
+      } finally {
+        analyzeBtn.disabled = false;
+      }
+    }
 
     // 🔁 TOGGLE MODE
     if (engineRunning) {
@@ -132278,7 +132350,8 @@ if (profile.role !== 'admin') {
 // This runs even if the user has never opened a particular board/tab.
 await initAllBoardColorSystems();
 
-await loadAssignments();
+// Assignment cards are intentionally deferred until the Assignments tab opens.
+// The student navbar badge + realtime subscription below remain active at startup.
 
 if (currentProfile?.role === 'student') {
   updateStudentAssignmentsBadge();
@@ -132287,8 +132360,7 @@ if (currentProfile?.role === 'student') {
 
 
 
-await loadPGNLibrary();
-await loadQuizPuzzle();
+// Quiz puzzle data is intentionally lazy-loaded by switchTab('quiz').
         
 
 
@@ -132307,7 +132379,8 @@ const randomStartupTab =
 switchTab(randomStartupTab);
         wireMoveInput();
         setupKeyboardNavigation();
-        await initStockfish();
+        // Classic board Stockfish is initialized on the first Analyze click.
+        // Study and Live Classroom keep their own existing engine-toggle flows.
 
         // 🔴🟢 Live classroom status
         updateLiveClassStatus();
@@ -132716,7 +132789,7 @@ setTimeout(() => {
   closeModal();
 }, 1500);
 
-loadPGNLibrary();
+loadPGNLibrary({ refresh: true });
 
   });
 }
@@ -134245,7 +134318,7 @@ function clearSVGOnly() {
     "<p>Full game saved to PGN Library.</p>"
   );
 
-  await loadPGNLibrary();
+  await loadPGNLibrary({ refresh: true });
 };
 
 function uciToSAN(uci) {
@@ -137331,6 +137404,7 @@ async function loadAssignments() {
 
   const listEl =
     document.getElementById('assignmentsList');
+  if (!listEl) return false;
   listEl.innerHTML = '<div class="loading">Loading assignments...</div>';
 
   try {
@@ -137479,7 +137553,8 @@ if (
     await updateStudentAssignmentStatusSummary();
   }
 
-  return;
+  olympusAssignmentsListLoaded = true;
+  return true;
 }
 
    listEl.innerHTML = assignments.map(assign => {
@@ -137834,10 +137909,14 @@ if (
   await updateStudentAssignmentStatusSummary();
 }
 
+    olympusAssignmentsListLoaded = true;
+    return true;
+
   } catch (error) {
+    olympusAssignmentsListLoaded = false;
     console.error('Error loading assignments:', error);
     listEl.innerHTML = '<div class="card"><p style="color: #ff4757;">Error loading assignments. Please try again later.</p></div>';
-
+    return false;
   }
 }
 // ============================================================
@@ -144452,13 +144531,11 @@ async function loadStudyDropdown() {
   const select = document.getElementById("studySelect");
   if (!select) return;
 
-  const { data, error } = await supabase
-    .from("bulk_pgn_library")
-    .select("id, title")
-    .eq("is_active", true)   // 🔥 only filter by active
-    .order("created_at", { ascending: false });
-
-  if (error) {
+  let data;
+  try {
+    data = await window.OlympusBulkPGNManager.getMetadata();
+    data = [...data].sort((a, b) => (Date.parse(b.created_at || "") || 0) - (Date.parse(a.created_at || "") || 0));
+  } catch (error) {
     console.error(error);
     return;
   }
@@ -144541,13 +144618,9 @@ document.addEventListener("change", async (e) => {
   const pgnId = e.target.value;
   if (!pgnId) return;
 
-  const { data, error } = await supabase
-    .from("bulk_pgn_library")
-    .select("pgn, title")
-    .eq("id", pgnId)
-    .single();
+  const { data, error } = await window.OlympusBulkPGNManager.getPGN(pgnId);
 
-  if (error) return;
+  if (error || !data) return;
 
   loadStudyFromPGN(data.pgn, data.title);
 });
@@ -145127,23 +145200,197 @@ async function savePGNToLibrary() {
   alert("PGN saved to library ✅");
 
   // Refresh library panel
-  loadPGNLibrary();
+  loadPGNLibrary({ refresh: true });
 }
 
 
-async function loadPGNLibrary() {
-  const { data, error } = await supabase
-    .from("bulk_pgn_library")
-    .select("id, title, puzzle_count, created_at, pgn")
-    .eq("is_active", true)
-    .order("created_at", { ascending: false });
+// ============================================================
+// ⚡ OLYMPUS SHARED BULK PGN MANAGER
+// Metadata is fetched once on first use. Full PGN text is fetched
+// only for the selected record/action and then reused from memory.
+// ============================================================
+window.OlympusBulkPGNManager = window.OlympusBulkPGNManager || (() => {
+  let metadataCache = null;
+  let metadataPromise = null;
+  let metadataRequestId = 0;
+  const pgnCache = new Map();
+  const pgnPromises = new Map();
 
-  if (error) {
-    console.error("Failed to load PGN library:", error.message);
-    return;
+  async function getMetadata(options = {}) {
+    const force = !!options.refresh;
+    if (force) {
+      metadataCache = null;
+      metadataPromise = null;
+      metadataRequestId++;
+      if (typeof window !== "undefined") {
+        window.__olympusPGNLibraryLoaded = false;
+        window.__olympusClassroomLibraryLoaded = false;
+      }
+    }
+    if (metadataCache) return metadataCache;
+    if (metadataPromise) return metadataPromise;
+
+    const requestId = ++metadataRequestId;
+    const request = (async () => {
+      const allRows = [];
+      const pageSize = 1000;
+      let from = 0;
+
+      while (true) {
+        const { data, error } = await supabase
+          .from("bulk_pgn_library")
+          .select("id, title, is_visible, puzzle_count, created_at, source")
+          .eq("is_active", true)
+          .order("id", { ascending: false })
+          .range(from, from + pageSize - 1);
+
+        if (error) throw error;
+        const rows = data || [];
+        allRows.push(...rows);
+        if (rows.length < pageSize) break;
+        from += pageSize;
+      }
+
+      if (requestId === metadataRequestId) metadataCache = allRows;
+      return allRows;
+    })();
+
+    metadataPromise = request;
+    try {
+      return await request;
+    } catch (error) {
+      if (requestId === metadataRequestId) metadataPromise = null;
+      throw error;
+    } finally {
+      if (requestId === metadataRequestId) metadataPromise = null;
+    }
   }
 
-  renderPGNLibrary(data || []);
+  async function getPGN(id, options = {}) {
+    const key = String(id ?? "");
+    if (!key) return { data: null, error: new Error("Missing PGN record ID") };
+
+    if (options.refresh) {
+      pgnCache.delete(key);
+      pgnPromises.delete(key);
+    }
+
+    if (pgnCache.has(key)) return { data: pgnCache.get(key), error: null };
+    if (pgnPromises.has(key)) return pgnPromises.get(key);
+
+    const request = (async () => {
+      const result = await supabase
+        .from("bulk_pgn_library")
+        .select("id, title, pgn, is_visible")
+        .eq("id", id)
+        .single();
+
+      if (!result.error && result.data) pgnCache.set(key, result.data);
+      return result;
+    })();
+
+    pgnPromises.set(key, request);
+    try {
+      return await request;
+    } finally {
+      if (pgnPromises.get(key) === request) pgnPromises.delete(key);
+    }
+  }
+
+  return {
+    getMetadata,
+    getPGN,
+    invalidateMetadata() {
+      metadataCache = null;
+      metadataPromise = null;
+      metadataRequestId++;
+      if (typeof window !== "undefined") {
+        window.__olympusPGNLibraryLoaded = false;
+        window.__olympusClassroomLibraryLoaded = false;
+      }
+    },
+    invalidatePGN(id) {
+      const key = String(id ?? "");
+      pgnCache.delete(key);
+      pgnPromises.delete(key);
+    },
+    invalidateAll() {
+      metadataCache = null;
+      metadataPromise = null;
+      metadataRequestId++;
+      pgnCache.clear();
+      pgnPromises.clear();
+    }
+  };
+})();
+
+window.__olympusPGNLibraryLoaded = false;
+window.__olympusPGNLibraryLoadPromise = null;
+window.__olympusPGNLibraryRequestId = 0;
+
+async function loadPGNLibrary(options = {}) {
+  const force = !!options.refresh;
+  const container = document.getElementById("pgnLibraryList");
+  if (!container) return [];
+
+  if (!force && window.__olympusPGNLibraryLoaded) {
+    return window.__olympusPGNLibraryMetadata || [];
+  }
+  if (!force && window.__olympusPGNLibraryLoadPromise) {
+    return window.__olympusPGNLibraryLoadPromise;
+  }
+
+  // A mutation elsewhere in the app invalidates the cache but must not
+  // cause the hidden Assignments panel to fetch its library in the background.
+  const assignmentsSection = document.getElementById("assignments-section");
+  const assignmentsIsOpen = !!assignmentsSection && assignmentsSection.classList.contains("active");
+  if (force && !assignmentsIsOpen) {
+    window.__olympusPGNLibraryRequestId++;
+    window.__olympusPGNLibraryLoadPromise = null;
+    window.OlympusBulkPGNManager.invalidateMetadata();
+    window.__olympusPGNLibraryLoaded = false;
+    return [];
+  }
+
+  const requestId = ++window.__olympusPGNLibraryRequestId;
+  container.innerHTML = `<p style="opacity:.65;padding:10px;">Loading PGN database…</p>`;
+  window.__olympusPGNLibraryLoaded = false;
+
+  const loadPromise = (async () => {
+    try {
+      const rows = await window.OlympusBulkPGNManager.getMetadata({ refresh: force });
+      if (requestId !== window.__olympusPGNLibraryRequestId) {
+        return window.__olympusPGNLibraryMetadata || [];
+      }
+      // Keep the existing Assignment library order (newest first).
+      const orderedRows = [...rows].sort((a, b) => {
+        const at = Date.parse(a.created_at || "") || 0;
+        const bt = Date.parse(b.created_at || "") || 0;
+        return bt - at || Number(b.id) - Number(a.id);
+      });
+      window.__olympusPGNLibraryMetadata = orderedRows;
+      window.__olympusPGNLibraryLoaded = true;
+      renderPGNLibrary(orderedRows);
+      return orderedRows;
+    } catch (error) {
+      if (requestId !== window.__olympusPGNLibraryRequestId) {
+        return window.__olympusPGNLibraryMetadata || [];
+      }
+      console.error("Failed to load PGN library metadata:", error);
+      container.innerHTML = `<p style="opacity:.7;padding:10px;">Unable to load PGN database. Open the panel or search again to retry.</p>`;
+      window.__olympusPGNLibraryLoaded = false;
+      throw error;
+    }
+  })();
+
+  window.__olympusPGNLibraryLoadPromise = loadPromise;
+  try {
+    return await loadPromise;
+  } finally {
+    if (window.__olympusPGNLibraryLoadPromise === loadPromise) {
+      window.__olympusPGNLibraryLoadPromise = null;
+    }
+  }
 }
 
 
@@ -145151,60 +145398,83 @@ function renderPGNLibrary(pgNs) {
   const container = document.getElementById("pgnLibraryList");
   if (!container) return;
 
+  const records = Array.isArray(pgNs) ? pgNs : [];
+  const renderToken = (Number(container.dataset.renderToken) || 0) + 1;
+  container.dataset.renderToken = String(renderToken);
   container.innerHTML = "";
 
-  if (!pgNs.length) {
+  if (!records.length) {
     container.innerHTML = `<p style="opacity:.6;">No PGNs saved yet</p>`;
     return;
   }
 
-  pgNs.forEach(pgn => {
-    container.innerHTML += `
-      <div class="pgn-item" data-pgn-id="${String(pgn.id)}">
-        <strong>${pgn.title}</strong>
+  let cursor = 0;
+  const batchSize = 40;
 
-        <div class="pgn-controls">
+  function renderNextBatch() {
+    if (container.dataset.renderToken !== String(renderToken)) return;
 
-    <label style="display: none;">
-  <input type="radio" name="pgnMode_${pgn.id}" value="single" checked>
-  <span>Single</span>
-</label>
+    const fragment = document.createDocumentFragment();
+    const stopAt = Math.min(records.length, cursor + batchSize);
 
-<label style="display: none;">
-  <input type="radio" name="pgnMode_${pgn.id}" value="bulk">
-  <span>Bulk</span>
-</label>
+    for (; cursor < stopAt; cursor++) {
+      const pgn = records[cursor];
+      const item = document.createElement("div");
+      item.className = "pgn-item";
+      item.dataset.pgnId = String(pgn.id);
 
-          <button class="btn-small use-btn"
-            onclick="usePGNFromLibrary(${pgn.id})">
-            Assign Homework
-          </button>
+      const title = document.createElement("strong");
+      title.textContent = pgn.title || "Untitled PGN";
+      item.appendChild(title);
 
-          <button class="btn-small view-btn"
-            onclick="openPGNViewer(${pgn.id})">
-            Generate MP4 / GIF
-          </button>
+      const controls = document.createElement("div");
+      controls.className = "pgn-controls";
 
-          <button class="btn-small delete-btn-lib"
-            onclick="deletePGNFromLibrary(${pgn.id})">
-            🗑 Delete 
-          </button>
+      // Preserve the existing hidden mode controls for compatibility.
+      [
+        ["single", true],
+        ["bulk", false]
+      ].forEach(([value, checked]) => {
+        const label = document.createElement("label");
+        label.style.display = "none";
+        const radio = document.createElement("input");
+        radio.type = "radio";
+        radio.name = `pgnMode_${pgn.id}`;
+        radio.value = value;
+        radio.checked = checked;
+        const span = document.createElement("span");
+        span.textContent = value === "single" ? "Single" : "Bulk";
+        label.append(radio, span);
+        controls.appendChild(label);
+      });
 
-          <button class="btn-small download-btn"
-            onclick="downloadPGNFromLibrary(${pgn.id})"
-            title="Download PGN">
-             PGN
-          </button>
+      const actions = [
+        ["btn-small use-btn", "Assign Homework", () => window.usePGNFromLibrary(pgn.id)],
+        ["btn-small view-btn", "Generate MP4 / GIF", () => window.openPGNViewer(pgn.id)],
+        ["btn-small delete-btn-lib", "🗑 Delete", () => window.deletePGNFromLibrary(pgn.id)],
+        ["btn-small download-btn", "PGN", () => window.downloadPGNFromLibrary(pgn.id)],
+        ["btn-small pdf-btn", "Download PDF", () => window.downloadPGNPuzzlesPDF(pgn.id)]
+      ];
 
-          <button class="btn-small pdf-btn"
-            onclick="downloadPGNPuzzlesPDF(${pgn.id})">
-            Download PDF
-          </button>
+      actions.forEach(([className, label, handler]) => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = className;
+        button.textContent = label;
+        if (className.includes("download-btn")) button.title = "Download PGN";
+        button.addEventListener("click", handler);
+        controls.appendChild(button);
+      });
 
-        </div>
-      </div>
-    `;
-  });
+      item.appendChild(controls);
+      fragment.appendChild(item);
+    }
+
+    container.appendChild(fragment);
+    if (cursor < records.length) requestAnimationFrame(renderNextBatch);
+  }
+
+  renderNextBatch();
 }
 
 // ============================================================
@@ -145449,25 +145719,86 @@ window.openCurrentStudyInPgnDatabase = async function () {
     }
 
     if (typeof window.olympusStudyDbJumpProgressUpdate === 'function') {
-      window.olympusStudyDbJumpProgressUpdate('Refreshing saved PGN records…', 35, 'loading');
+      window.olympusStudyDbJumpProgressUpdate('Loading saved PGN titles…', 35, 'loading');
     }
 
-    // Refresh so the target is present even if the library was stale.
-    await loadPGNLibrary();
+    // Reuse the shared lazy metadata request started when the Assignments tab
+    // opened. This avoids a duplicate Supabase request and never downloads PGNs.
+    let libraryRows = await loadPGNLibrary();
+    let targetMetadata = (libraryRows || []).find(row => String(row.id) === String(studyId));
+
+    // If the cached metadata predates this saved Study, refresh metadata only.
+    // The full PGN payload remains on-demand and is not fetched here.
+    if (!targetMetadata) {
+      if (typeof window.olympusStudyDbJumpProgressUpdate === 'function') {
+        window.olympusStudyDbJumpProgressUpdate('Checking the latest PGN library…', 56, 'loading');
+      }
+      libraryRows = await loadPGNLibrary({ refresh: true });
+      targetMetadata = (libraryRows || []).find(row => String(row.id) === String(studyId));
+    }
 
     if (typeof window.olympusStudyDbJumpProgressUpdate === 'function') {
-      window.olympusStudyDbJumpProgressUpdate('Finding the exact saved Study…', 76, 'loading');
+      window.olympusStudyDbJumpProgressUpdate('Finding your Study card…', 76, 'loading');
     }
 
-    const target = Array.from(list.querySelectorAll(".pgn-item[data-pgn-id]"))
-      .find(item => String(item.dataset.pgnId) === String(studyId));
-
-    if (!target) {
-      console.warn("Study PGN quick jump: saved Study card not found.", { studyId });
-      if (progressStarted) window.olympusStudyDbJumpProgressFinish('Saved Study card was not found.', false);
+    if (!targetMetadata) {
+      console.warn("Study PGN quick jump: saved Study is absent from active library metadata.", { studyId });
+      if (progressStarted) window.olympusStudyDbJumpProgressFinish('Saved Study was not found in active library metadata.', false);
       showModal(
         "⚠️ Study Card Not Found",
-        "<p>The saved Study could not be found in the active PGN Database.</p><p>It may have been deleted or deactivated. Refresh the library and try again.</p>"
+        "<p>The saved Study could not be found in the active PGN Database.</p><p>It may have been deleted, deactivated, or not yet available in the library.</p>"
+      );
+      return;
+    }
+
+    // The library intentionally renders cards in batches for smooth scrolling.
+    // A Study beyond the first batch may not exist in the DOM immediately after
+    // loadPGNLibrary() resolves. Wait for its card to be appended before jumping.
+    const target = await new Promise(resolve => {
+      const findTarget = () => Array.from(list.querySelectorAll(".pgn-item[data-pgn-id]"))
+        .find(item => String(item.dataset.pgnId) === String(studyId)) || null;
+
+      const existing = findTarget();
+      if (existing) {
+        resolve(existing);
+        return;
+      }
+
+      let settled = false;
+      const observer = new MutationObserver(() => {
+        const found = findTarget();
+        if (found && !settled) {
+          settled = true;
+          observer.disconnect();
+          clearTimeout(timeoutId);
+          resolve(found);
+        }
+      });
+
+      observer.observe(list, { childList: true });
+      const timeoutId = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        observer.disconnect();
+        resolve(findTarget());
+      }, 12000);
+
+      // Close the small race between the initial check and observer setup.
+      const afterObserve = findTarget();
+      if (afterObserve && !settled) {
+        settled = true;
+        observer.disconnect();
+        clearTimeout(timeoutId);
+        resolve(afterObserve);
+      }
+    });
+
+    if (!target) {
+      console.warn("Study PGN quick jump: target metadata exists but its progressively rendered card did not appear.", { studyId });
+      if (progressStarted) window.olympusStudyDbJumpProgressFinish('Study card is still rendering. Please try again.', false);
+      showModal(
+        "⚠️ Study Card Still Loading",
+        "<p>Your Study exists in the PGN Database, but its card is still being rendered. Please try again in a moment.</p>"
       );
       return;
     }
@@ -145518,11 +145849,7 @@ window.usePGNFromLibrary = async function (pgnId) {
     }
 
     // 2️⃣ Fetch PGN from Supabase
-    const { data, error } = await supabase
-      .from("bulk_pgn_library")
-      .select("title, pgn")
-      .eq("id", pgnId)
-      .single();
+    const { data, error } = await window.OlympusBulkPGNManager.getPGN(pgnId);
 
     if (error || !data) {
       console.error(error);
@@ -145658,8 +145985,8 @@ window.deletePGNFromLibrary = function (pgnId) {
         // ==========================================
         // 🔄 REFRESH ALL AFFECTED UI
         // ==========================================
-
-        await loadPGNLibrary();
+        window.OlympusBulkPGNManager.invalidatePGN(pgnId);
+        await loadPGNLibrary({ refresh: true });
 
         await loadStudyDropdown();
 
@@ -149226,10 +149553,7 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
 
-  // 🔥 LOAD SAVED STUDY AFTER PAGE LOAD
-if (typeof loadSavedStudyChapters === "function") {
-  loadSavedStudyChapters();
-}
+  // Saved Study PGN payload is loaded lazily on first Study-tab visit.
 });
 
 
@@ -149288,35 +149612,15 @@ async function populateStudyDropdown() {
 
   if (!studySelect) return;
 
-  // 🔐 Check admin
-  const {
-    data: { user }
-  } = await supabase.auth.getUser();
+  // The authenticated profile is already loaded by app initialization.
+  // Avoid repeating auth.getUser() and a profile query every time this opens.
+  const isAdmin = currentProfile?.role === "admin";
 
-  let isAdmin = false;
-
-  if (user) {
-
-    const { data: profile } = await supabase
-      .from("profiles")
-      .select("role")
-      .eq("id", user.id)
-      .single();
-
-    isAdmin = profile?.role === "admin";
-  }
-
-  const { data, error } = await supabase
-    .from("bulk_pgn_library")
-    .select("id, title, is_visible")
-    .eq("is_active", true)
-    .order("id", { ascending: false });
-
-  if (error) {
-    console.error(
-      "Dropdown load error:",
-      error
-    );
+  let data;
+  try {
+    data = await window.OlympusBulkPGNManager.getMetadata();
+  } catch (error) {
+    console.error("Dropdown load error:", error);
     return;
   }
 
@@ -149528,6 +149832,8 @@ async function toggleStudyVisibility(studyId) {
     return;
   }
 
+  window.OlympusBulkPGNManager.invalidateMetadata();
+  window.OlympusBulkPGNManager.invalidatePGN(studyId);
   await populateStudyDropdown();
 
   const studySelect =
@@ -149624,11 +149930,7 @@ if (
 
   console.log("📂 Study selected:", pgnId);
 
-  const { data, error } = await supabase
-  .from("bulk_pgn_library")
-  .select("id, pgn, title")
-  .eq("id", pgnId)
-  .single();
+  const { data, error } = await window.OlympusBulkPGNManager.getPGN(pgnId);
 
   if (error || !data) {
     console.error("❌ Failed to load PGN:", error);
@@ -150450,14 +150752,14 @@ ${chapterMoves} *
       }
 
       currentStudyTitle = newTitle;
+      window.OlympusBulkPGNManager.invalidateMetadata();
+      window.OlympusBulkPGNManager.invalidatePGN(studyState.studyId);
 
       const studyTitleElement = document.getElementById("studyTitle");
       if (studyTitleElement) {
         studyTitleElement.textContent = newTitle;
       }
 
-      await loadLibraryDropdown();
-      await loadPGNLibrary();
 
     } finally {
       hideActionLoading();
@@ -150529,8 +150831,7 @@ ${chapterMoves} *
       currentStudyTitle = saveData.title;
     }
 
-    await loadLibraryDropdown();
-    await loadPGNLibrary();
+    window.OlympusBulkPGNManager.invalidateMetadata();
 
   } finally {
     hideActionLoading();
@@ -151524,7 +151825,8 @@ window.loadSavedStudyChapters = async function() {
     .select("id, title, pgn")
     .eq("source", "study")
     .eq("is_active", true)
-    .order("id", { ascending: false });
+    .order("id", { ascending: false })
+    .limit(1);
 
   // 👨‍🎓 Students only see visible studies
   if (!isAdmin) {
@@ -156580,199 +156882,143 @@ document.addEventListener("DOMContentLoaded", () => {
 });
 
 document.addEventListener("DOMContentLoaded", () => {
-
   const searchBox = document.getElementById("studySearchBox");
   const dropdown = document.getElementById("studySearchDropdown");
-
   if (!searchBox || !dropdown) return;
 
   let searchTimeout = null;
+  let searchVersion = 0;
 
-  async function searchPGN(query) {
+  async function searchPGN(query, version = ++searchVersion) {
+    const normalized = String(query || "").trim().toLowerCase();
 
-    if (!query.trim()) {
+    if (!normalized) {
       dropdown.innerHTML = "";
       dropdown.classList.add("hidden");
       return;
     }
 
-    // 🔐 Check if user is admin
-  const { data: { user } } = await supabase.auth.getUser();
-
-  let isAdmin = false;
-
-  if (user) {
-    const { data: profile } = await supabase
-      .from("profiles")
-      .select("role")
-      .eq("id", user.id)
-      .single();
-
-    isAdmin = profile?.role === "admin";
-  }
-
-   let queryBuilder = supabase
-  .from("bulk_pgn_library")
-  .select("id, title, is_visible")
-  .eq("is_active", true)
-  .ilike("title", `%${query}%`)
-  .order("title", { ascending: true });
-
-// 👨‍🎓 students should only see visible studies
-if (!isAdmin) {
-  queryBuilder = queryBuilder.eq("is_visible", true);
-}
-
-const { data, error } = await queryBuilder;
-
-    if (error) {
-      console.error("❌ PGN search error:", error);
+    let rows;
+    try {
+      rows = await window.OlympusBulkPGNManager.getMetadata();
+    } catch (error) {
+      if (version === searchVersion) console.error("❌ PGN search error:", error);
       return;
     }
+    if (version !== searchVersion) return; // discard stale search completions
+
+    const isAdmin = currentProfile?.role === "admin";
+    const matches = rows
+      .filter(row => String(row.title || "").toLowerCase().includes(normalized))
+      .filter(row => isAdmin || row.is_visible === true)
+      .sort((a, b) => String(a.title || "").localeCompare(String(b.title || "")));
 
     dropdown.innerHTML = "";
-
-    if (!data || data.length === 0) {
+    if (!matches.length) {
       dropdown.classList.add("hidden");
       return;
     }
 
-   data.forEach(row => {
+    const fragment = document.createDocumentFragment();
+    matches.forEach(row => {
+      const item = document.createElement("div");
+      item.className = "study-search-item";
+      item.style.display = "flex";
+      item.style.justifyContent = "space-between";
+      item.style.alignItems = "center";
 
-  const item = document.createElement("div");
-  item.className = "study-search-item";
-  item.style.display = "flex";
-  item.style.justifyContent = "space-between";
-  item.style.alignItems = "center";
+      const title = document.createElement("span");
+      title.textContent = row.title || "Untitled Study";
+      title.style.cursor = "pointer";
+      title.addEventListener("click", async () => {
+        searchBox.value = row.title || "";
+        dropdown.classList.add("hidden");
+        const studySelect = document.getElementById("studySelect");
+        if (!studySelect) return;
+        await populateStudyDropdown();
+        studySelect.value = row.id;
+        studySelect.dispatchEvent(new Event("change"));
+      });
+      item.appendChild(title);
 
-  // Study title
-  const title = document.createElement("span");
-  title.textContent = row.title;
-  title.style.cursor = "pointer";
+      if (isAdmin) {
+        const eyeBtn = document.createElement("span");
+        eyeBtn.dataset.studyId = row.id;
+        eyeBtn.textContent = row.is_visible ? "VISIBLE" : "HIDDEN";
+        eyeBtn.style.color = row.is_visible ? "#22c55e" : "#ef4444";
+        eyeBtn.style.fontWeight = "500";
+        eyeBtn.style.cursor = "pointer";
+        eyeBtn.style.fontSize = "18px";
+        eyeBtn.style.marginLeft = "10px";
+        eyeBtn.title = row.is_visible ? "Visible to students" : "Hidden from students";
+        eyeBtn.addEventListener("click", async event => {
+          event.stopPropagation();
+          const newState = !row.is_visible;
+          const { error } = await supabase
+            .from("bulk_pgn_library")
+            .update({ is_visible: newState })
+            .eq("id", row.id);
+          if (error) {
+            console.error("❌ visibility toggle failed", error);
+            return;
+          }
 
- title.onclick = async () => {
+          row.is_visible = newState;
+          window.OlympusBulkPGNManager.invalidateMetadata();
+          window.OlympusBulkPGNManager.invalidatePGN(row.id);
 
-    searchBox.value = row.title;
-    dropdown.classList.add("hidden");
+          if (String(row.id) === String(studyState.studyId)) {
+            const h2VisibilityBtn = document.getElementById("studyVisibilityBtn");
+            if (h2VisibilityBtn) {
+              h2VisibilityBtn.textContent = newState ? "VISIBLE" : "HIDDEN";
+              h2VisibilityBtn.style.color = newState ? "#22c55e" : "#ef4444";
+            }
+          }
 
-    const studySelect = document.getElementById("studySelect");
-    if (!studySelect) return;
-    await populateStudyDropdown();
+          await populateStudyDropdown();
+          await searchPGN(searchBox.value);
+        });
+        item.appendChild(eyeBtn);
+      }
 
-    studySelect.value = row.id;
+      fragment.appendChild(item);
+    });
 
-    studySelect.dispatchEvent(new Event("change"));
-  };
-
-  // 👁 visibility button
-  const eyeBtn = document.createElement("span");
-  eyeBtn.dataset.studyId = row.id;
-
-eyeBtn.textContent =
-  row.is_visible ? "VISIBLE" : "HIDDEN";
-
-eyeBtn.style.color =
-  row.is_visible ? "#22c55e" : "#ef4444";
-
-eyeBtn.style.fontWeight = "500";
-
-eyeBtn.title = row.is_visible
-  ? "Visible to students"
-  : "Hidden from students";
-
-eyeBtn.style.cursor = "pointer";
-eyeBtn.style.fontSize = "18px";
-eyeBtn.style.marginLeft = "10px";
-
-  eyeBtn.onclick = async (e) => {
-
-    e.stopPropagation();
-
-    const newState = !row.is_visible;
-
-    const { error } = await supabase
-      .from("bulk_pgn_library")
-      .update({ is_visible: newState })
-      .eq("id", row.id);
-
-    if (error) {
-      console.error("❌ visibility toggle failed", error);
-      return;
-    }
-
-
-row.is_visible = newState;
-
-eyeBtn.textContent =
-  newState ? "VISIBLE" : "HIDDEN";
-
-eyeBtn.style.color =
-  newState ? "#22c55e" : "#ef4444";
-
-eyeBtn.style.fontWeight = "500";
-
-// 🔄 Update H2 button if this is the currently opened study
-if (
-  String(row.id) === String(studyState.studyId)
-) {
-  const h2VisibilityBtn =
-    document.getElementById("studyVisibilityBtn");
-
-  if (h2VisibilityBtn) {
-    h2VisibilityBtn.textContent =
-      newState ? "VISIBLE" : "HIDDEN";
-
-    h2VisibilityBtn.style.color =
-      newState ? "#22c55e" : "#ef4444";
-      
-  }
-}
-
-
-
-// 🔄 refresh Study dropdown
-populateStudyDropdown();
-  };
-
-  item.appendChild(title);
-
-// 👁 show toggle ONLY for admin
-if (isAdmin) {
-  item.appendChild(eyeBtn);
-}
-
-dropdown.appendChild(item);
-
-});
-
+    dropdown.appendChild(fragment);
     dropdown.classList.remove("hidden");
   }
 
+  searchBox.addEventListener("focus", () => {
+    window.OlympusBulkPGNManager.getMetadata().catch(error => {
+      console.error("Study search metadata load failed:", error);
+    });
+  });
+
   searchBox.addEventListener("input", () => {
     clearTimeout(searchTimeout);
-    searchTimeout = setTimeout(() => {
-      searchPGN(searchBox.value);
-    }, 200);
-  });
-
-  // Close when clicking outside
-  document.addEventListener("click", (e) => {
-    if (!e.target.closest(".study-search-wrapper")) {
+    const query = searchBox.value;
+    const version = ++searchVersion;
+    if (!query.trim()) {
+      dropdown.innerHTML = "";
       dropdown.classList.add("hidden");
+      return;
     }
+    dropdown.innerHTML = '<div class="study-search-item" style="padding:8px 10px;opacity:.7;">Searching studies…</div>';
+    dropdown.classList.remove("hidden");
+    searchTimeout = setTimeout(() => searchPGN(query, version), 70);
   });
-   // 🔥 Load studies when page starts
-populateStudyDropdown();
 
-// 🔥 Reload studies whenever dropdown is opened
-const studySelect = document.getElementById("studySelect");
-
-if (studySelect) {
-  studySelect.addEventListener("mousedown", () => {
-    populateStudyDropdown();
+  document.addEventListener("click", event => {
+    if (!event.target.closest(".study-search-wrapper")) dropdown.classList.add("hidden");
   });
-}
 
+  // Study metadata is deliberately not fetched during page startup.
+  const studySelect = document.getElementById("studySelect");
+  if (studySelect) {
+    const lazyPopulate = () => populateStudyDropdown();
+    studySelect.addEventListener("focus", lazyPopulate);
+    studySelect.addEventListener("mousedown", lazyPopulate);
+  }
 });
 
 
@@ -165724,8 +165970,8 @@ window.refreshStudentList = function () {
             await loadStudentsForAssignment2();
           }
 
-          if (typeof loadAssignments === "function") {
-            await loadAssignments();
+          if (typeof refreshAssignmentsListIfOpened === "function") {
+            await refreshAssignmentsListIfOpened();
           }
 
           showModal(
@@ -165877,8 +166123,8 @@ window.refreshStudentList = function () {
 
         // Refresh the assignment list immediately so that
         // removed assignment relationships are reflected at once.
-        if (typeof loadAssignments === "function") {
-          await loadAssignments();
+        if (typeof refreshAssignmentsListIfOpened === "function") {
+          await refreshAssignmentsListIfOpened();
         }
 
         // ========================================================
@@ -166899,7 +167145,7 @@ function startStudentAssignmentsBadgeRealtime() {
           // Rebuild the actual assignment cards.
           // ----------------------------------------------------
 
-          await loadAssignments();
+          await refreshAssignmentsListIfOpened();
 
 
           // ----------------------------------------------------
@@ -166976,7 +167222,7 @@ function startStudentAssignmentsBadgeRealtime() {
             );
 
 
-            await loadAssignments();
+            await refreshAssignmentsListIfOpened();
 
 
             await updateStudentAssignmentStatusSummary();
@@ -166998,7 +167244,7 @@ function startStudentAssignmentsBadgeRealtime() {
             assignment.status !== "active"
           ) {
 
-            await loadAssignments();
+            await refreshAssignmentsListIfOpened();
 
 
             await updateStudentAssignmentStatusSummary();
@@ -167029,7 +167275,7 @@ function startStudentAssignmentsBadgeRealtime() {
           // ----------------------------------------------------
 
 
-          await loadAssignments();
+          await refreshAssignmentsListIfOpened();
 
 
           await updateStudentAssignmentStatusSummary();
@@ -167064,7 +167310,7 @@ function startStudentAssignmentsBadgeRealtime() {
           // Remove deleted assignment from Assignments panel.
           // ----------------------------------------------------
 
-          await loadAssignments();
+          await refreshAssignmentsListIfOpened();
 
 
           // ----------------------------------------------------
@@ -214538,53 +214784,53 @@ let __PGN_LIBRARY_CACHE = [];
 
 const _originalRenderPGNLibrary = renderPGNLibrary;
 
-renderPGNLibrary = function (pgNs) {
-
-  __PGN_LIBRARY_CACHE = pgNs || [];
-
-  _originalRenderPGNLibrary(pgNs);
-
-  // 🔥 Re-apply current search after library refresh
+function applyPGNLibrarySearch() {
   const searchBox = document.getElementById("pgnLibrarySearch");
-
-  if (searchBox && searchBox.value.trim()) {
-
-    const q = searchBox.value.toLowerCase().trim();
-
-    document
-      .querySelectorAll("#pgnLibraryList .pgn-item")
-      .forEach(item => {
-
-        const title =
-          item.querySelector("strong")?.textContent.toLowerCase() || "";
-
-        item.style.display =
-          title.includes(q) ? "" : "none";
-
-      });
+  const query = (searchBox?.value || "").toLowerCase().trim();
+  const filtered = !query
+    ? __PGN_LIBRARY_CACHE
+    : __PGN_LIBRARY_CACHE.filter(row =>
+        String(row.title || "").toLowerCase().includes(query)
+      );
+  if (query && filtered.length === 0) {
+    const container = document.getElementById("pgnLibraryList");
+    if (container) {
+      container.dataset.renderToken = String((Number(container.dataset.renderToken) || 0) + 1);
+      container.innerHTML = `<p style="opacity:.65;padding:10px;">No PGNs match your search.</p>`;
+    }
+    return;
   }
+  _originalRenderPGNLibrary(filtered);
+}
 
+renderPGNLibrary = function (pgNs) {
+  __PGN_LIBRARY_CACHE = Array.isArray(pgNs) ? pgNs : [];
+  applyPGNLibrarySearch();
 };
 
-document.getElementById("pgnLibrarySearch")?.addEventListener("input", e => {
+const pgnLibrarySearchBox = document.getElementById("pgnLibrarySearch");
+if (pgnLibrarySearchBox) {
+  const ensureAssignmentLibrary = () => {
+    if (window.__olympusPGNLibraryLoaded) return Promise.resolve(__PGN_LIBRARY_CACHE);
+    return loadPGNLibrary();
+  };
 
-  const q = e.target.value.toLowerCase().trim();
-
-  const items = document.querySelectorAll("#pgnLibraryList .pgn-item");
-
-  items.forEach(item => {
-
-    const title =
-      item.querySelector("strong")?.textContent.toLowerCase() || "";
-
-    item.style.display =
-      !q || title.includes(q)
-        ? ""
-        : "none";
-
+  // First focus/input is the lazy-load trigger; subsequent searches are local
+  // against the lightweight metadata cache, with no Supabase query per key.
+  pgnLibrarySearchBox.addEventListener("focus", () => {
+    if (!window.__olympusPGNLibraryLoaded) {
+      ensureAssignmentLibrary().catch(() => {});
+    }
   });
 
-});
+  pgnLibrarySearchBox.addEventListener("input", () => {
+    if (!window.__olympusPGNLibraryLoaded) {
+      ensureAssignmentLibrary().catch(() => {});
+      return; // loadPGNLibrary re-applies the latest input value on completion
+    }
+    applyPGNLibrarySearch();
+  });
+}
 
 
 
@@ -219011,11 +219257,7 @@ const PGN_VIEWER = {
 
 window.openPGNViewer = async function(pgnId) {
 
-  const { data, error } = await supabase
-    .from("bulk_pgn_library")
-    .select("title, pgn")
-    .eq("id", pgnId)
-    .single();
+  const { data, error } = await window.OlympusBulkPGNManager.getPGN(pgnId);
 
   if (error || !data) {
 
@@ -225721,11 +225963,7 @@ document.addEventListener("click", function (e) {
 
 window.downloadPGNFromLibrary = async function(id) {
 
-  const { data, error } = await supabase
-    .from("bulk_pgn_library")
-    .select("title, pgn")
-    .eq("id", id)
-    .single();
+  const { data, error } = await window.OlympusBulkPGNManager.getPGN(id);
 
   if (error || !data) {
     alert("Failed to download PGN");
@@ -226902,11 +227140,7 @@ window.downloadPGNPuzzlesPDF = async function (pgnId) {
 if (!mode) return;
 
 
-    const { data, error } = await supabase
-      .from("bulk_pgn_library")
-      .select("title, pgn")
-      .eq("id", pgnId)
-      .single();
+    const { data, error } = await window.OlympusBulkPGNManager.getPGN(pgnId);
 
     if (error || !data) {
       alert("Failed to load PGN");
@@ -257235,15 +257469,14 @@ document.getElementById("lpAdminToggle").onclick = () => {
     setTimeout(() => {
   initPuzzleBoardDrawing();
 }, 200);
-    loadLibraryDropdown();
-    // 🔄 REFRESH LIVE PUZZLE LIBRARIES WHEN DROPDOWN OPENS
-const lpPuzzleSelect =
-  document.getElementById("lpPuzzleSelect");
-
+    // Classroom PGN metadata is lazy-loaded when the tab, selector or search is used.
+const lpPuzzleSelect = document.getElementById("lpPuzzleSelect");
 if (lpPuzzleSelect) {
-  lpPuzzleSelect.addEventListener("mousedown", () => {
-    loadLibraryDropdown();
-  });
+  const lazyLoadClassroomLibraries = () => {
+    if (!window.__olympusClassroomLibraryLoaded) loadLibraryDropdown();
+  };
+  lpPuzzleSelect.addEventListener("focus", lazyLoadClassroomLibraries);
+  lpPuzzleSelect.addEventListener("mousedown", lazyLoadClassroomLibraries);
 }
     document.getElementById("lpRoomCodeInput").value = "";
     // 🔥 CLOSE SEARCH DROPDOWN ON OUTSIDE CLICK
@@ -257252,47 +257485,65 @@ document.addEventListener("click", (e) => {
     document.getElementById("lpSearchResults").style.display = "none";
   }
 });
-    // 🔍 SEARCH SYSTEM (LIGHTWEIGHT)
-document.getElementById("lpSearchInput")?.addEventListener("input", function () {
-
-  const query = this.value.toLowerCase().trim();
+    // 🔍 SEARCH SYSTEM (LOCAL + LAZY)
+let lpLibrarySearchVersion = 0;
+const lpLibrarySearchBox = document.getElementById("lpSearchInput");
+lpLibrarySearchBox?.addEventListener("focus", () => {
+  if (!window.__olympusClassroomLibraryLoaded) loadLibraryDropdown();
+});
+lpLibrarySearchBox?.addEventListener("input", async function () {
+  const searchInput = this;
+  const version = ++lpLibrarySearchVersion;
   const resultsBox = document.getElementById("lpSearchResults");
+  if (!resultsBox) return;
 
-  resultsBox.innerHTML = "";
-
+  const query = searchInput.value.toLowerCase().trim();
   if (!query) {
+    resultsBox.innerHTML = "";
+    resultsBox.style.display = "none";
+    return;
+  }
+
+  if (!window.__olympusClassroomLibraryLoaded) {
+    resultsBox.innerHTML = '<div style="padding:6px 10px;opacity:.7;">Loading library…</div>';
+    resultsBox.style.display = "block";
+    await loadLibraryDropdown();
+  }
+  if (version !== lpLibrarySearchVersion) return;
+
+  const latestQuery = searchInput.value.toLowerCase().trim();
+  if (!latestQuery) {
+    resultsBox.innerHTML = "";
     resultsBox.style.display = "none";
     return;
   }
 
   const results = lpAllLibraries.filter(lib =>
-    lib.title.toLowerCase().includes(query)
+    String(lib.title || "").toLowerCase().includes(latestQuery)
   );
-
-  if (results.length === 0) {
+  resultsBox.innerHTML = "";
+  if (!results.length) {
     resultsBox.style.display = "none";
     return;
   }
 
+  const fragment = document.createDocumentFragment();
   results.forEach(lib => {
     const item = document.createElement("div");
     item.textContent = lib.title;
-
     item.style.padding = "6px 10px";
     item.style.cursor = "pointer";
-
     item.onmouseover = () => item.style.background = "#2a2f4a";
     item.onmouseout = () => item.style.background = "transparent";
-
     item.onclick = () => {
       document.getElementById("lpPuzzleSelect").value = lib.id;
-      document.getElementById("lpSearchInput").value = lib.title;
+      searchInput.value = lib.title;
       resultsBox.style.display = "none";
     };
-
-    resultsBox.appendChild(item);
+    fragment.appendChild(item);
   });
 
+  resultsBox.appendChild(fragment);
   resultsBox.style.display = "block";
 });
     
@@ -261581,43 +261832,57 @@ function updateScore(userId, delta, sync = false) {
 }
 
   // ================= LOAD LIBRARY LIST =================
-window.loadLibraryDropdown = async function() {
-  let allData = [];
-  let from = 0;
-  let to = 99;
-
-  while (true) {
-  const { data } = await supabase
-  .from("bulk_pgn_library")
-  .select("id, title")
-  .eq("is_active", true)
-  .order("id", { ascending: false })
-  .range(from, to);
-
-    if (!data || data.length === 0) break;
-
-    allData = allData.concat(data);
-
-    from += 100;
-    to += 100;
+window.__olympusClassroomLibraryLoaded = false;
+window.__olympusClassroomLibraryLoadPromise = null;
+window.loadLibraryDropdown = async function(options = {}) {
+  if (!options.refresh && window.__olympusClassroomLibraryLoaded) return lpAllLibraries;
+  if (!options.refresh && window.__olympusClassroomLibraryLoadPromise) {
+    return window.__olympusClassroomLibraryLoadPromise;
   }
 
-  // ✅ SET ONLY ONCE (CORRECT)
-  lpAllLibraries = allData;
-
-  // 🔍 DEBUG
-  console.log("LIBRARIES:", lpAllLibraries);
-
   const select = document.getElementById("lpPuzzleSelect");
+  const previousValue = select?.value || "";
+  const loadPromise = (async () => {
+    try {
+      const metadata = await window.OlympusBulkPGNManager.getMetadata({ refresh: !!options.refresh });
+      lpAllLibraries = metadata.map(row => ({ id: row.id, title: row.title || "Untitled PGN" }));
+      window.__olympusClassroomLibraryLoaded = true;
 
-  select.innerHTML = '<option value="">-- Select Puzzle Library --</option>';
+      if (select) {
+        const fragment = document.createDocumentFragment();
+        const placeholder = document.createElement("option");
+        placeholder.value = "";
+        placeholder.textContent = "-- Select Puzzle Library --";
+        fragment.appendChild(placeholder);
 
-  allData.forEach(lib => {
-    const opt = document.createElement("option");
-    opt.value = lib.id;
-    opt.textContent = lib.title;
-    select.appendChild(opt);
-  });
+        lpAllLibraries.forEach(lib => {
+          const option = document.createElement("option");
+          option.value = lib.id;
+          option.textContent = lib.title;
+          fragment.appendChild(option);
+        });
+
+        select.replaceChildren(fragment);
+        if (previousValue && lpAllLibraries.some(lib => String(lib.id) === String(previousValue))) {
+          select.value = previousValue;
+        }
+      }
+
+      return lpAllLibraries;
+    } catch (error) {
+      console.error("Failed to load Classroom PGN metadata:", error);
+      return [];
+    }
+  })();
+
+  window.__olympusClassroomLibraryLoadPromise = loadPromise;
+  try {
+    return await loadPromise;
+  } finally {
+    if (window.__olympusClassroomLibraryLoadPromise === loadPromise) {
+      window.__olympusClassroomLibraryLoadPromise = null;
+    }
+  }
 }
   // ================= LOAD SELECTED PGN =================
 // ================= LOAD SELECTED PGN =================
@@ -261625,11 +261890,12 @@ window.loadLibraryDropdown = async function() {
     const id = document.getElementById("lpPuzzleSelect").value;
     if (!id) return alert("Select library");
 
-    const { data } = await supabase
-      .from("bulk_pgn_library")
-      .select("pgn, title")
-      .eq("id", id)
-      .single();
+    const { data, error } = await window.OlympusBulkPGNManager.getPGN(id);
+    if (error || !data) {
+      console.error("Failed to load selected Classroom PGN:", error);
+      alert("Failed to load selected PGN");
+      return;
+    }
 
       // 📚 Set floating PGN browser title
 const titleEl =
@@ -288315,13 +288581,21 @@ if (document.readyState === "loading") {
     }
   );
 
-  // 5) PGN Database — clear the existing in-memory list filter, no DB refetch.
+  // 5) PGN Database — clear the search and restore the complete cached list.
+  // If the library has not been opened yet, use its normal lazy-load path.
+  // No full PGN payload is fetched and no forced Supabase refresh is performed.
   install(
     "pgnLibrarySearch",
     "olympus-search-refresh-field--library",
     "Clear PGN title search and show the loaded library",
-    input => {
-      document.querySelectorAll("#pgnLibraryList .pgn-item").forEach(item => { item.style.display = ""; });
+    async () => {
+      if (window.__olympusPGNLibraryLoaded && typeof applyPGNLibrarySearch === "function") {
+        applyPGNLibrarySearch();
+        return;
+      }
+      if (typeof loadPGNLibrary === "function") {
+        await loadPGNLibrary();
+      }
     }
   );
 
