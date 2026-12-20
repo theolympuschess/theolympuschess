@@ -127119,7 +127119,90 @@ document.querySelectorAll(".nav-btn").forEach(btn => {
 
 let piecePracticeInitialized = false;
 
+// ============================================================
+// ⚡ ADMIN / CLASSROOM DATA — ON-DEMAND INITIALIZATION
+// Keeps heavy admin datasets out of initial app startup.
+// Data and rendered DOM remain in memory after first load.
+// Explicit save/edit/delete refresh calls still work as before.
+// ============================================================
+const olympusAdminLazyState = window.__olympusAdminLazyState ||
+  (window.__olympusAdminLazyState = {
+    loaded: Object.create(null),
+    pending: Object.create(null)
+  });
+
+function olympusEnsureLazyDataset(key, loader) {
+  if (olympusAdminLazyState.loaded[key]) return Promise.resolve();
+  if (olympusAdminLazyState.pending[key]) return olympusAdminLazyState.pending[key];
+
+  const task = Promise.resolve()
+    .then(loader)
+    .then(result => {
+      olympusAdminLazyState.loaded[key] = true;
+      return result;
+    })
+    .catch(error => {
+      console.error(`Lazy ${key} load failed:`, error);
+      // Keep the dataset retryable on the next visit if the loader rejects.
+      throw error;
+    })
+    .finally(() => {
+      delete olympusAdminLazyState.pending[key];
+    });
+
+  olympusAdminLazyState.pending[key] = task;
+  return task;
+}
+
+// Initialize only the colour controls belonging to the board being opened.
+// Each existing initializer already has its own duplicate-initialization guard.
+function olympusInitBoardColorsForTab(tab) {
+  // Resolve only the initializer for the requested board. Do not eagerly
+  // evaluate every function reference while the app is switching tabs.
+  // typeof checks also make optional board modules safe when unavailable.
+  try {
+    switch (tab) {
+      case "board":
+        if (typeof initBoardColorSystem === "function") initBoardColorSystem();
+        else if (typeof window.initBoardColorSystem === "function") window.initBoardColorSystem();
+        break;
+      case "study":
+        if (typeof initStudyBoardColorSystem === "function") initStudyBoardColorSystem();
+        else if (typeof window.initStudyBoardColorSystem === "function") window.initStudyBoardColorSystem();
+        break;
+      case "computer":
+        if (typeof initVsBoardColorSystem === "function") initVsBoardColorSystem();
+        else if (typeof window.initVsBoardColorSystem === "function") window.initVsBoardColorSystem();
+        break;
+      case "livematch":
+      case "dice-multiplayer":
+        if (typeof initMpBoardColorSystem === "function") initMpBoardColorSystem();
+        else if (typeof window.initMpBoardColorSystem === "function") window.initMpBoardColorSystem();
+        break;
+      case "editor":
+        if (typeof initEditorBoardColorSystem === "function") initEditorBoardColorSystem();
+        else if (typeof window.initEditorBoardColorSystem === "function") window.initEditorBoardColorSystem();
+        break;
+      case "livePuzzle":
+        if (typeof initLivePuzzleBoardColors === "function") initLivePuzzleBoardColors();
+        else if (typeof window.initLivePuzzleBoardColors === "function") window.initLivePuzzleBoardColors();
+        break;
+      case "puzzletrainer":
+        if (typeof initTrainerBoardColorSystem === "function") initTrainerBoardColorSystem();
+        else if (typeof window.initTrainerBoardColorSystem === "function") window.initTrainerBoardColorSystem();
+        break;
+    }
+  } catch (error) {
+    // A board-specific colour-control issue must not abort app startup
+    // or prevent the selected tab from opening.
+    console.error(`Board colour initialization failed for tab "${tab}":`, error);
+  }
+}
+
 function switchTab(tab) {
+  // Restore saved colours only for the board being opened.
+  olympusInitBoardColorsForTab(tab);
+
   // hide all sections
   document.querySelectorAll(".section").forEach(sec => {
     sec.classList.remove("active");
@@ -127233,16 +127316,44 @@ if (tab === "classSchedule") {
   loadAdminClassSchedule();
 
 }
-  // Assignment cards and Bulk PGN metadata are loaded only when Assignments opens.
-  // Both requests start without blocking the tab switch and use their own caches.
+  // Assignment cards, student selectors and Bulk PGN metadata are loaded
+  // only when the Assignments tab is first opened. The datasets are retained
+  // in memory; explicit refreshes after mutations continue to work unchanged.
   if (tab === "assignments") {
     ensureAssignmentsLoadedOnDemand().catch(error => {
       console.error("Lazy assignment-list load failed:", error);
     });
 
+    if (currentProfile?.role === "admin") {
+      olympusEnsureLazyDataset("assignmentStudentsSelect", loadStudentsForAssignment)
+        .catch(() => {});
+      olympusEnsureLazyDataset("assignmentStudentsChecklist", loadStudentsForAssignment2)
+        .catch(() => {});
+    } else if (currentProfile?.role === "student") {
+      olympusEnsureLazyDataset("studentProgress", loadStudentProgress)
+        .catch(() => {});
+    }
+
     if (typeof loadPGNLibrary === "function") {
       loadPGNLibrary().catch(() => {});
     }
+  }
+
+  // Admin console student table: load only when Admin Console is opened.
+  if (tab === "students" && currentProfile?.role === "admin") {
+    olympusEnsureLazyDataset("adminStudents", loadStudents).catch(() => {});
+  }
+
+  // Check Assignments: fetch the first attempts page only on first visit.
+  // Badge count and its realtime subscription remain active from startup.
+  if (tab === "attempts" && currentProfile?.role === "admin") {
+    olympusEnsureLazyDataset("adminAttempts", () => loadAttempts()).catch(() => {});
+  }
+
+  // Live Classroom student selector: defer its student list until the
+  // classroom is actually opened. Live-session status/access checks stay active.
+  if (tab === "livePuzzle" && currentProfile?.role === "admin") {
+    olympusEnsureLazyDataset("liveClassStudents", loadStudentsForLiveClass).catch(() => {});
   }
   if (tab === "livePuzzle" && typeof window.loadLibraryDropdown === "function") {
     if (!window.__olympusClassroomLibraryLoaded) window.loadLibraryDropdown();
@@ -132249,11 +132360,8 @@ if (profile.role === "student") {
     // 📢 Initialize app announcement as early as possible
 await initStudentAppBroadcast();
 
-    // 📅 Initialize personal attendance data
-    // This runs before the main loading gate is released.
-    await LPStudentAttendance.init();
-
-    await loadStudentProgress();
+    // Personal attendance data is initialized when the student opens
+    // My Attendance. Assignment history is loaded when Assignments opens.
     await initArtworkSystem();
     startStudentGradeRealtime();
     await startStudentAccountStatusRealtime();
@@ -132315,12 +132423,11 @@ if (currentProfile.role !== "admin") {
 
 
 
-         await loadStudents();
-await loadStudentsForAssignment();
-await loadStudentsForAssignment2();
-await loadAttempts();
-updateAttemptsTabBadge();
-startAttemptsBadgeRealtime();
+         // Heavy admin datasets are loaded by their owning tabs on demand.
+         // Keep the lightweight Check Assignments badge and realtime listener
+         // active from startup so new submissions still notify immediately.
+         updateAttemptsTabBadge();
+         startAttemptsBadgeRealtime();
         } else {
           document.getElementById('adminTab').style.display = 'none';
           document.getElementById('assignmentStatusTab').style.display = 'none';
@@ -132346,9 +132453,7 @@ if (profile.role !== 'admin') {
 
        setupEventListeners();
        dmBindEvents();
-       // 🎨 Initialize ALL board color systems immediately.
-// This runs even if the user has never opened a particular board/tab.
-await initAllBoardColorSystems();
+       // Board colour systems now initialize individually when their board tab opens.
 
 // Assignment cards are intentionally deferred until the Assignments tab opens.
 // The student navbar badge + realtime subscription below remain active at startup.
@@ -132364,7 +132469,7 @@ if (currentProfile?.role === 'student') {
         
 
 
-        initChessboard();
+        // Main analysis board is created by switchTab("board") when first opened.
          // 📰 OPEN GLOBAL CHESS NEWS ON APP START
        // 🎲 RANDOM COMMUNITY TAB ON APP START
 const startupTabs = [
@@ -132386,14 +132491,15 @@ switchTab(randomStartupTab);
         updateLiveClassStatus();
         wireLiveClassButtons();
        
-        loadStudentsForLiveClass();
+        // Live Classroom student selector is loaded on first classroom visit.
         checkStudentLiveAccess();
 
 
         showCreateFormIfAdmin();
 
 
-        startLiveBtn.addEventListener('click', async () => {
+        const startLiveButton = document.getElementById('startLiveBtn');
+        if (startLiveButton) startLiveButton.addEventListener('click', async () => {
   if (currentProfile.role !== 'admin') return;
 
   // Check if already running
@@ -132444,7 +132550,8 @@ switchTab(randomStartupTab);
   updateLiveClassStatus();
 });
 
-endLiveBtn.addEventListener('click', async () => {
+const endLiveButton = document.getElementById('endLiveBtn');
+if (endLiveButton) endLiveButton.addEventListener('click', async () => {
   if (currentProfile.role !== 'admin') return;
 
   const { error } = await supabase
@@ -132972,9 +133079,19 @@ if (
   tab === 'assignmentStatus' &&
   currentProfile?.role === 'admin'
 ) {
-  setTimeout(() => {
-    loadAssignmentStatus();
-  }, 0);
+  olympusEnsureLazyDataset("assignmentStatus", () =>
+    new Promise((resolve, reject) => {
+      setTimeout(async () => {
+        try {
+          await loadAssignmentStatus();
+          resolve();
+        } catch (error) {
+          console.error("Lazy Assignment Status load failed:", error);
+          reject(error);
+        }
+      }, 0);
+    })
+  ).catch(() => {});
 }
 if (tab === 'king-of-the-hill') {
  
@@ -146476,8 +146593,10 @@ function startStudentGradeRealtime() {
             payload.new
           );
 
-          // Refresh student progress immediately
-          await loadStudentProgress();
+          // Refresh history only after the student has opened Assignments.
+          if (olympusAdminLazyState.loaded.studentProgress || olympusAdminLazyState.pending.studentProgress) {
+            await loadStudentProgress();
+          }
 
           await updateStudentAssignmentStatusSummary();
 
@@ -167314,10 +167433,13 @@ function startStudentAssignmentsBadgeRealtime() {
 
 
           // ----------------------------------------------------
-          // Remove deleted assignment from Progress / History.
+          // Remove deleted assignment from Progress / History only if
+          // the student has opened Assignments in this session.
           // ----------------------------------------------------
 
-          await loadStudentProgress();
+          if (olympusAdminLazyState.loaded.studentProgress || olympusAdminLazyState.pending.studentProgress) {
+            await loadStudentProgress();
+          }
 
 
           // ----------------------------------------------------
@@ -167440,14 +167562,18 @@ function startAttemptsBadgeRealtime() {
           // Refresh Check HW cards
           // ----------------------------------------------------
 
-          await loadAttempts();
+          if (olympusAdminLazyState.loaded.adminAttempts || olympusAdminLazyState.pending.adminAttempts) {
+            await loadAttempts();
+          }
 
 
           // ----------------------------------------------------
-          // Refresh Assignment Status
+          // Refresh Assignment Status only after the admin has opened it.
           // ----------------------------------------------------
 
-          await loadAssignmentStatus();
+          if (olympusAdminLazyState.loaded.assignmentStatus || olympusAdminLazyState.pending.assignmentStatus) {
+            await loadAssignmentStatus();
+          }
 
         }
       )
@@ -167492,14 +167618,18 @@ function startAttemptsBadgeRealtime() {
           // Refresh Check HW cards
           // ----------------------------------------------------
 
-          await loadAttempts();
+          if (olympusAdminLazyState.loaded.adminAttempts || olympusAdminLazyState.pending.adminAttempts) {
+            await loadAttempts();
+          }
 
 
           // ----------------------------------------------------
-          // Refresh Assignment Status
+          // Refresh Assignment Status only after the admin has opened it.
           // ----------------------------------------------------
 
-          await loadAssignmentStatus();
+          if (olympusAdminLazyState.loaded.assignmentStatus || olympusAdminLazyState.pending.assignmentStatus) {
+            await loadAssignmentStatus();
+          }
 
         }
       )
@@ -167554,14 +167684,18 @@ function startAttemptsBadgeRealtime() {
           // Refresh Check HW cards
           // ----------------------------------------------------
 
-          await loadAttempts();
+          if (olympusAdminLazyState.loaded.adminAttempts || olympusAdminLazyState.pending.adminAttempts) {
+            await loadAttempts();
+          }
 
 
           // ----------------------------------------------------
-          // Refresh Assignment Status
+          // Refresh Assignment Status only after the admin has opened it.
           // ----------------------------------------------------
 
-          await loadAssignmentStatus();
+          if (olympusAdminLazyState.loaded.assignmentStatus || olympusAdminLazyState.pending.assignmentStatus) {
+            await loadAssignmentStatus();
+          }
 
         }
       )
