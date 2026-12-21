@@ -303882,6 +303882,17 @@ function pgnText() {
     return "…";
   }
 
+  function hasUsableEvaluation(row) {
+    if (!row || typeof row !== "object") return false;
+    if (typeof row.mate === "number" && Number.isFinite(row.mate)) return true;
+    if (typeof row.cp === "number" && Number.isFinite(row.cp)) return true;
+    if (typeof row.eval === "string") {
+      const text = row.eval.trim();
+      return /^#\s*-?\d+$/i.test(text) || /^[+-]?\d+(?:\.\d+)?$/.test(text);
+    }
+    return false;
+  }
+
   function updateRail(railId, trackId, whiteId, valueId, show, row, flipped, label) {
     const rail = $(railId), track = $(trackId), white = $(whiteId), value = $(valueId);
     if (!rail || !track || !white || !value) return false;
@@ -303889,13 +303900,31 @@ function pgnText() {
     rail.hidden = !isVisible;
     rail.style.display = isVisible ? "block" : "none";
     rail.setAttribute("aria-hidden", isVisible ? "false" : "true");
-    if (!isVisible) return false;
+    if (!isVisible) {
+      // A disabled/hidden gauge starts clean when it is shown again.
+      track.style.setProperty("--oly-white-share", "50%");
+      value.textContent = "…";
+      value.classList.remove("on-white", "at-bottom");
+      return false;
+    }
 
-    const share = row ? rowToWhiteShare(row) : 50;
-    track.style.setProperty("--oly-white-share", share.toFixed(2) + "%");
+    // A move changes the board FEN before Stockfish has produced PV1 for the
+    // new position. During that short gap, the snapshot intentionally has no
+    // row. Keep the last displayed score/share instead of snapping to 50%.
+    // The next real PV1 result replaces it and the existing CSS transition
+    // smoothly animates only the genuine evaluation change.
+    const hasFreshEvaluation = hasUsableEvaluation(row);
+    let share = Number.parseFloat(track.style.getPropertyValue("--oly-white-share"));
+    if (!Number.isFinite(share)) share = 50;
+
+    if (hasFreshEvaluation) {
+      share = rowToWhiteShare(row);
+      track.style.setProperty("--oly-white-share", share.toFixed(2) + "%");
+      value.textContent = visibleScore(row);
+    }
+
     track.classList.toggle("is-flipped", !!flipped);
-    const score = visibleScore(row);
-    value.textContent = score;
+    const score = value.textContent || "…";
     const whiteLeads = share >= 50;
     // Keep the score label inside the leading side, just like common chess gauges.
     // Its text remains upright and follows the board orientation.
