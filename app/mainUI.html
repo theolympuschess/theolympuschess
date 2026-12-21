@@ -152739,40 +152739,183 @@ const copyBtn = document.createElement("button");
 copyBtn.textContent = "Copy";
 copyBtn.className = "copy-pgn-btn copy-btn";
 
-copyBtn.onclick = (e) => {
+copyBtn.onclick = async (e) => {
   e.stopPropagation();
 
-  if (!studyState.chapterTrees[idx]) {
+  // Copy the complete chapter as a portable PGN: every stored PGN header
+  // (including FIDE, broadcast and user-defined metadata) plus the current
+  // Study tree movetext. This changes only the clipboard payload; chapter
+  // state, persistence, board position and the other chapter actions remain
+  // untouched.
+  const chapter = studyState.chapters[idx] || ch;
+  const sourcePgn = String(chapter && chapter.pgn || "")
+    .replace(/^\uFEFF/, "");
+  const tree = studyState.chapterTrees && studyState.chapterTrees[idx]
+    ? studyState.chapterTrees[idx]
+    : null;
+
+  const headerPattern = /^[ \t]*\[([A-Za-z][A-Za-z0-9_]*)\s+"((?:[^"\\]|\\.)*)"\][ \t]*$/gm;
+  const sourceHeaders = [];
+  let headerMatch;
+  while ((headerMatch = headerPattern.exec(sourcePgn)) !== null) {
+    sourceHeaders.push({
+      tag: headerMatch[1],
+      value: headerMatch[2].replace(/\\"/g, '"').replace(/\\\\/g, "\\"),
+      raw: headerMatch[0].trim()
+    });
+  }
+
+  const getHeader = (tag) => {
+    const found = sourceHeaders.find(
+      item => item.tag.toLowerCase() === String(tag).toLowerCase()
+    );
+    return found ? found.value : "";
+  };
+  const hasHeader = (tag) => sourceHeaders.some(
+    item => item.tag.toLowerCase() === String(tag).toLowerCase()
+  );
+  const makeHeader = (tag, value) => {
+    const clean = String(value == null ? "" : value)
+      .replace(/\\/g, "\\\\")
+      .replace(/"/g, '\\"')
+      .replace(/[\r\n]/g, " ")
+      .trim();
+    return clean ? `[${tag} "${clean}"]` : "";
+  };
+
+  // Keep a source movetext fallback for chapters whose tree has not yet
+  // been materialised (for example, a non-selected chapter in a large Study).
+  const sourceMovetext = sourcePgn
+    .replace(/\r\n?/g, "\n")
+    .replace(/^\s*\[[A-Za-z][A-Za-z0-9_]*\s+"(?:[^"\\]|\\.)*"\]\s*$/gm, "")
+    .trim();
+
+  let moves = "";
+  if (tree && typeof buildPGNFromTree === "function") {
+    try { moves = String(buildPGNFromTree(tree) || "").trim(); }
+    catch (error) { console.warn("Study chapter tree export failed; using stored PGN movetext.", error); }
+  }
+  if (!moves) moves = sourceMovetext;
+
+  if (!moves) {
     alert("No moves to copy.");
     return;
   }
 
-  const tree = studyState.chapterTrees[idx];
+  // Use the stored Result header (or its original terminal marker) rather
+  // than always replacing completed games with an asterisk.
+  const validResults = ["1-0", "0-1", "1/2-1/2", "*"];
+  let resultToken = getHeader("Result").trim();
+  if (!validResults.includes(resultToken)) {
+    const terminalResult = sourceMovetext.match(/(?:^|\s)(1-0|0-1|1\/2-1\/2|\*)\s*$/);
+    resultToken = terminalResult ? terminalResult[1] : "*";
+  }
+  moves = moves.replace(/\s*(?:1-0|0-1|1\/2-1\/2|\*)\s*$/, "").trim();
 
-  const moves = buildPGNFromTree(tree);
-
-  let fenHeader = "";
-
-  if (tree.fen && tree.fen !== new Chess().fen()) {
-    fenHeader =
-`[FEN "${tree.fen}"]
-[SetUp "1"]
-
-`;
+  const outputHeaders = [];
+  const eventHeader = sourceHeaders.find(item => item.tag.toLowerCase() === "event");
+  const originalEvent = getHeader("OriginalEvent");
+  if (eventHeader) {
+    outputHeaders.push(eventHeader.raw);
+  } else {
+    outputHeaders.push(makeHeader(
+      "Event",
+      originalEvent || `Study: ${currentStudyTitle || "Untitled"}`
+    ));
   }
 
-  const fullPGN =
-`[Event "Study: ${currentStudyTitle || "Untitled"}"]
-[ChapterName "${ch.title}"]
-[Source "Olympus Study"]
-[Variant "From Position"]
-${fenHeader}
+  // Always export the latest visible chapter title, not a stale old tag.
+  outputHeaders.push(makeHeader("ChapterName", chapter.title || `Chapter ${idx + 1}`));
 
-${moves} *`;
+  // Retain every other source header verbatim, including less-common/custom
+  // tags. FEN/SetUp are rebuilt from the current tree when it is available.
+  const treeHasPosition = !!(tree && typeof tree.fen === "string" && tree.fen);
+  sourceHeaders.forEach(item => {
+    const key = item.tag.toLowerCase();
+    if (
+      key === "event" || key === "chaptername" || key === "result" ||
+      key === "fen" || key === "setup"
+    ) return;
+    outputHeaders.push(item.raw);
+  });
 
-  navigator.clipboard.writeText(fullPGN);
+  // Keep the PGN Result header and terminal movetext marker consistent.
+  outputHeaders.push(makeHeader("Result", resultToken));
 
-  console.log("📋 Copied chapter PGN with annotations");
+  if (!hasHeader("Source")) {
+    outputHeaders.push(makeHeader("Source", getHeader("OriginalSource") || "Olympus Study"));
+  }
+  if (!hasHeader("Variant")) {
+    outputHeaders.push(makeHeader("Variant", "From Position"));
+  }
+
+  let startingFen = treeHasPosition ? tree.fen : getHeader("FEN");
+  if (startingFen) {
+    try {
+      const standardFen = new Chess().fen();
+      const fenCheck = new Chess();
+      if (fenCheck.load(startingFen) && startingFen !== standardFen) {
+        outputHeaders.push(makeHeader("FEN", startingFen));
+        outputHeaders.push(makeHeader("SetUp", "1"));
+      } else if (!treeHasPosition) {
+        // When no tree is available, preserve any original structural tags
+        // exactly as supplied rather than silently dropping them.
+        sourceHeaders.filter(item => ["fen", "setup"].includes(item.tag.toLowerCase()))
+          .forEach(item => outputHeaders.push(item.raw));
+      }
+    } catch (_) {
+      if (!treeHasPosition) {
+        sourceHeaders.filter(item => ["fen", "setup"].includes(item.tag.toLowerCase()))
+          .forEach(item => outputHeaders.push(item.raw));
+      }
+    }
+  } else if (!treeHasPosition) {
+    sourceHeaders.filter(item => ["fen", "setup"].includes(item.tag.toLowerCase()))
+      .forEach(item => outputHeaders.push(item.raw));
+  }
+
+  const fullPGN = outputHeaders.filter(Boolean).join("\n") +
+    "\n\n" + moves + (moves ? " " : "") + resultToken;
+
+  // Clipboard API first, with the existing browser-compatible copy fallback.
+  let copied = false;
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(fullPGN);
+      copied = true;
+    }
+  } catch (clipboardError) {
+    console.warn("Study chapter clipboard API unavailable; trying fallback.", clipboardError);
+  }
+
+  if (!copied) {
+    let temporaryInput = null;
+    try {
+      temporaryInput = document.createElement("textarea");
+      temporaryInput.value = fullPGN;
+      temporaryInput.setAttribute("readonly", "");
+      temporaryInput.style.position = "fixed";
+      temporaryInput.style.left = "-9999px";
+      temporaryInput.style.top = "0";
+      document.body.appendChild(temporaryInput);
+      temporaryInput.focus();
+      temporaryInput.select();
+      copied = !!document.execCommand("copy");
+    } catch (fallbackError) {
+      console.error("Study chapter clipboard fallback failed.", fallbackError);
+    } finally {
+      if (temporaryInput && temporaryInput.parentNode) {
+        temporaryInput.parentNode.removeChild(temporaryInput);
+      }
+    }
+  }
+
+  if (!copied) {
+    alert("Could not copy this chapter. Please allow clipboard access and try again.");
+    return;
+  }
+
+  console.log("📋 Copied complete chapter PGN with all metadata and current moves");
 };
 
 // 🗑 DELETE
