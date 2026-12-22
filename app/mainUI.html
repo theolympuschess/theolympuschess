@@ -156291,6 +156291,140 @@ let studyPieceFilterMode = "all";
       target;
   }
 
+  const ANNOTATION_PORTAL_CONFIG = {
+    studyBoard: "studyBoardWrapper",
+    lpBoard: "lpBoardWrapper"
+  };
+
+  function getAnnotationPortal(boardEl, create = false) {
+    if (!boardEl || !ANNOTATION_PORTAL_CONFIG[boardEl.id]) return null;
+    const wrapper = document.getElementById(ANNOTATION_PORTAL_CONFIG[boardEl.id]);
+    if (!wrapper) return null;
+
+    let portal = wrapper.querySelector(
+      '.olympus-board-annotation-overlay[data-board-id="' + boardEl.id + '"]'
+    );
+    if (portal || !create) return portal;
+
+    if (getComputedStyle(wrapper).position === "static") {
+      wrapper.style.position = "relative";
+    }
+
+    portal = document.createElement("div");
+    portal.className = "olympus-board-annotation-overlay";
+    portal.dataset.boardId = boardEl.id;
+    portal.setAttribute("aria-hidden", "true");
+    portal.style.cssText = `
+      position:absolute;
+      display:block;
+      overflow:visible;
+      pointer-events:none;
+      z-index:2147483647;
+      margin:0;
+      padding:0;
+      border:0;
+    `;
+    wrapper.appendChild(portal);
+
+    const update = () => {
+      if (!portal.isConnected || !boardEl.isConnected || !wrapper.isConnected) return;
+      const grid = boardEl.querySelector(".board-b72b1") || boardEl;
+      const gridRect = grid.getBoundingClientRect();
+      const wrapRect = wrapper.getBoundingClientRect();
+      if (!(gridRect.width > 0 && gridRect.height > 0 && wrapRect.width > 0)) return;
+
+      const scaleX = wrapRect.width / Math.max(1, wrapper.offsetWidth || wrapRect.width);
+      const scaleY = wrapRect.height / Math.max(1, wrapper.offsetHeight || wrapRect.height);
+      portal.style.left = ((gridRect.left - wrapRect.left) / scaleX) + "px";
+      portal.style.top = ((gridRect.top - wrapRect.top) / scaleY) + "px";
+      portal.style.width = (gridRect.width / scaleX) + "px";
+      portal.style.height = (gridRect.height / scaleY) + "px";
+
+      Array.from(portal.children).forEach(squareLayer => {
+        const squareEl = squareLayer.__olympusSquareElement;
+        if (!squareEl || !squareEl.isConnected) {
+          squareLayer.remove();
+          return;
+        }
+        const squareRect = squareEl.getBoundingClientRect();
+        squareLayer.style.left = ((squareRect.left - gridRect.left) / scaleX) + "px";
+        squareLayer.style.top = ((squareRect.top - gridRect.top) / scaleY) + "px";
+        squareLayer.style.width = (squareRect.width / scaleX) + "px";
+        squareLayer.style.height = (squareRect.height / scaleY) + "px";
+      });
+    };
+
+    portal.__olympusUpdate = update;
+    portal.__olympusResizeObserver = typeof ResizeObserver === "function"
+      ? new ResizeObserver(update)
+      : null;
+    if (portal.__olympusResizeObserver) {
+      portal.__olympusResizeObserver.observe(wrapper);
+      const grid = boardEl.querySelector(".board-b72b1") || boardEl;
+      portal.__olympusResizeObserver.observe(grid);
+    }
+    portal.__olympusOnFlip = update;
+    portal.__olympusOnResize = update;
+    if (boardEl.id === "studyBoard") {
+      document.addEventListener("studyBoardFlipped", update);
+    } else {
+      document.addEventListener("lpBoardFlipped", update);
+    }
+    window.addEventListener("resize", update, { passive: true });
+    update();
+    return portal;
+  }
+
+  function createAnnotationSquareParent(squareEl) {
+    if (!squareEl) return null;
+    const boardEl = squareEl.closest(BOARD_SCOPE_SELECTOR);
+    if (!boardEl || !ANNOTATION_PORTAL_CONFIG[boardEl.id]) return squareEl;
+
+    const portal = getAnnotationPortal(boardEl, true);
+    if (!portal) return squareEl;
+
+    // Only one annotation is displayed for each of these boards at a time.
+    // Reuse the square layer so navigation cannot accumulate empty wrappers.
+    let squareLayer = portal.querySelector(":scope > .olympus-board-annotation-square");
+    if (!squareLayer) {
+      squareLayer = document.createElement("div");
+      squareLayer.className = "olympus-board-annotation-square";
+      squareLayer.style.cssText = `
+        position:absolute;
+        display:block;
+        overflow:visible;
+        pointer-events:none;
+        z-index:1;
+        margin:0;
+        padding:0;
+        border:0;
+      `;
+      portal.appendChild(squareLayer);
+    } else {
+      squareLayer.replaceChildren();
+    }
+    squareLayer.__olympusSquareElement = squareEl;
+    if (typeof portal.__olympusUpdate === "function") portal.__olympusUpdate();
+    return squareLayer;
+  }
+
+  function removeAnnotationPortal(boardEl) {
+    if (!boardEl || !ANNOTATION_PORTAL_CONFIG[boardEl.id]) return;
+    const wrapper = document.getElementById(ANNOTATION_PORTAL_CONFIG[boardEl.id]);
+    const portal = wrapper && wrapper.querySelector(
+      '.olympus-board-annotation-overlay[data-board-id="' + boardEl.id + '"]'
+    );
+    if (!portal) return;
+    if (portal.__olympusResizeObserver) portal.__olympusResizeObserver.disconnect();
+    if (boardEl.id === "studyBoard") {
+      document.removeEventListener("studyBoardFlipped", portal.__olympusOnFlip);
+    } else {
+      document.removeEventListener("lpBoardFlipped", portal.__olympusOnFlip);
+    }
+    window.removeEventListener("resize", portal.__olympusOnResize);
+    portal.remove();
+  }
+
   function cancelActiveRun(scopeTarget = null) {
     const scope = resolveRevealScope(scopeTarget);
 
@@ -156299,10 +156433,25 @@ let studyPieceFilterMode = "all";
       for (const [runScope, run] of Array.from(activeRuns.entries())) {
         activeRuns.delete(runScope);
         run.cancel();
+        removeAnnotationPortal(runScope);
       }
       document
         .querySelectorAll(".olympus-anno-reveal")
         .forEach(el => el.remove());
+      document
+        .querySelectorAll(".olympus-board-annotation-overlay")
+        .forEach(portal => {
+          const boardEl = document.getElementById(portal.dataset.boardId || "");
+          if (boardEl) {
+            removeAnnotationPortal(boardEl);
+          } else {
+            if (portal.__olympusResizeObserver) portal.__olympusResizeObserver.disconnect();
+            document.removeEventListener("studyBoardFlipped", portal.__olympusOnFlip);
+            document.removeEventListener("lpBoardFlipped", portal.__olympusOnFlip);
+            window.removeEventListener("resize", portal.__olympusOnResize);
+            portal.remove();
+          }
+        });
       return;
     }
 
@@ -156312,7 +156461,11 @@ let studyPieceFilterMode = "all";
       run.cancel();
     }
 
-    // Remove only reveal layers belonging to the requested board.
+    // Portal visuals live above the engine SVG, outside the board's internal
+    // stacking context. Remove the portal together with its reveal/marker DOM.
+    removeAnnotationPortal(scope);
+
+    // Backwards-compatible cleanup for any older in-board reveal nodes.
     scope
       .querySelectorAll?.(".olympus-anno-reveal")
       .forEach(el => el.remove());
@@ -156340,7 +156493,11 @@ let studyPieceFilterMode = "all";
     const revealScope = resolveRevealScope(squareEl);
     cancelActiveRun(revealScope);
 
-    squareEl.style.position = "relative";
+    // Render Study / Live Classroom annotation visuals in a dedicated
+    // wrapper-level portal. This is a sibling above the engine SVG, so the
+    // bubble cannot be trapped underneath an engine-arrow stacking context.
+    const annotationParent = createAnnotationSquareParent(squareEl) || squareEl;
+    if (annotationParent === squareEl) squareEl.style.position = "relative";
 
     // -------------------------------------------------
     // REDUCED MOTION: just show the final marker
@@ -156351,7 +156508,7 @@ let studyPieceFilterMode = "all";
       window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
     if (reduceMotion) {
-      if (!finalMarker.isConnected) squareEl.appendChild(finalMarker);
+      if (!finalMarker.isConnected) annotationParent.appendChild(finalMarker);
       return;
     }
 
@@ -156428,11 +156585,11 @@ let studyPieceFilterMode = "all";
     reveal.appendChild(tint);
     reveal.appendChild(symbol);
     reveal.appendChild(pill);
-    squareEl.appendChild(reveal);
+    annotationParent.appendChild(reveal);
 
     // Final corner marker starts hidden, appears at the end
     const weAppendedMarker = !finalMarker.isConnected;
-    if (weAppendedMarker) squareEl.appendChild(finalMarker);
+    if (weAppendedMarker) annotationParent.appendChild(finalMarker);
     finalMarker.style.opacity = "0";
 
     // -------------------------------------------------
@@ -156634,7 +156791,7 @@ window.OlympusAnnotationFade = (function () {
     if (markerGeneration && currentGeneration !== markerGeneration) return;
 
     const newerMarkerExists = Array.from(
-      document.querySelectorAll("#lpBoard .lp-live-anno-marker")
+      document.querySelectorAll("#lpBoardWrapper .lp-live-anno-marker")
     ).some(el => el !== marker && el.dataset.targetId === targetId);
     if (newerMarkerExists) return;
 
@@ -156716,7 +156873,8 @@ window.OlympusAnnotationFade = (function () {
 
   function rescheduleVisible(mode) {
     const boardId = mode === "study" ? "studyBoard" : "lpBoard";
-    const root = document.getElementById(boardId);
+    const wrapperId = mode === "study" ? "studyBoardWrapper" : "lpBoardWrapper";
+    const root = document.getElementById(wrapperId) || document.getElementById(boardId);
     if (!root) return;
     root.querySelectorAll(markerSelector(mode)).forEach(marker => schedule(mode, marker, 0));
   }
@@ -259966,7 +260124,9 @@ function lpClearAdminLiveAnnotationFromBoardClick(boardEl) {
     window.OlympusAnnotationFade.isEnabled("live")
   ) return;
 
-  const visibleMarker = boardEl.querySelector(
+  const annotationVisualRoot =
+    document.getElementById("lpBoardWrapper") || boardEl;
+  const visibleMarker = annotationVisualRoot.querySelector(
     ".lp-live-anno-marker[data-target-id], .olympus-anno-reveal[data-target-id]"
   );
 
@@ -259976,7 +260136,7 @@ function lpClearAdminLiveAnnotationFromBoardClick(boardEl) {
     currentTarget?.targetId ||
     null;
 
-  const hasVisibleAnnotation = !!boardEl.querySelector(
+  const hasVisibleAnnotation = !!annotationVisualRoot.querySelector(
     ".lp-live-anno-marker, .olympus-anno-reveal"
   );
 
@@ -316578,6 +316738,47 @@ if (savedEnabled === null) {
     height: min(420px, calc(100vh - 150px));
     max-height: min(420px, calc(100vh - 150px));
   }
+}
+</style>
+
+
+
+<style id="olympus-board-annotation-top-layer-fix">
+/*
+ * STUDY + LIVE CLASSROOM ONLY
+ * Keep engine arrows above the pieces, but let move-annotation bubbles
+ * paint above those SVG siblings. The Live Classroom board previously
+ * formed its own z-index:1 stacking context, trapping the bubble beneath
+ * the threat SVG regardless of the bubble's local z-index.
+ */
+#studyBoard,
+#lpBoard {
+  z-index: auto !important;
+}
+
+#studyBoard .study-move-marker,
+#studyBoard .olympus-anno-reveal,
+#lpBoard .lp-live-anno-marker,
+#lpBoard .olympus-anno-reveal {
+  position: absolute !important;
+  z-index: 2147483647 !important;
+  pointer-events: none !important;
+}
+/* The actual visible Study / Classroom annotation bubble is portalled into
+   this wrapper-level layer, above the threat and engine-arrow SVG siblings. */
+#studyBoardWrapper > .olympus-board-annotation-overlay,
+#lpBoardWrapper > .olympus-board-annotation-overlay {
+  position: absolute !important;
+  z-index: 2147483647 !important;
+  overflow: visible !important;
+  pointer-events: none !important;
+}
+#studyBoardWrapper > .olympus-board-annotation-overlay .study-move-marker,
+#studyBoardWrapper > .olympus-board-annotation-overlay .olympus-anno-reveal,
+#lpBoardWrapper > .olympus-board-annotation-overlay .lp-live-anno-marker,
+#lpBoardWrapper > .olympus-board-annotation-overlay .olympus-anno-reveal {
+  position: absolute !important;
+  pointer-events: none !important;
 }
 </style>
 
