@@ -43926,6 +43926,30 @@ body.admin-view #lpDrawHelpWrapper {
 }
 </style>
 
+
+<style id="olympus-study-variation-popup-classification-colors">
+/* Study-only variation popup: every classified choice uses its own NAG color,
+   matching the selected-move fill used by the Study notation panel. */
+#studyVariationPopup .study-variation-choice.study-variation-classified {
+  background: var(--study-variation-highlight-color) !important;
+  color: #ffffff !important;
+  box-shadow: inset 0 0 0 1px rgba(255,255,255,0.22),
+              0 1px 5px rgba(0,0,0,0.18) !important;
+}
+
+#studyVariationPopup .study-variation-choice.study-variation-classified > span {
+  color: #ffffff !important;
+  -webkit-text-fill-color: #ffffff !important;
+  text-shadow: 0 1px 2px rgba(0,0,0,0.48) !important;
+}
+
+#studyVariationPopup .study-variation-choice.study-variation-classified .study-anno-badge {
+  color: #ffffff !important;
+  -webkit-text-fill-color: #ffffff !important;
+  text-shadow: 0 1px 2px rgba(0,0,0,0.48) !important;
+  filter: none !important;
+}
+</style>
 </head>
 <body>
 
@@ -154235,40 +154259,44 @@ const side = isWhiteToMove ? "." : "...";
 
   title.textContent = `Choose Variation (Move ${moveNumber}${side})`;
 
-  // 🔥 Render buttons
-children.forEach((child) => {
+  // Cache each annotation class once. The popup opens only when the user
+  // chooses among existing branches, so this lookup never runs in engine search.
+  const variationColorCache = popup.__olyStudyVariationNagColorCache instanceof Map
+    ? popup.__olyStudyVariationNagColorCache
+    : (popup.__olyStudyVariationNagColorCache = new Map());
 
-  const btn = document.createElement("button");
+  function getVariationChoiceHighlightColor(annotationData) {
+    if (!annotationData || !annotationData.class) return "";
 
-  // Keep SAN and its annotation separate so the NAG uses the same
-  // semantic colour class as the Study notation panel.
-  const sanLabel = document.createElement("span");
-  sanLabel.textContent = child.move.san;
-  btn.appendChild(sanLabel);
+    const annotationClass = String(annotationData.class).trim();
+    const label = String(annotationData.label || annotationClass).toLowerCase();
 
-  if (child.annotation) {
-    const anno = studyAnnotations[child.annotation];
-    if (anno) {
-      const nagBadge = document.createElement("span");
-      nagBadge.className = "study-anno-badge" + (anno.class ? " " + anno.class : "");
-      nagBadge.textContent = anno.symbol;
-      nagBadge.setAttribute("aria-label", anno.label || "Move annotation");
-      nagBadge.style.marginLeft = "3px";
-      nagBadge.style.fontWeight = "900";
-      nagBadge.style.lineHeight = "1";
-      btn.appendChild(nagBadge);
+    // Match the exact contrast-safe selected-move fills used in Study notation.
+    if (label.includes("brilliant")) return "#006f7a";
+    if (label.includes("inaccuracy")) return "#995000";
+    if (label.includes("interesting")) return "#806000";
+
+    if (variationColorCache.has(annotationClass)) {
+      return variationColorCache.get(annotationClass);
     }
-  }
 
-  btn.style.display = "inline-flex";
-  btn.style.alignItems = "center";
-  btn.style.justifyContent = "center";
-  btn.style.gap = "3px";
-  btn.style.margin = "6px";
-  btn.style.padding = "6px 12px";
-  btn.style.cursor = "pointer";
-  btn.style.borderRadius = "6px";
-  btn.style.border = "none";
+    // Read the existing annotation CSS color; do not introduce a new palette.
+    const probe = document.createElement("span");
+    probe.className = "study-anno-badge " + annotationClass;
+    probe.setAttribute("aria-hidden", "true");
+    probe.style.cssText =
+      "position:fixed;left:-10000px;top:-10000px;visibility:hidden;pointer-events:none;";
+    document.body.appendChild(probe);
+
+    let resolvedColor = "";
+    try {
+      resolvedColor = getComputedStyle(probe).color || "";
+    } catch (e) {}
+    probe.remove();
+
+    if (resolvedColor) variationColorCache.set(annotationClass, resolvedColor);
+    return resolvedColor;
+  }
 
   // 🔥 TRUE MAINLINE DETECTION
   const parent = studyCurrentNode;
@@ -154277,23 +154305,76 @@ children.forEach((child) => {
       ? parent.children[0]
       : null;
 
-  if (child === trueMainline) {
-    btn.style.background = "#ffd54a";
-    btn.style.color = "#000";
-    btn.style.fontWeight = "bold";
-    btn.title = "Mainline move";
-  } else {
-    btn.style.background = "#2f355c";
-    btn.style.color = "#fff";
-  }
+  // 🔥 Render buttons. Each classified child receives its own NAG highlight.
+  children.forEach((child) => {
+    const btn = document.createElement("button");
+    const annotationData = child.annotation
+      ? studyAnnotations[child.annotation]
+      : null;
 
-  btn.onclick = () => {
-    popup.classList.add("hidden");
-    goToStudyTreeNode(child);
-  };
+    // Keep SAN and its annotation separate so both can receive the readable
+    // white-on-classification treatment while preserving their semantic NAG class.
+    const sanLabel = document.createElement("span");
+    sanLabel.textContent = child.move.san;
+    btn.appendChild(sanLabel);
 
-  options.appendChild(btn);
-});
+    if (annotationData) {
+      const nagBadge = document.createElement("span");
+      nagBadge.className = "study-anno-badge" +
+        (annotationData.class ? " " + annotationData.class : "");
+      nagBadge.textContent = annotationData.symbol;
+      nagBadge.setAttribute("aria-label", annotationData.label || "Move annotation");
+      nagBadge.style.marginLeft = "3px";
+      nagBadge.style.fontWeight = "900";
+      nagBadge.style.lineHeight = "1";
+      btn.appendChild(nagBadge);
+    }
+
+    btn.style.display = "inline-flex";
+    btn.style.alignItems = "center";
+    btn.style.justifyContent = "center";
+    btn.style.gap = "3px";
+    btn.style.margin = "6px";
+    btn.style.padding = "6px 12px";
+    btn.style.cursor = "pointer";
+    btn.style.borderRadius = "6px";
+    btn.style.border = "none";
+
+    const isMainline = child === trueMainline;
+    const choiceHighlightColor = getVariationChoiceHighlightColor(annotationData);
+
+    if (choiceHighlightColor) {
+      // Every move with a NAG uses its own classification color, regardless
+      // of whether it is the mainline or an alternative branch.
+      btn.classList.add("study-variation-choice", "study-variation-classified");
+      if (isMainline) btn.classList.add("study-variation-classified-mainline");
+      btn.style.setProperty(
+        "--study-variation-highlight-color",
+        choiceHighlightColor
+      );
+      btn.style.color = "#fff";
+      btn.style.fontWeight = "bold";
+      btn.title = (annotationData.label || "Classified move") +
+        (isMainline ? " · Mainline move" : " · Variation move");
+    } else if (isMainline) {
+      // Preserve the existing yellow mainline highlight when it has no NAG.
+      btn.style.background = "#ffd54a";
+      btn.style.color = "#000";
+      btn.style.fontWeight = "bold";
+      btn.title = "Mainline move";
+    } else {
+      // Preserve the existing dark style for unclassified alternatives.
+      btn.style.background = "#2f355c";
+      btn.style.color = "#fff";
+    }
+
+    btn.onclick = () => {
+      popup.classList.add("hidden");
+      goToStudyTreeNode(child);
+    };
+
+    options.appendChild(btn);
+  });
 
   popup.classList.remove("hidden");
   studyVariationPopupOpen = true;
