@@ -43885,6 +43885,47 @@ body.admin-view #lpDrawHelpWrapper {
 }
 </style>
 
+
+<style id="olympus-study-notation-classification-colors">
+/* Study-only notation polish: use each move's existing annotation color.
+   A classified current move uses that same color as its selection background. */
+#study-section #studyNotation .ln-mv.ln-current.ln-classified-current {
+  background: var(--ln-classification-color) !important;
+  color: #ffffff !important;
+  box-shadow: inset 0 0 0 1px rgba(255,255,255,0.22),
+              0 1px 5px rgba(0,0,0,0.18) !important;
+}
+
+#study-section #studyNotation .ln-mv.ln-current.ln-classified-current .ln-san,
+#study-section #studyNotation .ln-mv.ln-current.ln-classified-current .ln-num,
+#study-section #studyNotation .ln-mv.ln-current.ln-classified-current .study-anno-badge,
+#study-section #studyNotation .ln-mv.ln-current.ln-classified-current .ln-eval {
+  color: #ffffff !important;
+  -webkit-text-fill-color: #ffffff !important;
+  text-shadow: none !important;
+  filter: none !important;
+}
+
+/* Extra contrast is limited to selected Brilliant and Inaccuracy moves. */
+#study-section #studyNotation .ln-mv.ln-current.ln-classified-current.ln-classification-contrast .ln-san,
+#study-section #studyNotation .ln-mv.ln-current.ln-classified-current.ln-classification-contrast .ln-num,
+#study-section #studyNotation .ln-mv.ln-current.ln-classified-current.ln-classification-contrast .study-anno-badge,
+#study-section #studyNotation .ln-mv.ln-current.ln-classified-current.ln-classification-contrast .ln-eval {
+  color: #ffffff !important;
+  -webkit-text-fill-color: #ffffff !important;
+  text-shadow: 0 1px 2px rgba(0,0,0,0.48) !important;
+  font-weight: 800 !important;
+}
+
+
+/* Give unselected Blunder notation the same subtle classification glow as the other moves.
+   Selected classified moves keep their existing white high-contrast treatment. */
+#study-section #studyNotation .ln-mv:not(.ln-current) .ln-san.anno-blunder,
+#study-section #studyNotation .ln-mv:not(.ln-current) .study-anno-badge.anno-blunder {
+  text-shadow: 0 0 3px #ff1744;
+}
+</style>
+
 </head>
 <body>
 
@@ -155831,6 +155872,35 @@ function renderStudyNotationTree() {
   root.className = "ln-root";
   container.appendChild(root);
 
+  // Reuse the existing annotation CSS colors for selected-move highlights.
+  // The cache lives on the notation container, so each annotation class is
+  // measured at most once for this Study panel and never during engine search.
+  const annotationColorCache =
+    container.__olyStudyAnnotationColorCache instanceof Map
+      ? container.__olyStudyAnnotationColorCache
+      : (container.__olyStudyAnnotationColorCache = new Map());
+
+  function getStudyAnnotationColor(annotationClass) {
+    if (!annotationClass) return "";
+    if (annotationColorCache.has(annotationClass)) {
+      return annotationColorCache.get(annotationClass);
+    }
+
+    const probe = document.createElement("span");
+    probe.className = annotationClass;
+    probe.setAttribute("aria-hidden", "true");
+    probe.style.cssText =
+      "position:fixed;left:-10000px;top:-10000px;visibility:hidden;pointer-events:none;";
+    document.body.appendChild(probe);
+
+    let color = "";
+    try { color = getComputedStyle(probe).color || ""; } catch (e) {}
+    probe.remove();
+
+    if (color) annotationColorCache.set(annotationClass, color);
+    return color;
+  }
+
   function makeBadge(node) {
     if (!node.annotation) return null;
     const anno =
@@ -155889,6 +155959,18 @@ function renderStudyNotationTree() {
     const san = document.createElement("span");
     san.className = "ln-san";
     san.textContent = figurine(move.san);
+
+    // Every Study move source (manual, imported PGN, auto-engine review and
+    // live broadcast) reaches this renderer through node.annotation. Reuse
+    // that existing annotation class so the SAN text matches its badge color.
+    const annotationData =
+      node.annotation && typeof studyAnnotations !== "undefined"
+        ? studyAnnotations[node.annotation]
+        : null;
+    if (annotationData && annotationData.class) {
+      san.classList.add(annotationData.class);
+    }
+
     el.appendChild(san);
 
     const badge = makeBadge(node);
@@ -155917,7 +155999,45 @@ function renderStudyNotationTree() {
       el.appendChild(evalEl);
     }
 
-    if (node === studyCurrentNode) el.classList.add("ln-current");
+    if (node === studyCurrentNode) {
+      el.classList.add("ln-current");
+
+      // A classified current move takes its highlight from the exact existing
+      // annotation CSS color. Unclassified current moves keep the old yellow.
+      if (annotationData && annotationData.class) {
+        const classificationName = String(
+          annotationData.label || annotationData.class || ""
+        ).toLowerCase();
+        const isBrilliant = classificationName.includes("brilliant");
+        const isInaccuracy = classificationName.includes("inaccuracy");
+        const isInteresting = classificationName.includes("interesting");
+
+        let classificationColor =
+          getStudyAnnotationColor(annotationData.class);
+
+        // Keep the original notation colors. Darken only the selected-move
+        // fills for Brilliant, Inaccuracy and Interesting so white notation
+        // remains clearly readable on each classification background.
+        if (isBrilliant) {
+          classificationColor = "#006f7a";
+          el.classList.add("ln-classification-contrast");
+        } else if (isInaccuracy) {
+          classificationColor = "#995000";
+          el.classList.add("ln-classification-contrast");
+        } else if (isInteresting) {
+          classificationColor = "#806000";
+          el.classList.add("ln-classification-contrast");
+        }
+
+        if (classificationColor) {
+          el.classList.add("ln-classified-current");
+          el.style.setProperty(
+            "--ln-classification-color",
+            classificationColor
+          );
+        }
+      }
+    }
 
     el.addEventListener("click", () => {
       goToStudyTreeNode(node);
