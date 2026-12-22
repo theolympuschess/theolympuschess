@@ -54795,6 +54795,11 @@ title="Voice volume"
 
   <span></span>
 </div>
+    <div class="sf-set-row sf-chk" title="Show or hide the White and Black game-accuracy percentages. Accuracy calculation and cache reading continue while hidden.">
+      <label for="studyShowAccuracy">Show game accuracy</label>
+      <input id="studyShowAccuracy" type="checkbox" checked>
+      <span></span>
+    </div>
     <div class="sf-set-row sf-chk" title="Exact results for positions with 7 pieces or fewer (Lichess tablebase)">
       <label for="sfTablebase">Cloud endgame tablebase</label>
       <input id="sfTablebase" type="checkbox">
@@ -54844,6 +54849,22 @@ title="Voice volume"
         title="Auto generate comments"
         aria-label="Open Auto Comment Control"
       >✨</button>
+    </div>
+
+    <div class="sf-set-row sf-chk" title="Show compact green plus/minus controls beside moves that have side variations. This is a display-only setting.">
+      <label for="studyVariationHideEnabled">Enable variation hiding</label>
+      <input id="studyVariationHideEnabled" type="checkbox">
+      <span></span>
+    </div>
+    <div class="sf-set-row sf-chk" title="Draw only the top engine move (MultiPV line 1) on the Study board. This is a read-only display setting.">
+      <label for="studyBestMoveArrows">Show best move arrows</label>
+      <input id="studyBestMoveArrows" type="checkbox">
+      <span></span>
+    </div>
+    <div class="sf-set-row sf-chk" title="Draw all available MultiPV first moves on the Study board, including the best move (PV 1). This is a read-only display setting.">
+      <label for="studyVariationArrows">Show variation arrows</label>
+      <input id="studyVariationArrows" type="checkbox">
+      <span></span>
     </div>
     
   </div>
@@ -75812,7 +75833,18 @@ width: min(100%, clamp(260px, calc(100svh - 470px), 560px));
   background:#b58863;
   box-shadow:0 12px 30px rgba(0,0,0,.35);
 }
+.ln3-question-box {
+  padding: 8px 10px;
+}
 
+.ln3-choice {
+  min-height: 36px;
+  padding: 6px 8px;
+}
+
+#ln3-feedback {
+  padding: 7px 9px;
+}
 #ln3-board{position:absolute;inset:0;display:grid;grid-template-columns:repeat(8,1fr);grid-template-rows:repeat(8,1fr);overflow:hidden;}
 .ln3-square{position:relative;min-width:0;min-height:0;}
 .ln3-light{background:#f0d9b5;}.ln3-dark{background:#b58863;}
@@ -126088,6 +126120,7 @@ document.getElementById("studyEngineToggle").onclick = () => {
     if (studyCloudAbort) { try { studyCloudAbort.abort(); } catch (e) {} studyCloudAbort = null; }
     studyEngine.postMessage("stop");
     document.getElementById("studyPVLines").innerHTML = "";
+    studyRenderEngineArrows({});
     document.getElementById("studyEval").textContent = "--";
     document.getElementById("studyDepth").textContent = "--";
     studyCloudToken++; studyCloud = null; setStudySrcBadge("");
@@ -151782,17 +151815,31 @@ window.olympusStudyBroadcastBridge = {
     document.head.appendChild(st);
   }
 
+  function cardBottomRow(side, create) {
+    const card = document.querySelector('#olympusStudyPlayerHeaders .osp-player[data-osp-side="' + side + '"]');
+    const info = card && card.querySelector(".osp-player-info");
+    if (!info) return null;
+    let row = info.querySelector(":scope > .obg-card-bottom");
+    if (!row && create) {
+      row = document.createElement("div");
+      row.className = "obg-card-bottom";
+      info.appendChild(row);
+    }
+    return row;
+  }
+
   function cardClock(side, create) {
     const card = document.querySelector('#olympusStudyPlayerHeaders .osp-player[data-osp-side="' + side + '"]');
     const info = card && card.querySelector(".osp-player-info");
     if (!info) return null;
-    let el = info.querySelector(":scope > .obg-clock");
+    const row = cardBottomRow(side, create);
+    let el = (row && row.querySelector(":scope > .obg-clock")) || info.querySelector(":scope > .obg-clock");
     if (!el && create) {
       el = document.createElement("div");
       el.className = "obg-clock";
       el.setAttribute("aria-label", side + " clock");
-      info.appendChild(el);
     }
+    if (el && row && el.parentNode !== row) row.appendChild(el);
     return el;
   }
 
@@ -155651,6 +155698,65 @@ async function refreshStudyOpeningName() {
 // 📘 STUDY NOTATION TREE (LICHESS STYLE)
 // ============================================
 
+// Collapse state is stored in a WeakMap, not on PGN nodes. That keeps saved
+// chapter trees and PGN serialization byte-for-byte independent of this UI.
+function olympusStudyVariationStateStore() {
+  if (!(window.__olyStudyVariationCollapseState instanceof WeakMap)) {
+    window.__olyStudyVariationCollapseState = new WeakMap();
+  }
+  return window.__olyStudyVariationCollapseState;
+}
+function olympusStudyIsVariationCollapsed(node) {
+  return !!(node && olympusStudyVariationStateStore().get(node) === true);
+}
+function olympusStudySetVariationCollapsed(node, collapsed) {
+  if (node && typeof node === "object") olympusStudyVariationStateStore().set(node, !!collapsed);
+}
+
+// These helpers only track whether the existing branches should be displayed.
+// They do not change move order, FEN, parent/child links, or chess state.
+function olympusStudyWalkMoveTree(callback) {
+  const root = typeof studyMoveTreeRoot !== "undefined" ? studyMoveTreeRoot : null;
+  if (!root) return 0;
+  const stack = [root];
+  const seen = new Set();
+  let count = 0;
+  while (stack.length) {
+    const node = stack.pop();
+    if (!node || seen.has(node)) continue;
+    seen.add(node);
+    count++;
+    callback(node);
+    if (Array.isArray(node.children)) {
+      for (let i = node.children.length - 1; i >= 0; i--) stack.push(node.children[i]);
+    }
+  }
+  return count;
+}
+
+function olympusSetStudyVariationsCollapsed(collapsed) {
+  let branches = 0;
+  olympusStudyWalkMoveTree((node) => {
+    if (Array.isArray(node.children) && node.children.length > 1) {
+      olympusStudySetVariationCollapsed(node, collapsed);
+      branches++;
+    }
+  });
+  return branches;
+}
+
+function olympusStudyVariationTreeStatus() {
+  let total = 0, expanded = 0, collapsed = 0;
+  olympusStudyWalkMoveTree((node) => {
+    if (Array.isArray(node.children) && node.children.length > 1) {
+      total++;
+      if (olympusStudyIsVariationCollapsed(node)) collapsed++;
+      else expanded++;
+    }
+  });
+  return { total, expanded, collapsed };
+}
+
 function renderStudyNotationTree() {
 
   const container = document.getElementById("studyNotation");
@@ -155750,6 +155856,34 @@ function renderStudyNotationTree() {
       num.className = "ln-num";
       num.textContent = moveNumber + (move.color === "w" ? "." : "...");
       el.appendChild(num);
+    }
+
+    // A move gets a tiny collapse pill only when it is the main continuation
+    // of a position that has one or more sibling variations. The pill is
+    // display-only and appears only when the Study drawer option is enabled.
+    const branchParent = node && node.parent;
+    const hasSideVariations = !!(
+      branchParent &&
+      Array.isArray(branchParent.children) &&
+      branchParent.children[0] === node &&
+      branchParent.children.length > 1
+    );
+    if (window.__olympusStudyVariationHidingEnabled === true && hasSideVariations) {
+      const collapsed = olympusStudyIsVariationCollapsed(branchParent);
+      const branchToggle = document.createElement("button");
+      branchToggle.type = "button";
+      branchToggle.className = "ln-var-toggle";
+      branchToggle.textContent = collapsed ? "+" : "−";
+      branchToggle.title = collapsed ? "Expand this variation branch" : "Collapse this variation branch";
+      branchToggle.setAttribute("aria-label", branchToggle.title);
+      branchToggle.setAttribute("aria-expanded", collapsed ? "false" : "true");
+      branchToggle.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        olympusStudySetVariationCollapsed(branchParent, !collapsed);
+        renderStudyNotationTree();
+      });
+      el.appendChild(branchToggle);
     }
 
     const san = document.createElement("span");
@@ -155855,7 +155989,10 @@ function renderStudyNotationTree() {
           ? par.children.slice(1)
           : [];
 
-      if (alternatives.length) {
+      const hideNestedAlternatives =
+        window.__olympusStudyVariationHidingEnabled === true &&
+        par && olympusStudyIsVariationCollapsed(par);
+      if (alternatives.length && !hideNestedAlternatives) {
         alternatives.forEach((alt) => {
           box.appendChild(renderVariation(alt, par, num, depth + 1));
         });
@@ -155935,14 +156072,20 @@ function renderStudyNotationTree() {
         root.appendChild(review);
       }
 
-      // Variations directly under the move
+      // Side variations directly under this position. Collapsing only hides
+      // their rendered blocks; the underlying tree and all moves remain intact.
       const alternatives = node.children.slice(1);
-      alternatives.forEach((alt) => {
-        root.appendChild(renderVariation(alt, node, num, 1));
-      });
+      const variationsCollapsed =
+        window.__olympusStudyVariationHidingEnabled === true &&
+        olympusStudyIsVariationCollapsed(node);
+      if (alternatives.length && !variationsCollapsed) {
+        alternatives.forEach((alt) => {
+          root.appendChild(renderVariation(alt, node, num, 1));
+        });
+      }
 
-      // A comment / variation interrupts the row (Lichess behaviour)
-      if (child.comment || child.autoReviewComment || alternatives.length) {
+      // A visible comment / variation interrupts the row (Lichess behaviour).
+      if (child.comment || child.autoReviewComment || (alternatives.length && !variationsCollapsed)) {
         rowOpen = false;
       }
 
@@ -157049,6 +157192,7 @@ if (trainerSide === "black") {
           if (studyEngine) studyEngine.postMessage("stop");
 
           document.getElementById("studyPVLines").innerHTML = "";
+          studyRenderEngineArrows({});
           document.getElementById("studyEval").textContent = "--";
           document.getElementById("studyDepth").textContent = "--";
     studyCloudToken++; studyCloud = null; setStudySrcBadge("");
@@ -159536,13 +159680,17 @@ function olympusRenderThreatOverlay(key, wrapperId, boardId, boardInstance, fall
     wrapper.appendChild(svg);
     ref = olympusThreatOverlayRefs[key] = { svg, wrapperId, boardId };
   }
+
   const svg = ref.svg;
-  const width = rect.width, height = rect.height;
+  const width = rect.width;
+  const height = rect.height;
   svg.style.left = (rect.left - wrapRect.left) + "px";
   svg.style.top = (rect.top - wrapRect.top) + "px";
   svg.style.width = width + "px";
   svg.style.height = height + "px";
+  svg.style.display = "block";
   svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  svg.setAttribute("preserveAspectRatio", "none");
   svg.replaceChildren();
 
   let flipped = !!fallbackFlipped;
@@ -159552,62 +159700,104 @@ function olympusRenderThreatOverlay(key, wrapperId, boardId, boardInstance, fall
     }
   } catch (e) {}
 
-  const ns = "http://www.w3.org/2000/svg";
-  const defs = document.createElementNS(ns, "defs");
-  svg.appendChild(defs);
   const squareCenter = (square) => {
     if (!/^[a-h][1-8]$/.test(square || "")) return null;
     let file = square.charCodeAt(0) - 97;
     let rank = 8 - parseInt(square[1], 10);
     if (flipped) { file = 7 - file; rank = 7 - rank; }
-    const sizeX = width / 8, sizeY = height / 8;
-    return { x: (file + .5) * sizeX, y: (rank + .5) * sizeY };
+    const sizeX = width / 8;
+    const sizeY = height / 8;
+    return { x: (file + 0.5) * sizeX, y: (rank + 0.5) * sizeY };
   };
 
-  for (let i = 1; i <= lineCount; i++) {
+  // Use the same single-path arrow geometry as the corrected Study best-move
+  // arrows. A single filled polygon keeps the shaft and arrowhead perfectly
+  // aligned; no SVG marker is involved, so the tip cannot drift off the shaft.
+  const ns = "http://www.w3.org/2000/svg";
+  const fragment = document.createDocumentFragment();
+  const seen = new Set();
+  const topSquare = Math.min(width / 8, height / 8);
+  const total = Math.max(1, Math.min(10, Number(lineCount) || 1));
+
+  for (let i = 1; i <= total; i++) {
     const row = rows[String(i)];
     if (!row || !row.uci) continue;
-    const first = row.uci.trim().split(/\s+/)[0];
+    const first = String(row.uci).trim().split(/\s+/)[0];
     if (!/^[a-h][1-8][a-h][1-8][qrbn]?$/i.test(first || "")) continue;
-    const from = squareCenter(first.slice(0, 2));
-    const to = squareCenter(first.slice(2, 4));
+
+    const fromSquare = first.slice(0, 2);
+    const toSquare = first.slice(2, 4);
+    const signature = fromSquare + toSquare;
+    if (seen.has(signature)) continue;
+    seen.add(signature);
+
+    const from = squareCenter(fromSquare);
+    const to = squareCenter(toSquare);
     if (!from || !to) continue;
 
-    const isTop = i === 1;
-    const opacity = isTop ? .84 : (i === 2 ? .58 : .42);
-    const strokeWidth = Math.max(4, Math.min(14, (width / 8) * (isTop ? .13 : (i === 2 ? .085 : .068))));
-    const head = isTop ? 22 : (i === 2 ? 17 : 14);
-    const markerId = `oly-${key}-threat-arrow-${i}`;
-    const marker = document.createElementNS(ns, "marker");
-    marker.setAttribute("id", markerId);
-    marker.setAttribute("markerWidth", String(head));
-    marker.setAttribute("markerHeight", String(head));
-    marker.setAttribute("viewBox", "0 0 16 16");
-    marker.setAttribute("refX", "14");
-    marker.setAttribute("refY", "8");
-    marker.setAttribute("orient", "auto");
-    marker.setAttribute("markerUnits", "userSpaceOnUse");
-    const tip = document.createElementNS(ns, "path");
-    tip.setAttribute("d", "M0 0 L16 8 L0 16 L4 8 Z");
-    tip.setAttribute("fill", "#ff3b3b");
-    marker.appendChild(tip);
-    defs.appendChild(marker);
+    const dx = to.x - from.x;
+    const dy = to.y - from.y;
+    const length = Math.hypot(dx, dy);
+    if (!(length > 1)) continue;
+    const ux = dx / length;
+    const uy = dy / length;
+    const px = -uy;
+    const py = ux;
 
-    const line = document.createElementNS(ns, "line");
-    line.setAttribute("x1", from.x);
-    line.setAttribute("y1", from.y);
-    line.setAttribute("x2", to.x);
-    line.setAttribute("y2", to.y);
-    line.setAttribute("stroke", "#ff3b3b");
-    line.setAttribute("stroke-width", String(strokeWidth));
-    line.setAttribute("stroke-linecap", "round");
-    line.setAttribute("stroke-opacity", String(opacity));
-    line.setAttribute("marker-end", `url(#${markerId})`);
-    line.setAttribute("data-threat-line", String(i));
-    svg.appendChild(line);
+    const rank = Math.max(1, Math.min(10, i));
+    const opacity = rank === 1 ? 0.80 : Math.max(0.20, 0.51 - (rank - 2) * 0.045);
+    const shaftWidth = Math.max(
+      2.8,
+      topSquare * (rank === 1 ? 0.105 : rank === 2 ? 0.078 : 0.060 - Math.min(5, rank - 3) * 0.004)
+    );
+
+    // Keep the tail clear of the moving piece and the arrow tip just short of
+    // the destination square, matching the green best-move arrow proportions.
+    const tailInset = Math.min(topSquare * 0.18, length * 0.16);
+    const tipInset = Math.min(topSquare * 0.11, length * 0.10);
+    const tail = { x: from.x + ux * tailInset, y: from.y + uy * tailInset };
+    const tip = { x: to.x - ux * tipInset, y: to.y - uy * tipInset };
+    const usableLength = Math.hypot(tip.x - tail.x, tip.y - tail.y);
+    if (!(usableLength > 2)) continue;
+
+    const headLength = Math.min(
+      topSquare * (rank === 1 ? 0.30 : rank === 2 ? 0.27 : 0.235 - Math.min(5, rank - 3) * 0.008),
+      usableLength * 0.42
+    );
+    const base = { x: tip.x - ux * headLength, y: tip.y - uy * headLength };
+    const shaftHalf = shaftWidth * 0.5;
+    const headHalf = Math.max(
+      shaftWidth * 1.7,
+      topSquare * (rank === 1 ? 0.17 : rank === 2 ? 0.15 : 0.13 - Math.min(5, rank - 3) * 0.006)
+    );
+
+    const points = [
+      [tail.x + px * shaftHalf, tail.y + py * shaftHalf],
+      [base.x + px * shaftHalf, base.y + py * shaftHalf],
+      [base.x + px * headHalf, base.y + py * headHalf],
+      [tip.x, tip.y],
+      [base.x - px * headHalf, base.y - py * headHalf],
+      [base.x - px * shaftHalf, base.y - py * shaftHalf],
+      [tail.x - px * shaftHalf, tail.y - py * shaftHalf]
+    ];
+
+    const arrow = document.createElementNS(ns, "path");
+    arrow.setAttribute("d", "M " + points.map((p) => p[0].toFixed(2) + " " + p[1].toFixed(2)).join(" L ") + " Z");
+    arrow.setAttribute("fill", "#ff3b3b");
+    arrow.setAttribute("fill-opacity", String(opacity));
+    arrow.setAttribute("stroke", "none");
+    arrow.setAttribute("shape-rendering", "geometricPrecision");
+    arrow.setAttribute("data-threat-line", String(rank));
+    arrow.setAttribute("aria-hidden", "true");
+    fragment.appendChild(arrow);
   }
-}
 
+  if (!fragment.childNodes.length) {
+    olympusClearThreatOverlay(key);
+    return;
+  }
+  svg.replaceChildren(fragment);
+}
 function olympusInstallThreatReadonly(wrapperId, boardId, isActive) {
   const wrapper = document.getElementById(wrapperId);
   if (!wrapper || olympusThreatReadonlyRefs[wrapperId]) return;
@@ -159633,7 +159823,7 @@ const studyMaxThreads = studyCanThread
 let studyThreadedOK = studyCanThread;     // flips to false if the threaded worker fails to start
 let studyEngineThreaded = false;
 let studyAppliedOpts = {};
-const studyCfg = { lines: 5, timeSec: 30, threads: studyMaxThreads, hashMb: 128, tablebase: true, cache: true, wiki: false, openingEco: false, showEvalBar: false };
+const studyCfg = { lines: 5, timeSec: 30, threads: studyMaxThreads, hashMb: 128, tablebase: true, cache: true, wiki: false, openingEco: false, showEvalBar: false, variationHiding: false, showBestMoveArrows: false, showVariationArrows: false };
 let studyThreatMode = false;
 let studyThreatFen = null;
 let studyThreatBaseFen = null;
@@ -159651,7 +159841,14 @@ try {
   if (typeof saved.wiki === "boolean") studyCfg.wiki = saved.wiki;
   if (typeof saved.openingEco === "boolean") studyCfg.openingEco = saved.openingEco;
   if (typeof saved.showEvalBar === "boolean") studyCfg.showEvalBar = saved.showEvalBar;
+  if (typeof saved.variationHiding === "boolean") studyCfg.variationHiding = saved.variationHiding;
+  if (typeof saved.showBestMoveArrows === "boolean") studyCfg.showBestMoveArrows = saved.showBestMoveArrows;
+  if (typeof saved.showVariationArrows === "boolean") studyCfg.showVariationArrows = saved.showVariationArrows;
 } catch (e) {}
+window.__olympusStudyVariationHidingEnabled = !!studyCfg.variationHiding;
+if (window.__olympusStudyVariationHidingEnabled && typeof renderStudyNotationTree === "function" && studyMoveTreeRoot) {
+  try { renderStudyNotationTree(); } catch (e) {}
+}
 function studySaveCfg() { try { localStorage.setItem("studySfSettings", JSON.stringify(studyCfg)); } catch (e) {} }
 
 // Full strength + analysis mode; only sends options that changed.
@@ -160006,6 +160203,7 @@ function analyzeStudyPosition() {
   // ☁️ Hybrid: fire the Lichess cloud-eval request immediately (parallel to local search)
   studyLastDepth = 0;
   studyPV = {};
+  studyRenderEngineArrows({});
   let studyIsOver = false;
   try { studyIsOver = studyChess.game_over(); } catch (e) {}
   // FIX: a known (session/cache) position answers instantly. Starting the lookup here ran its
@@ -161681,11 +161879,163 @@ function classifyStudy(before, after, beforeFen, afterFen, uci) {
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);
   else start();
 
+  // ---------------------------------------------------------------
+  // READ-ONLY GAME ACCURACY — reuses the engine's existing evaluations.
+  // No worker, cloud request, tablebase request, PGN mutation or DB write
+  // is started here. Missing saved evaluations are read from the same
+  // IndexedDB cache used by the Study notation / engine review.
+  // ---------------------------------------------------------------
+  const accuracyFetchQueue = [];
+  const accuracyQueuedKeys = new Set();
+  let accuracyFetchRunning = false;
+
+  function queueAccuracyCacheReads(nodes) {
+    if (!Array.isArray(nodes) || !nodes.length) return;
+    for (const node of nodes) {
+      if (!node || !node.fen) continue;
+      const key = fenKey(node.fen);
+      if (studyTried.has(key) || accuracyQueuedKeys.has(key)) continue;
+      accuracyQueuedKeys.add(key);
+      accuracyFetchQueue.push({ key, fen: node.fen });
+    }
+    if (accuracyFetchRunning || !accuracyFetchQueue.length) return;
+
+    accuracyFetchRunning = true;
+    (async () => {
+      try {
+        // At most eight read-only IndexedDB lookups at a time.
+        while (accuracyFetchQueue.length) {
+          const batch = accuracyFetchQueue.splice(0, 8);
+          await Promise.all(batch.map(async item => {
+            try { await fetchSavedStudy(item.fen); }
+            catch (_) {}
+            finally { accuracyQueuedKeys.delete(item.key); }
+          }));
+        }
+      } finally {
+        accuracyFetchRunning = false;
+      }
+    })().catch(() => { accuracyFetchRunning = false; });
+  }
+
+  function buildAccuracyLine(root, currentNode) {
+    if (!root) return [];
+    const line = [root];
+    const back = [];
+    let cursor = currentNode;
+    let attached = cursor === root;
+    let guard = 0;
+
+    while (cursor && cursor !== root && guard++ < 10000) {
+      back.push(cursor);
+      cursor = cursor.parent;
+    }
+    if (cursor === root) {
+      attached = true;
+      back.reverse().forEach(node => line.push(node));
+    }
+
+    // Continue the selected branch to its current mainline tip. This keeps
+    // the displayed accuracy tied to a navigated variation when one is open.
+    let tail = attached && currentNode ? currentNode : root;
+    const visited = new Set(line);
+    guard = 0;
+    while (tail && Array.isArray(tail.children) && tail.children.length && guard++ < 10000) {
+      const next = tail.children[0];
+      if (!next || visited.has(next)) break;
+      line.push(next);
+      visited.add(next);
+      tail = next;
+    }
+    return line;
+  }
+
+  function selectAccuracyPair(beforeSet, afterSet, beforeFen, afterFen) {
+    if (!beforeSet || !afterSet) return null;
+    // Preserve the Study review source precedence: exact tablebase, cloud,
+    // then local Stockfish. Never compare evaluations from different sources.
+    for (const src of ["tb", "cloud", "local"]) {
+      const before = beforeSet[src], after = afterSet[src];
+      if (!before || !after || !before.rows?.[0] || !after.rows?.[0]) continue;
+      if (src === "tb" && typeof sfxTbKey === "function") {
+        if ((before.fen && sfxTbKey(before.fen) !== sfxTbKey(beforeFen)) ||
+            (after.fen && sfxTbKey(after.fen) !== sfxTbKey(afterFen))) continue;
+      } else if (src !== "tb") {
+        if (before.depth < 12 || after.depth < 12) continue;
+        if (Math.abs(before.depth - after.depth) > 8) continue;
+      }
+      return { before, after, src };
+    }
+    return null;
+  }
+
+  function getGameAccuracySnapshot(root, currentNode) {
+    const line = buildAccuracyLine(root, currentNode);
+    queueAccuracyCacheReads(line);
+
+    const sides = {
+      white: { sum: 0, scoredMoves: 0, totalMoves: 0 },
+      black: { sum: 0, scoredMoves: 0, totalMoves: 0 }
+    };
+    let scoredMoves = 0;
+    let sourceCounts = { tb: 0, cloud: 0, local: 0 };
+
+    for (let i = 1; i < line.length; i++) {
+      const node = line[i];
+      const parent = node && node.parent;
+      if (!node || !parent || !parent.fen || !node.fen || !node.move) continue;
+
+      let side = node.move.color === "b" ? "black" : node.move.color === "w" ? "white" : null;
+      if (!side) side = String(parent.fen).split(/\s+/)[1] === "b" ? "black" : "white";
+      const sideData = sides[side];
+      sideData.totalMoves++;
+
+      const pair = selectAccuracyPair(
+        lookupStudy(parent.fen), lookupStudy(node.fen), parent.fen, node.fen
+      );
+      if (!pair) continue;
+
+      const before = pair.before.rows[0];
+      const after = pair.after.rows[0];
+      const hasScore = value => value && (isNum(value.cp) || isNum(value.mate));
+      if (!hasScore(before) || !hasScore(after)) continue;
+
+      const moverSign = side === "white" ? 1 : -1;
+      const beforeChance = studyWinChancesForScore(before, moverSign);
+      const afterChance = studyWinChancesForScore(after, moverSign);
+      const winChanceLoss = Math.max(0, beforeChance - afterChance);
+      const moveAccuracy = studyMoveAccuracy(winChanceLoss);
+      if (!Number.isFinite(moveAccuracy)) continue;
+
+      sideData.sum += moveAccuracy;
+      sideData.scoredMoves++;
+      scoredMoves++;
+      sourceCounts[pair.src] = (sourceCounts[pair.src] || 0) + 1;
+    }
+
+    const totalMoves = sides.white.totalMoves + sides.black.totalMoves;
+    const formatSide = value => ({
+      accuracy: value.scoredMoves ? value.sum / value.scoredMoves : null,
+      scoredMoves: value.scoredMoves,
+      totalMoves: value.totalMoves
+    });
+
+    return {
+      white: formatSide(sides.white),
+      black: formatSide(sides.black),
+      totalMoves,
+      scoredMoves,
+      missingMoves: Math.max(0, totalMoves - scoredMoves),
+      complete: totalMoves > 0 && scoredMoves === totalMoves,
+      sourceCounts
+    };
+  }
+
   return {
     cfg, fenKey, classify, remember, lookup, fetchSaved, recFromStore, pick,
     rememberStudy, lookupStudy, fetchSavedStudy, selectStudyPair, classifyStudy,
     getDisplayStudyEval, prefetchStudyTree,
-    studyMoveAccuracy,
+    studyMoveAccuracy, getGameAccuracySnapshot,
     onTick: (fn) => ticks.push(fn),
     _keys: () => seen.keys(),
     _fenOf: (k) => (seen.get(k) || {}).fen || null
@@ -162261,6 +162611,227 @@ function setStudyEvalBox(cp, mate) {
 const studySfOpen = {};          // which engine lines are expanded (by line number)
 let studySfExpWired = false;
 
+// Read-only arrows for the existing Study MultiPV snapshot. This renderer
+// never asks the engine for a search and never changes the board position.
+function studyEnsureEngineArrowLayer() {
+  const wrapper = document.getElementById("studyBoardWrapper");
+  const host = document.getElementById("studyBoard");
+  if (!wrapper || !host) return null;
+  wrapper.style.position = "relative";
+
+  let svg = window.__olyStudyEngineArrowSvg;
+  if (!svg || !svg.isConnected) {
+    svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("class", "olympus-study-engine-arrows");
+    svg.setAttribute("aria-hidden", "true");
+    svg.style.cssText = "position:absolute;pointer-events:none;overflow:visible;z-index:14;";
+    wrapper.appendChild(svg);
+    window.__olyStudyEngineArrowSvg = svg;
+  }
+
+  if (!window.__olyStudyEngineArrowFlipHook) {
+    window.__olyStudyEngineArrowFlipHook = true;
+    document.addEventListener("studyBoardFlipped", () => {
+      requestAnimationFrame(() => studyRenderEngineArrows());
+    });
+  }
+
+  if (!window.__olyStudyEngineArrowResizeObserver && typeof ResizeObserver !== "undefined") {
+    window.__olyStudyEngineArrowResizeObserver = new ResizeObserver(() => {
+      if (window.__olyStudyEngineArrowFramePending) return;
+      window.__olyStudyEngineArrowFramePending = true;
+      requestAnimationFrame(() => {
+        window.__olyStudyEngineArrowFramePending = false;
+        studyRenderEngineArrows();
+      });
+    });
+    window.__olyStudyEngineArrowResizeObserver.observe(wrapper);
+    const grid = host.querySelector(".board-b72b1");
+    if (grid) window.__olyStudyEngineArrowResizeObserver.observe(grid);
+  }
+  return { wrapper, host, svg };
+}
+
+function studyClearEngineArrows() {
+  const svg = window.__olyStudyEngineArrowSvg;
+  if (svg && svg.isConnected) {
+    svg.replaceChildren();
+    svg.style.display = "none";
+  }
+}
+
+function studyRenderEngineArrows(storeOverride, lineCountOverride) {
+  if (storeOverride) {
+    window.__olyStudyEngineArrowSnapshot = {
+      store: storeOverride,
+      count: Number(lineCountOverride || studyCfg.lines || 1)
+    };
+  }
+
+  // The controls are independent:
+  // - Best move arrows: PV 1 only.
+  // - Variation arrows: PV 1 plus all available alternative MultiPV first moves.
+  // When both are enabled, variation mode already includes PV 1, so it is drawn once.
+  const showBestMove = !!studyCfg.showBestMoveArrows;
+  const showVariations = !!studyCfg.showVariationArrows;
+  if (!studyEngineEnabled || studyThreatMode || (!showBestMove && !showVariations) || !studyEngineSearchFen || !studyChess) {
+    studyClearEngineArrows();
+    return;
+  }
+
+  // Reject stale PVs while a new position is waiting for its first engine data.
+  try {
+    if (typeof sfxKey === "function" && sfxKey(studyChess.fen()) !== sfxKey(studyEngineSearchFen)) {
+      studyClearEngineArrows();
+      return;
+    }
+  } catch (e) {
+    studyClearEngineArrows();
+    return;
+  }
+
+  const layer = studyEnsureEngineArrowLayer();
+  if (!layer) return;
+  const { wrapper, host, svg } = layer;
+  const grid = host.querySelector(".board-b72b1") || host;
+  const boardRect = grid.getBoundingClientRect();
+  const wrapperRect = wrapper.getBoundingClientRect();
+  if (!(boardRect.width > 0 && boardRect.height > 0 && wrapperRect.width > 0)) {
+    studyClearEngineArrows();
+    return;
+  }
+
+  const snapshot = window.__olyStudyEngineArrowSnapshot;
+  const store = snapshot && snapshot.store ? snapshot.store : {};
+  const count = Math.max(1, Math.min(10, Number(snapshot && snapshot.count) || Number(studyCfg.lines) || 1));
+  const selected = [];
+
+  if (showVariations) {
+    // Variation mode intentionally includes the best move (PV 1).
+    for (let i = 1; i <= count; i++) {
+      const row = store[String(i)];
+      if (row && row.uci) selected.push({ rank: i, uci: row.uci });
+    }
+  } else if (showBestMove) {
+    // Best-move-only mode is restricted to the first MultiPV line.
+    const best = store["1"];
+    if (best && best.uci) selected.push({ rank: 1, uci: best.uci });
+  }
+
+  if (!selected.length) {
+    studyClearEngineArrows();
+    return;
+  }
+
+  let flipped = false;
+  try { flipped = !!(studyBoard && studyBoard.orientation() === "black"); } catch (e) {}
+
+  const width = boardRect.width;
+  const height = boardRect.height;
+  const squareW = width / 8;
+  const squareH = height / 8;
+  const squareCenter = (square) => {
+    if (!/^[a-h][1-8]$/.test(square || "")) return null;
+    let file = square.charCodeAt(0) - 97;
+    let rank = 8 - parseInt(square[1], 10);
+    if (flipped) { file = 7 - file; rank = 7 - rank; }
+    return { x: (file + 0.5) * squareW, y: (rank + 0.5) * squareH };
+  };
+
+  const ns = "http://www.w3.org/2000/svg";
+  const fragment = document.createDocumentFragment();
+  const seen = new Set();
+  const topSquare = Math.min(squareW, squareH);
+
+  selected.forEach((entry) => {
+    const first = String(entry.uci || "").trim().split(/\s+/)[0];
+    if (!/^[a-h][1-8][a-h][1-8][qrbn]?$/i.test(first || "")) return;
+    const fromSquare = first.slice(0, 2);
+    const toSquare = first.slice(2, 4);
+    const signature = fromSquare + toSquare;
+    if (seen.has(signature)) return;
+    seen.add(signature);
+
+    const from = squareCenter(fromSquare);
+    const to = squareCenter(toSquare);
+    if (!from || !to) return;
+
+    const dx = to.x - from.x;
+    const dy = to.y - from.y;
+    const length = Math.hypot(dx, dy);
+    if (!(length > 1)) return;
+    const ux = dx / length;
+    const uy = dy / length;
+    const px = -uy;
+    const py = ux;
+
+    const rank = Math.max(1, Math.min(10, entry.rank));
+    const opacity = rank === 1 ? 0.80 : Math.max(0.20, 0.51 - (rank - 2) * 0.045);
+    const shaftWidth = Math.max(
+      2.8,
+      topSquare * (rank === 1 ? 0.105 : rank === 2 ? 0.078 : 0.060 - Math.min(5, rank - 3) * 0.004)
+    );
+
+    // Keep the tail clear of the moving piece and bring the arrow tip closer
+    // to the destination square. A larger triangular head gives a clear,
+    // conventional arrow point instead of a narrow, line-like tip.
+    const tailInset = Math.min(topSquare * 0.18, length * 0.16);
+    const tipInset = Math.min(topSquare * 0.11, length * 0.10);
+    const tail = { x: from.x + ux * tailInset, y: from.y + uy * tailInset };
+    const tip = { x: to.x - ux * tipInset, y: to.y - uy * tipInset };
+    const usableLength = Math.hypot(tip.x - tail.x, tip.y - tail.y);
+    if (!(usableLength > 2)) return;
+
+    const headLength = Math.min(
+      topSquare * (rank === 1 ? 0.30 : rank === 2 ? 0.27 : 0.235 - Math.min(5, rank - 3) * 0.008),
+      usableLength * 0.42
+    );
+    const base = { x: tip.x - ux * headLength, y: tip.y - uy * headLength };
+    const shaftHalf = shaftWidth * 0.5;
+    const headHalf = Math.max(
+      shaftWidth * 1.7,
+      topSquare * (rank === 1 ? 0.17 : rank === 2 ? 0.15 : 0.13 - Math.min(5, rank - 3) * 0.006)
+    );
+
+    // One filled path keeps the shaft and arrowhead aligned at every scale,
+    // board orientation, and move direction. The wide head has crisp shoulders
+    // and a single precise point aimed at the destination square.
+    const points = [
+      [tail.x + px * shaftHalf, tail.y + py * shaftHalf],
+      [base.x + px * shaftHalf, base.y + py * shaftHalf],
+      [base.x + px * headHalf, base.y + py * headHalf],
+      [tip.x, tip.y],
+      [base.x - px * headHalf, base.y - py * headHalf],
+      [base.x - px * shaftHalf, base.y - py * shaftHalf],
+      [tail.x - px * shaftHalf, tail.y - py * shaftHalf]
+    ];
+
+    const arrow = document.createElementNS(ns, "path");
+    arrow.setAttribute("d", "M " + points.map((p) => p[0].toFixed(2) + " " + p[1].toFixed(2)).join(" L ") + " Z");
+    arrow.setAttribute("fill", "#36d889");
+    arrow.setAttribute("fill-opacity", String(opacity));
+    arrow.setAttribute("stroke", "none");
+    arrow.setAttribute("shape-rendering", "geometricPrecision");
+    arrow.setAttribute("data-pv-rank", String(rank));
+    arrow.setAttribute("aria-hidden", "true");
+    fragment.appendChild(arrow);
+  });
+
+  if (!fragment.childNodes.length) {
+    studyClearEngineArrows();
+    return;
+  }
+
+  svg.style.display = "block";
+  svg.style.left = (boardRect.left - wrapperRect.left) + "px";
+  svg.style.top = (boardRect.top - wrapperRect.top) + "px";
+  svg.style.width = width + "px";
+  svg.style.height = height + "px";
+  svg.setAttribute("viewBox", "0 0 " + width + " " + height);
+  svg.setAttribute("preserveAspectRatio", "none");
+  svg.replaceChildren(fragment);
+}
+
 function renderStudyPVLines() {
   const pvBox = document.getElementById("studyPVLines");
   if (!pvBox) return;
@@ -162320,6 +162891,7 @@ function renderStudyPVLines() {
     }
     pvBox.appendChild(row);
   }
+  studyRenderEngineArrows(store, n);
 }
 
 function parseStudyCloud(fen, data, mpv) {
@@ -162424,7 +162996,7 @@ async function startStudyCloudEval(fen) {
 
   gear.onclick = () => {
     const open = drawer.style.display === "none";
-    drawer.style.display = open ? "block" : "none";
+    drawer.style.display = open ? "grid" : "none";
     gear.classList.toggle("active", open);
   };
   const threatBtn = $("studyThreatToggle");
@@ -162442,6 +163014,12 @@ async function startStudyCloudEval(fen) {
     const wikiChk = $("sfWiki");
     if (wikiChk) wikiChk.checked = !!studyCfg.wiki;
     if (openingEcoChk) openingEcoChk.checked = !!studyCfg.openingEco;
+    const variationHideChk = $("studyVariationHideEnabled");
+    const bestMoveArrowChk = $("studyBestMoveArrows");
+    const variationArrowChk = $("studyVariationArrows");
+    if (variationHideChk) variationHideChk.checked = !!studyCfg.variationHiding;
+    if (bestMoveArrowChk) bestMoveArrowChk.checked = !!studyCfg.showBestMoveArrows;
+    if (variationArrowChk) variationArrowChk.checked = !!studyCfg.showVariationArrows;
   }
   if (tbChk) tbChk.onchange = () => { studyCfg.tablebase = tbChk.checked; restart(); };
   if (cacheChk) cacheChk.onchange = () => { studyCfg.cache = cacheChk.checked; restart(); };
@@ -162452,6 +163030,28 @@ async function startStudyCloudEval(fen) {
     // The existing catalogue promise/cache makes the first opt-in the only load.
     refreshStudyOpeningName();
   };
+
+  const variationHideChk = $("studyVariationHideEnabled");
+  const bestMoveArrowChk = $("studyBestMoveArrows");
+  const variationArrowChk = $("studyVariationArrows");
+  if (variationHideChk) variationHideChk.onchange = () => {
+    studyCfg.variationHiding = !!variationHideChk.checked;
+    window.__olympusStudyVariationHidingEnabled = studyCfg.variationHiding;
+    if (!studyCfg.variationHiding) olympusSetStudyVariationsCollapsed(false);
+    studySaveCfg();
+    renderStudyNotationTree();
+  };
+  if (bestMoveArrowChk) bestMoveArrowChk.onchange = () => {
+    studyCfg.showBestMoveArrows = !!bestMoveArrowChk.checked;
+    studySaveCfg();
+    renderStudyPVLines();
+  };
+  if (variationArrowChk) variationArrowChk.onchange = () => {
+    studyCfg.showVariationArrows = !!variationArrowChk.checked;
+    studySaveCfg();
+    renderStudyPVLines();
+  };
+
   if (clearBtn) {
     const refreshTitle = () => sfxCacheCount().then((n) => { clearBtn.title = "Clear saved evaluations (" + n.toLocaleString() + " positions saved)"; });
     clearBtn.onclick = async () => { await sfxCacheClear(); refreshTitle(); restart(); };
@@ -270904,6 +271504,18 @@ function studyEvalBarSamePosition(a, b) {
   catch (e) { return String(a) === String(b); }
 }
 
+// Narrow read-only bridge for the Study player-card accuracy labels.
+// It exposes only game-level percentages derived from the existing PGN tree
+// and the Study engine's source-matched evaluation cache.
+window.olympusGetStudyAccuracySnapshot = function () {
+  try {
+    const result = OlyAutoAnno.getGameAccuracySnapshot(studyMoveTreeRoot, studyCurrentNode);
+    return Object.assign({ engineEnabled: !!studyEngineEnabled }, result);
+  } catch (error) {
+    return null;
+  }
+};
+
 window.olympusGetStudyEvalBarSnapshot = function () {
   const snapshot = {
     enabled: !!studyEngineEnabled,
@@ -288346,6 +288958,44 @@ function openStudyMoveContextMenu(event, node) {
     if (target) promoteStudyVariationToMainline(target);
   });
   menu.appendChild(promoteBtn);
+
+  // Global collapse / expand actions are available only when the Study
+  // variation-hiding option is enabled. They update UI flags on existing
+  // tree nodes and leave the PGN tree itself untouched.
+  if (window.__olympusStudyVariationHidingEnabled === true) {
+    const status = olympusStudyVariationTreeStatus();
+    const variationSeparator = document.createElement("div");
+    variationSeparator.className = "olympus-context-separator";
+    menu.appendChild(variationSeparator);
+
+    const collapseAllBtn = document.createElement("button");
+    collapseAllBtn.type = "button";
+    collapseAllBtn.setAttribute("role", "menuitem");
+    collapseAllBtn.textContent = "−  Collapse all variations";
+    collapseAllBtn.disabled = status.total === 0 || status.expanded === 0;
+    collapseAllBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      closeStudyMoveContextMenu();
+      olympusSetStudyVariationsCollapsed(true);
+      renderStudyNotationTree();
+    });
+    menu.appendChild(collapseAllBtn);
+
+    const expandAllBtn = document.createElement("button");
+    expandAllBtn.type = "button";
+    expandAllBtn.setAttribute("role", "menuitem");
+    expandAllBtn.textContent = "+  Expand all variations";
+    expandAllBtn.disabled = status.total === 0 || status.collapsed === 0;
+    expandAllBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      closeStudyMoveContextMenu();
+      olympusSetStudyVariationsCollapsed(false);
+      renderStudyNotationTree();
+    });
+    menu.appendChild(expandAllBtn);
+  }
 
   menu.hidden = false;
   const pad = 8;
@@ -307011,6 +307661,196 @@ nameLine.appendChild(nameNode);
   }
 })();
 </script>
+<script id="olympus-study-accuracy-cards-script">
+/* ================================================================
+   OLYMPUS STUDY — READ-ONLY WHITE / BLACK GAME ACCURACY
+   - Reuses only existing Study engine / PGN evaluation records.
+   - No additional Stockfish worker, cloud request, tablebase request,
+     Supabase query, PGN edit or accuracy/evaluation-record write.
+   - Only the isolated display preference is saved locally.
+   - A leading ~ means some moves are still waiting for compatible cached
+     evaluations; the title reports the exact scored/total coverage.
+   ================================================================ */
+(() => {
+  "use strict";
+  const ROOT_ID = "olympusStudyPlayerHeaders";
+  const STYLE_ID = "olympus-study-accuracy-card-style";
+  const DISPLAY_PREF_KEY = "olympusStudyAccuracyDisplayV1";
+  let displayEnabled = true;       // Default ON; user preference is persisted separately.
+  let latestAccuracySnapshot = null; // In-memory only; refreshed even when the labels are hidden.
+
+  function readDisplayPreference() {
+    try {
+      const saved = localStorage.getItem(DISPLAY_PREF_KEY);
+      return saved === null ? true : saved !== "false";
+    } catch (_) {
+      return true;
+    }
+  }
+
+  function applyDisplayPreference(persist) {
+    const root = document.getElementById(ROOT_ID);
+    if (root) root.classList.toggle("olympus-accuracy-display-off", !displayEnabled);
+    if (persist) {
+      try { localStorage.setItem(DISPLAY_PREF_KEY, displayEnabled ? "true" : "false"); }
+      catch (_) {}
+    }
+    if (root) {
+      root.querySelectorAll(".osp-accuracy").forEach(node => {
+        node.setAttribute("aria-hidden", displayEnabled ? "false" : "true");
+      });
+    }
+  }
+
+  function ensureStyle() {
+    if (document.getElementById(STYLE_ID)) return;
+    const style = document.createElement("style");
+    style.id = STYLE_ID;
+    style.textContent =
+      "#study-section #" + ROOT_ID + " .obg-card-bottom{" +
+        "display:grid;grid-template-columns:88px 72px;align-items:center;" +
+        "justify-content:start;column-gap:7px;" +
+        "width:100%;min-width:0;min-height:25px;margin-top:5px;box-sizing:border-box}" +
+      "#study-section #" + ROOT_ID + " .osp-player-black .obg-card-bottom{" +
+        "grid-template-columns:72px 88px;justify-content:end}" +
+      "#study-section #" + ROOT_ID + " .obg-card-bottom:empty{display:none}" +
+      "#study-section #" + ROOT_ID + " .obg-card-bottom .obg-clock{" +
+        "display:flex;align-items:center;justify-content:center;" +
+        "width:88px!important;min-width:88px!important;max-width:88px!important;" +
+        "height:25px;min-height:25px;margin:0!important;padding:2px 4px!important;" +
+        "flex:0 0 88px;box-sizing:border-box;white-space:nowrap;overflow:hidden;" +
+        "font-variant-numeric:tabular-nums}" +
+      "#study-section #" + ROOT_ID + " .osp-accuracy{" +
+        "display:inline-flex;align-items:center;justify-content:center;" +
+        "width:72px;min-width:72px;max-width:72px;height:22px;min-height:22px;" +
+        "box-sizing:border-box;overflow:hidden;flex:0 0 72px;white-space:nowrap;" +
+        "font:900 16px/1.2 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;" +
+        "font-variant-numeric:tabular-nums;letter-spacing:-.25px;" +
+        "color:#83e6a2;text-shadow:0 0 8px rgba(80,220,130,.18);" +
+        "transition:color .22s ease,text-shadow .22s ease,opacity .18s ease}" +
+      "#study-section #" + ROOT_ID + " .osp-accuracy[data-state='partial']{" +
+        "color:#f4d36b;text-shadow:0 0 7px rgba(244,211,107,.14)}" +
+      "#study-section #" + ROOT_ID + " .osp-accuracy[data-state='empty']{" +
+        "color:#aab3c7;text-shadow:none;font-weight:800}" +
+      "#study-section #" + ROOT_ID + ".olympus-accuracy-display-off .osp-accuracy{" +
+        "visibility:hidden!important;opacity:0!important;pointer-events:none!important}" +
+      "@media(prefers-reduced-motion:reduce){#study-section #" + ROOT_ID + " .osp-accuracy{transition:none}}";
+    document.head.appendChild(style);
+  }
+
+  function getAccuracyNode(side) {
+    const card = document.querySelector('#' + ROOT_ID + ' .osp-player[data-osp-side="' + side + '"]');
+    const info = card && card.querySelector(".osp-player-info");
+    if (!info) return null;
+    let row = info.querySelector(":scope > .obg-card-bottom");
+    if (!row) {
+      row = document.createElement("div");
+      row.className = "obg-card-bottom";
+      // Put the accuracy on the existing timer row; if there is no broadcast
+      // clock in this PGN, the same row is used by itself.
+      const clock = info.querySelector(":scope > .obg-clock");
+      if (clock) row.appendChild(clock);
+      info.appendChild(row);
+    }
+    let node = row.querySelector(":scope > .osp-accuracy");
+    if (!node) {
+      node = document.createElement("span");
+      node.className = "osp-accuracy";
+      node.setAttribute("role", "img");
+      node.setAttribute("aria-label", side + " game accuracy");
+      node.dataset.state = "empty";
+      node.textContent = "--";
+      // Add once, then enforce the side-specific order below. The broadcast
+      // clock may be created before or after this node.
+      row.appendChild(node);
+    }
+    // Re-enforce the order on every refresh. The clock engine may create or
+    // move its element independently of this read-only accuracy renderer.
+    const existingClock = row.querySelector(":scope > .obg-clock");
+    if (existingClock) {
+      if (side === "white") row.insertBefore(existingClock, node);
+      else row.insertBefore(node, existingClock);
+    }
+    return node;
+  }
+
+  function renderSide(side, value, snapshot) {
+    const node = getAccuracyNode(side);
+    if (!node) return;
+    const scored = Number(value && value.scoredMoves) || 0;
+    const total = Number(value && value.totalMoves) || 0;
+    const accuracy = value && Number.isFinite(value.accuracy) ? value.accuracy : null;
+    const hasValue = scored > 0 && accuracy !== null;
+    const complete = !!(snapshot && snapshot.complete && scored === total && total > 0);
+    const shown = hasValue ? ((complete ? "" : "~") + accuracy.toFixed(1) + "%") : "--";
+    if (node.textContent !== shown) node.textContent = shown;
+    node.dataset.state = !hasValue ? "empty" : (complete ? "complete" : "partial");
+    node.setAttribute("aria-hidden", displayEnabled ? "false" : "true");
+    const sideName = side === "white" ? "White" : "Black";
+    const coverage = `${scored}/${total} ${sideName.toLowerCase()} moves scored`;
+    const wholeCoverage = `${Number(snapshot?.scoredMoves) || 0}/${Number(snapshot?.totalMoves) || 0} total moves scored`;
+    node.title = hasValue
+      ? `${sideName} game accuracy: ${accuracy.toFixed(1)}%. ${coverage}; ${wholeCoverage}. ` +
+        (complete
+          ? "All moves have compatible evaluations. Uses the Study engine's matched tablebase, cloud or local evaluations."
+          : "Provisional: waiting for more compatible saved or live Study evaluations. No extra engine search is started.")
+      : `${sideName} game accuracy is not available yet. Waiting for compatible before/after evaluations from the existing Study cache or live engine.`;
+    node.setAttribute("aria-label", hasValue
+      ? `${sideName} game accuracy ${accuracy.toFixed(1)} percent${complete ? "" : ", provisional"}`
+      : `${sideName} game accuracy not yet available`);
+  }
+
+  function update() {
+    const section = document.getElementById("study-section");
+    const root = document.getElementById(ROOT_ID);
+    // Keep the read-only calculation active even when either the accuracy
+    // display or the player-header bar is hidden. Only leaving Study pauses it.
+    if (!section || !section.classList.contains("active") || !root) return;
+    const getSnapshot = window.olympusGetStudyAccuracySnapshot;
+    if (typeof getSnapshot !== "function") return;
+
+    let snapshot = null;
+    try { snapshot = getSnapshot(); } catch (_) {}
+    if (!snapshot) return;
+
+    // Retain the latest result in memory while hidden so turning the display
+    // back on shows the current value immediately. No persistent score write.
+    latestAccuracySnapshot = snapshot;
+    ensureStyle();
+    renderSide("white", snapshot.white || {}, snapshot);
+    renderSide("black", snapshot.black || {}, snapshot);
+  }
+
+  function start() {
+    displayEnabled = readDisplayPreference();
+    const toggle = document.getElementById("studyShowAccuracy");
+    if (toggle) {
+      toggle.checked = displayEnabled;
+      toggle.addEventListener("change", () => {
+        displayEnabled = !!toggle.checked;
+        applyDisplayPreference(true);
+        // Re-read once on activation; hiding never disables the calculator.
+        update();
+      });
+    }
+    ensureStyle();
+    applyDisplayPreference(false);
+    update();
+    // Small, read-only poll. Cache reads and game-wide scoring continue while
+    // hidden; the toggle changes presentation only and never touches the engine.
+    window.setInterval(update, 300);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) update();
+    });
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", start, { once: true });
+  } else {
+    start();
+  }
+})();
+</script>
 <script id="olympus-study-fide-directory-script">
 /* ======================================================================
    OLYMPUS STUDY — ISOLATED FIDE PLAYER DIRECTORY
@@ -315456,6 +316296,290 @@ if (savedEnabled === null) {
   });
 })();
 </script>
+
+
+<style id="olympus-study-variation-arrows-layout-fix">
+/* ==============================================================
+   STUDY ONLY — variation controls, scrollable single-column engine drawer,
+   read-only PV arrows, and player-card annotation layering.
+   ============================================================== */
+#study-section #studySfSettings {
+  display: none;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  /* Fill a complete vertical list on the left, then continue on the right. */
+  grid-template-rows: repeat(10, minmax(0, auto));
+  grid-auto-flow: column;
+  align-items: center;
+  column-gap: 14px;
+  row-gap: 3px;
+  width: 100%;
+  box-sizing: border-box;
+}
+#study-section #studySfSettings .sf-set-row {
+  min-width: 0;
+  width: 100%;
+  box-sizing: border-box;
+  grid-template-columns: minmax(62px, .88fr) minmax(0, 1.12fr) 36px;
+  gap: 5px;
+  padding: 3px 0;
+}
+#study-section #studySfSettings .sf-set-row > label {
+  min-width: 0;
+  font-size: 10.5px;
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+}
+#study-section #studySfSettings .sf-set-row input[type="range"] {
+  min-width: 0;
+  width: 100%;
+}
+#study-section #studySfSettings .sf-set-row .sf-val {
+  min-width: 0;
+  font-size: 9.5px;
+  white-space: nowrap;
+}
+#study-section #studySfSettings .sf-set-row.sf-chk {
+  grid-template-columns: minmax(0, 1fr) 16px 0;
+  gap: 5px;
+}
+#study-section #studySfSettings .sf-set-row.sf-chk > span {
+  display: none;
+}
+#study-section #studySfSettings .sf-set-row.sf-chk input[type="checkbox"] {
+  justify-self: end;
+  width: 15px;
+  height: 15px;
+}
+#study-section #studySfSettings .sf-set-row:has(#sfCacheClear),
+#study-section #studySfSettings .sf-set-row:has(#studyAutoCommentBtn) {
+  grid-template-columns: minmax(0, 1fr) 16px 24px;
+}
+#study-section #studySfSettings #sfCacheClear,
+#study-section #studySfSettings #studyAutoCommentBtn {
+  grid-column: 3;
+  width: 24px;
+  min-width: 24px;
+  height: 23px;
+  justify-self: end;
+  padding: 0;
+  font-size: 12px;
+}
+#study-section #studySfSettings #sfCacheClear {
+  grid-template-columns: minmax(0, 1fr) 16px 24px;
+}
+#study-section #studySfSettings .obg-mini-count-row {
+  grid-column: 1 / -1 !important;
+  grid-template-columns: 96px minmax(0, 1fr) 52px !important;
+}
+#study-section #studySfSettings .obg-mini-count-row select {
+  min-width: 0;
+  width: 100%;
+}
+
+#study-section #studyNotation .ln-mv {
+  gap: 3px;
+}
+#study-section #studyNotation .ln-var-toggle {
+  appearance: none;
+  -webkit-appearance: none;
+  flex: 0 0 17px;
+  width: 17px;
+  min-width: 17px;
+  height: 17px;
+  margin: 0 2px 0 0;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid rgba(45, 211, 112, .78);
+  border-radius: 5px;
+  background: #087a39;
+  color: #ffffff;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 900;
+  line-height: 1;
+  vertical-align: middle;
+  cursor: pointer;
+  box-shadow: 0 1px 3px rgba(0,0,0,.25);
+}
+#study-section #studyNotation .ln-var-toggle:hover {
+  background: #0b9a4a;
+  border-color: #65efa2;
+}
+#study-section #studyNotation .ln-var-toggle:focus-visible {
+  outline: 2px solid rgba(87, 231, 151, .9);
+  outline-offset: 2px;
+}
+#study-section #studyNotation .ln-mv.ln-current .ln-var-toggle {
+  background: #087a39;
+  color: #fff;
+  border-color: rgba(255,255,255,.75);
+}
+
+/* The player cards stay in normal flow, but Study board overlays can paint
+   above them when an annotated move is on the top rank of the board. */
+#study-section #olympusStudyPlayerHeaders {
+  position: relative;
+  z-index: 3 !important;
+}
+#study-section #studyBoardWrapper {
+  position: relative !important;
+  z-index: 8 !important;
+  overflow: visible !important;
+}
+#study-section #studyBoardWrapper .olympus-study-engine-arrows {
+  z-index: 14 !important;
+  pointer-events: none !important;
+  overflow: visible !important;
+}
+#study-section #studyBoard .study-move-marker,
+#study-section #studyBoard .olympus-anno-reveal {
+  z-index: 2147483000 !important;
+}
+
+@media (max-width: 760px) {
+  #study-section #studySfSettings {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: none;
+    grid-auto-flow: row;
+    column-gap: 0;
+  }
+  #study-section #studySfSettings .obg-mini-count-row {
+    grid-column: 1 !important;
+  }
+}
+</style>
+
+
+<style id="olympus-study-engine-single-column-scroll-fix">
+/* STUDY ONLY — readable single-column settings with an isolated scrollbar.
+   The drawer keeps the height of the previous compact layout; its contents
+   scroll internally so sliders retain their full usable width. */
+#study-section #studySfSettings {
+  display: none;
+  grid-template-columns: minmax(0, 1fr) !important;
+  grid-template-rows: none !important;
+  grid-auto-flow: row !important;
+  grid-auto-rows: min-content;
+  align-content: start;
+  align-items: stretch;
+  justify-items: stretch;
+  width: 100%;
+  height: min(480px, calc(100vh - 180px));
+  min-height: 0;
+  max-height: min(480px, calc(100vh - 180px));
+  box-sizing: border-box;
+  overflow-x: hidden !important;
+  overflow-y: auto !important;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: #52658f #171a37;
+  padding: 8px 9px 8px 10px;
+  column-gap: 0 !important;
+  row-gap: 3px !important;
+}
+#study-section #studySfSettings::-webkit-scrollbar {
+  width: 7px;
+}
+#study-section #studySfSettings::-webkit-scrollbar-track {
+  background: #171a37;
+  border-radius: 7px;
+}
+#study-section #studySfSettings::-webkit-scrollbar-thumb {
+  background: #52658f;
+  border: 1px solid #171a37;
+  border-radius: 7px;
+}
+#study-section #studySfSettings::-webkit-scrollbar-thumb:hover {
+  background: #7189bc;
+}
+#study-section #studySfSettings .sf-set-row {
+  display: grid;
+  grid-column: 1 !important;
+  grid-row: auto !important;
+  min-width: 0;
+  width: 100%;
+  box-sizing: border-box;
+  grid-template-columns: 112px minmax(100px, 1fr) 52px !important;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 2px;
+}
+#study-section #studySfSettings .sf-set-row > label {
+  min-width: 0;
+  font-size: 11px;
+  line-height: 1.25;
+  overflow-wrap: normal;
+  word-break: normal;
+}
+#study-section #studySfSettings .sf-set-row input[type="range"] {
+  display: block;
+  width: 100%;
+  min-width: 100px;
+  max-width: 100%;
+  margin: 0;
+  accent-color: #5ba3e6;
+  cursor: pointer;
+}
+#study-section #studySfSettings .sf-set-row .sf-val {
+  min-width: 0;
+  font-size: 10px;
+  white-space: nowrap;
+  text-align: right;
+}
+#study-section #studySfSettings .sf-set-row.sf-chk {
+  grid-template-columns: minmax(0, 1fr) 18px 0 !important;
+  gap: 8px;
+}
+#study-section #studySfSettings .sf-set-row.sf-chk > label {
+  white-space: normal;
+  overflow-wrap: break-word;
+}
+#study-section #studySfSettings .sf-set-row.sf-chk > span {
+  display: none !important;
+}
+#study-section #studySfSettings .sf-set-row.sf-chk input[type="checkbox"] {
+  grid-column: 2;
+  justify-self: end;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: #5ba3e6;
+  cursor: pointer;
+}
+#study-section #studySfSettings .sf-set-row:has(#sfCacheClear),
+#study-section #studySfSettings .sf-set-row:has(#studyAutoCommentBtn) {
+  grid-template-columns: minmax(0, 1fr) 18px 26px !important;
+}
+#study-section #studySfSettings #sfCacheClear,
+#study-section #studySfSettings #studyAutoCommentBtn {
+  grid-column: 3;
+  justify-self: end;
+  width: 24px;
+  min-width: 24px;
+  height: 23px;
+  padding: 0;
+  font-size: 12px;
+}
+#study-section #studySfSettings .obg-mini-count-row {
+  grid-column: 1 !important;
+  grid-template-columns: 112px minmax(100px, 1fr) 52px !important;
+  order: -1;
+}
+#study-section #studySfSettings .obg-mini-count-row select {
+  width: 100%;
+  min-width: 100px;
+  margin: 0;
+}
+@media (max-height: 620px) {
+  #study-section #studySfSettings {
+    height: min(420px, calc(100vh - 150px));
+    max-height: min(420px, calc(100vh - 150px));
+  }
+}
+</style>
 
 </body>
 <img id="academyLogo" src="favicons.png" style="display:none;" />
