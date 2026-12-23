@@ -116001,12 +116001,37 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
       });
     } catch (e) {}
   })();
-  if (window.OlympusEngineModes) window.OlympusEngineModes.setMode("game-review", cfg.engineMode);
 
-  function saveSettings() {
-    try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(cfg)); } catch (e) {}
+  // 🔒 GAME REVIEW: SERVER STOCKFISH IS ADMIN-ONLY
+  const ogrIsAdminAccount =
+    document.body.classList.contains("admin-view");
+
+  // Preserve the admin's saved engine preference on shared devices.
+  let ogrPreservedAdminEngineMode = cfg.engineMode;
+
+  // All non-admin accounts must use local Stockfish.
+  if (!ogrIsAdminAccount) {
+    cfg.engineMode = "local";
   }
 
+  if (window.OlympusEngineModes) {
+    window.OlympusEngineModes.setMode("game-review", cfg.engineMode);
+  }
+
+  function saveSettings() {
+    try {
+      const settingsToSave = Object.assign({}, cfg);
+
+      // Student settings must not overwrite the admin's saved engine mode.
+      if (!ogrIsAdminAccount) {
+        settingsToSave.engineMode = ogrPreservedAdminEngineMode;
+      } else {
+        ogrPreservedAdminEngineMode = cfg.engineMode;
+      }
+
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(settingsToSave));
+    } catch (e) {}
+  }
   /* depth the review is aiming for at a given time budget */
   function targetDepthFor(sec) {
     if (sec <= 10) return 14;
@@ -119563,6 +119588,20 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
   const sourceSel = $("ogrSourceSel");
   const engineModeSel = $("ogrEngineModeSel");
   const workersSel = $("ogrWorkersSel");
+    // 🔒 Hide and disable Server Stockfish for non-admin accounts.
+  if (engineModeSel) {
+    const serverOption =
+      engineModeSel.querySelector('option[value="server"]');
+
+    if (serverOption) {
+      serverOption.hidden = !ogrIsAdminAccount;
+      serverOption.disabled = !ogrIsAdminAccount;
+    }
+
+    if (!ogrIsAdminAccount) {
+      engineModeSel.value = "local";
+    }
+  }
   const hashSel = $("ogrHashSel");
   const depthSel = $("ogrDepthSel");
   const deepenChk = $("ogrDeepenChk");
@@ -119681,17 +119720,48 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
   sourceSel.addEventListener("change", function () { cfg.source = sourceSel.value; saveSettings(); paintSettings(); });
   if (engineModeSel) {
     engineModeSel.value = cfg.engineMode;
+
     engineModeSel.addEventListener("change", function () {
-      const nextMode = engineModeSel.value === "server" ? "server" : "local";
+
+      const nextMode =
+        engineModeSel.value === "server" ? "server" : "local";
+
+      // 🔒 Extra protection: students cannot activate Server Stockfish.
+      if (!ogrIsAdminAccount && nextMode === "server") {
+        engineModeSel.value = "local";
+        cfg.engineMode = "local";
+
+        if (window.OlympusEngineModes) {
+          window.OlympusEngineModes.setMode("game-review", "local");
+        }
+
+        refreshWorkerChoices();
+        paintSettings();
+        return;
+      }
+
       if (nextMode === cfg.engineMode) return;
+
       if (analysing) cancelAnalysis();
+
       Pool.terminateAll();
+
       cfg.engineMode = nextMode;
-      if (window.OlympusEngineModes) window.OlympusEngineModes.setMode("game-review", nextMode);
+
+      if (window.OlympusEngineModes) {
+        window.OlympusEngineModes.setMode("game-review", nextMode);
+      }
+
       saveSettings();
       refreshWorkerChoices();
       paintSettings();
-      showMessage(nextMode === "server" ? "Game Review will use remote Stockfish workers. Start Analyse to begin a new run." : "Game Review will use local Stockfish workers. Start Analyse to begin a new run.", "info");
+
+      showMessage(
+        nextMode === "server"
+          ? "Game Review will use remote Stockfish workers. Start Analyse to begin a new run."
+          : "Game Review will use local Stockfish workers. Start Analyse to begin a new run.",
+        "info"
+      );
     });
   }
   workersSel.addEventListener("change", function () { cfg.workers = Number(workersSel.value) || 0; saveSettings(); paintSettings(); });
