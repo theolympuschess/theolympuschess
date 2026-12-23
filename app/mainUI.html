@@ -43950,6 +43950,598 @@ body.admin-view #lpDrawHelpWrapper {
   filter: none !important;
 }
 </style>
+
+<style id="olympus-engine-mode-css">
+  .olympus-engine-mode-row{display:grid;grid-template-columns: minmax(96px, 1fr) minmax(150px, 1.6fr);align-items:center;gap:8px;padding:7px 0;border-bottom:1px solid rgba(255,255,255,.07)}
+  .olympus-engine-mode-row label{font-size:12px;color:inherit;line-height:1.3}
+  .olympus-engine-mode-row select{width:100%;min-width:0;max-width:100%;padding:7px 9px;border-radius:7px;border:1px solid rgba(255,255,255,.18);background:#10152a;color:#eef2ff;font-size:12px;outline:none}
+  .olympus-engine-mode-row select:focus{border-color:#6b8cff;box-shadow:0 0 0 2px rgba(107,140,255,.15)}
+  .olympus-engine-mode-note{grid-column:1/-1;font-size:10px;line-height:1.35;color:#9ca8c6;margin-top:-2px}
+  .lpx-engine-mode-row{grid-template-columns:minmax(100px,1fr) minmax(145px,1.5fr)}
+  .ogr-engine-mode select{min-width:0}
+  @media(max-width:520px){.olympus-engine-mode-row{grid-template-columns:1fr}.olympus-engine-mode-row .olympus-engine-mode-note{grid-column:1}}
+</style>
+<script id="olympus-remote-engine-transport">
+(function(){
+  "use strict";
+  if (window.OlympusEngineModes) return;
+
+  // Deployed Olympus Universal Stockfish 19 Cloud Run WebSocket endpoint.
+  window.OLYMPUS_ENGINE_SERVER_URL = window.OLYMPUS_ENGINE_SERVER_URL ||
+    "wss://olympus-universal-stockfish-19-server-engine-925232786818.asia-east1.run.app/ws/v1";
+
+  const MODE_PREFIX = "olympus.engineMode.";
+  const VALID_MODULES = new Set(["study", "classroom", "game-review"]);
+  const VALID_MODES = new Set(["local", "server"]);
+  const INITIAL_SESSION_ATTEMPTS = 5;
+  const MAX_RECONNECT_ATTEMPTS = 12;
+  const SESSION_CREATE_TIMEOUT_MS = 30000;
+
+  const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const isPermanentError = error => /authenticat|invalid|unauthori[sz]ed|expired|maximum concurrent|session limit|access token missing/i.test(String(error && error.message || error || ""));
+
+  function getMode(moduleId){
+    try {
+      const value = localStorage.getItem(MODE_PREFIX + moduleId);
+      return VALID_MODES.has(value) ? value : "local";
+    } catch(e) { return "local"; }
+  }
+
+  function setMode(moduleId, mode){
+    if (!VALID_MODULES.has(moduleId) || !VALID_MODES.has(mode)) throw new Error("Invalid Olympus engine module or mode.");
+    try { localStorage.setItem(MODE_PREFIX + moduleId, mode); } catch(e) {}
+    return mode;
+  }
+
+  function makeId(prefix){
+    try { if (crypto && crypto.randomUUID) return prefix + crypto.randomUUID(); } catch(e) {}
+    return prefix + Date.now().toString(36) + Math.random().toString(36).slice(2,10);
+  }
+
+  async function getRealSupabaseAccessToken(){
+    const started = Date.now();
+    let client = window.supabaseClient || window.olympusSupabaseClient || null;
+    while ((!client || !client.auth || typeof client.auth.getSession !== "function") && Date.now() - started < 12000){
+      await delay(100);
+      client = window.supabaseClient || window.olympusSupabaseClient || null;
+    }
+    if (!client || !client.auth || typeof client.auth.getSession !== "function") {
+      throw new Error("Olympus Supabase client is not available. Sign in and verify that window.supabaseClient is initialized.");
+    }
+    const result = await client.auth.getSession();
+    if (result && result.error) throw result.error;
+    const session = result && result.data && result.data.session;
+    const token = session && session.access_token;
+    if (!token) throw new Error("No authenticated Supabase session was found. Please sign in to Olympus again.");
+    return token;
+  }
+
+  class OlympusEngineConnection {
+    constructor(options){
+      options = options || {};
+      this.serverUrl = options.serverUrl || window.OLYMPUS_ENGINE_SERVER_URL;
+      this.ws = null;
+      this.status = "disconnected";
+      this.pendingSessions = new Map();
+      this.sessions = new Map();
+      this.connectPromise = null;
+      this.heartbeat = null;
+      this.idleCloseTimer = null;
+      this.lastPongAt = 0;
+      this.intentionalClose = false;
+      this.recoveryQueue = [];
+      this.recoveryPromise = null;
+      this.reconnectAttempt = 0;
+      this.listeners = { connect: [], disconnect: [], auth: [], error: [] };
+    }
+
+    on(name, callback){ if (this.listeners[name]) this.listeners[name].push(callback); }
+    off(name, callback){ if (this.listeners[name]) this.listeners[name] = this.listeners[name].filter(fn => fn !== callback); }
+    emit(name, data){ (this.listeners[name] || []).forEach(fn => { try { fn(data); } catch(e) { console.error(e); } }); }
+
+    async connect(){
+      if (this.status === "authenticated" && this.ws && this.ws.readyState === WebSocket.OPEN) return true;
+      if (this.connectPromise) return this.connectPromise;
+      this.status = "connecting";
+      this.connectPromise = (async () => {
+        const token = await getRealSupabaseAccessToken();
+        await new Promise((resolve, reject) => {
+          let settled = false;
+          const finish = err => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(authTimeout);
+            if (err) reject(err); else resolve(true);
+          };
+          const authTimeout = setTimeout(() => finish(new Error("Timed out while authenticating with the Olympus engine server.")), 20000);
+          let socket;
+          try { socket = new WebSocket(this.serverUrl); }
+          catch(err){ this.status = "error"; finish(err); return; }
+          this.ws = socket;
+
+          socket.onopen = () => {
+            try { socket.send(JSON.stringify({ type: "auth", accessToken: token })); }
+            catch(err){ finish(err); }
+          };
+
+          socket.onmessage = event => {
+            let message;
+            try { message = JSON.parse(event.data); }
+            catch(err){ console.warn("[Olympus Engine] Ignoring malformed WebSocket message", err); return; }
+            this.handleMessage(message);
+            if (message.type === "auth.success") {
+              this.status = "authenticated";
+              this.lastPongAt = Date.now();
+              this.emit("auth", { success: true, userId: message.userId });
+              this.emit("connect", message);
+              finish(null);
+              this.startHeartbeat();
+            } else if (message.type === "auth.error") {
+              this.status = "error";
+              const error = new Error(message.message || "Olympus engine authentication failed.");
+              this.emit("auth", { success: false, error: error });
+              finish(error);
+            }
+          };
+
+          socket.onerror = () => {
+            const error = new Error("WebSocket connection to the Olympus engine server failed. Check Cloud Run availability, WebSocket upgrades and ingress settings.");
+            this.emit("error", error);
+            if (!settled) finish(error);
+          };
+
+          socket.onclose = event => {
+            if (this.ws !== socket) return; // Ignore a stale socket's close event.
+            this.ws = null;
+            this.status = "disconnected";
+            this.stopHeartbeat();
+            if (this.idleCloseTimer) clearTimeout(this.idleCloseTimer);
+            this.idleCloseTimer = null;
+
+            const error = new Error("Olympus engine connection closed (" + event.code + "): " + (event.reason || "connection interrupted"));
+            const activeRecords = Array.from(this.sessions.values());
+            this.sessions.clear();
+            this.pendingSessions.forEach(pending => {
+              clearTimeout(pending.timer);
+              pending.reject(error);
+            });
+            this.pendingSessions.clear();
+
+            this.emit("disconnect", { code: event.code, reason: event.reason });
+            if (!settled) finish(error);
+
+            const wasIntentional = this.intentionalClose || (event.code === 1000 && /No active Olympus engine sessions/.test(event.reason || ""));
+            this.intentionalClose = false;
+            if (!wasIntentional && activeRecords.length) {
+              console.warn("[Olympus Engine] WebSocket interrupted; restoring " + activeRecords.length + " remote engine session(s).");
+              activeRecords.forEach(record => {
+                if (record.onDisconnect) { try { record.onDisconnect(error); } catch(e) {} }
+              });
+              this.queueRecovery(activeRecords);
+            }
+          };
+        });
+        return true;
+      })().catch(err => {
+        if (this.status !== "disconnected") this.status = "error";
+        throw err;
+      }).finally(() => { this.connectPromise = null; });
+      return this.connectPromise;
+    }
+
+    startHeartbeat(){
+      this.stopHeartbeat();
+      this.lastPongAt = Date.now();
+      this.heartbeat = setInterval(() => {
+        if (!this.ws || this.ws.readyState !== WebSocket.OPEN || this.status !== "authenticated") return;
+        // The application-level ping/pong also detects a half-open proxy connection.
+        if (Date.now() - this.lastPongAt > 70000) {
+          console.warn("[Olympus Engine] Heartbeat expired; closing the stale WebSocket so sessions can recover.");
+          try { this.ws.close(4000, "Heartbeat timeout"); } catch(e) {}
+          return;
+        }
+        try { this.ws.send(JSON.stringify({ type: "connection.ping", timestamp: Date.now() })); }
+        catch(e) { try { this.ws.close(); } catch(_) {} }
+      }, 25000);
+    }
+    stopHeartbeat(){ if (this.heartbeat) clearInterval(this.heartbeat); this.heartbeat = null; }
+
+    handleMessage(message){
+      if (message.type === "connection.pong") {
+        this.lastPongAt = Date.now();
+        return;
+      }
+      if (message.type === "session.created") {
+        const pending = this.pendingSessions.get(message.requestId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingSessions.delete(message.requestId);
+          const record = pending.record;
+          record.sessionId = message.sessionId;
+          this.sessions.set(message.sessionId, record);
+          pending.resolve(message.sessionId);
+        }
+        return;
+      }
+      if (message.type === "session.error") {
+        const pending = this.pendingSessions.get(message.requestId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingSessions.delete(message.requestId);
+          pending.reject(new Error(message.message || "Remote engine session creation failed."));
+        }
+        return;
+      }
+      if (message.type === "uci.output") {
+        const session = this.sessions.get(message.sessionId);
+        if (session && session.onMessage) session.onMessage({ data: message.line, sessionId: message.sessionId, generation: message.generation, sequence: message.sequence });
+        return;
+      }
+      if (message.type === "session.closed") { this.sessions.delete(message.sessionId); return; }
+      if (message.type === "error") this.emit("error", new Error(message.message || "Remote engine error."));
+    }
+
+    async createSession(moduleId, options, onMessage, onError, onDisconnect, onRestore, workerKey, isActive){
+      if (this.idleCloseTimer) clearTimeout(this.idleCloseTimer);
+      this.idleCloseTimer = null;
+      this.intentionalClose = false;
+      await this.connect();
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN || this.status !== "authenticated") throw new Error("Olympus engine is not authenticated.");
+
+      const record = {
+        moduleId: moduleId,
+        options: Object.assign({}, options || {}),
+        onMessage: onMessage,
+        onError: onError,
+        onDisconnect: onDisconnect,
+        onRestore: onRestore,
+        workerKey: workerKey,
+        isActive: isActive,
+        sessionId: null
+      };
+      const requestId = makeId("olympus-req-");
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          this.pendingSessions.delete(requestId);
+          reject(new Error("Timed out while creating the remote Stockfish session after " + (SESSION_CREATE_TIMEOUT_MS / 1000) + " seconds."));
+        }, SESSION_CREATE_TIMEOUT_MS);
+        this.pendingSessions.set(requestId, { resolve, reject, timer, record: record });
+        try {
+          this.ws.send(JSON.stringify({
+            type: "session.create",
+            requestId: requestId,
+            moduleId: moduleId,
+            mode: options && options.mode ? options.mode : (moduleId === "game-review" ? "batch" : "interactive"),
+            options: options || {}
+          }));
+        } catch(err) {
+          clearTimeout(timer);
+          this.pendingSessions.delete(requestId);
+          reject(err);
+        }
+      });
+    }
+
+    queueRecovery(records){
+      records.forEach(record => {
+        if (!record.isActive || record.isActive()) {
+          if (!this.recoveryQueue.some(existing => existing.workerKey === record.workerKey)) this.recoveryQueue.push(record);
+        }
+      });
+      if (this.recoveryQueue.length) this.runRecovery();
+    }
+
+    async runRecovery(){
+      if (this.recoveryPromise) return this.recoveryPromise;
+      this.recoveryPromise = (async () => {
+        let failures = 0;
+        while (this.recoveryQueue.length && failures < MAX_RECONNECT_ATTEMPTS) {
+          if (failures > 0) {
+            const backoff = Math.min(30000, 1000 * Math.pow(1.7, failures - 1));
+            await delay(backoff + Math.floor(Math.random() * 350));
+          }
+          const record = this.recoveryQueue[0];
+          if (!record || (record.isActive && !record.isActive())) {
+            this.recoveryQueue.shift();
+            continue;
+          }
+          try {
+            await this.connect();
+            const newSessionId = await this.createSession(
+              record.moduleId, record.options, record.onMessage, record.onError,
+              record.onDisconnect, record.onRestore, record.workerKey, record.isActive
+            );
+            const index = this.recoveryQueue.indexOf(record);
+            if (index >= 0) this.recoveryQueue.splice(index, 1);
+            failures = 0;
+            if (record.isActive && !record.isActive()) {
+              this.closeSession(newSessionId);
+              continue;
+            }
+            console.info("[Olympus Engine] Restored " + record.moduleId + " session:", newSessionId);
+            if (record.onRestore) { try { record.onRestore(newSessionId); } catch(e) { console.error("[Olympus Engine] Session restore callback failed:", e); } }
+          } catch(error) {
+            if (isPermanentError(error) || ++failures >= MAX_RECONNECT_ATTEMPTS) {
+              const message = new Error("Unable to restore remote " + (record && record.moduleId || "Stockfish") + " session after reconnection attempts: " + (error && error.message ? error.message : error));
+              const failedRecords = this.recoveryQueue.splice(0);
+              failedRecords.forEach(failed => { if (failed.onError && (!failed.isActive || failed.isActive())) { try { failed.onError(message); } catch(e) {} } });
+              console.error("[Olympus Engine] Remote session recovery stopped:", message);
+              break;
+            }
+            console.warn("[Olympus Engine] Reconnection attempt " + failures + "/" + MAX_RECONNECT_ATTEMPTS + " failed:", error && error.message ? error.message : error);
+          }
+        }
+      })().finally(() => {
+        this.recoveryPromise = null;
+        if (this.recoveryQueue.length) this.runRecovery();
+      });
+      return this.recoveryPromise;
+    }
+
+    sendUci(sessionId, generation, command){
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN || this.status !== "authenticated") throw new Error("Remote engine connection is not authenticated.");
+      this.ws.send(JSON.stringify({ type: "uci.command", sessionId: sessionId, generation: generation, command: command }));
+    }
+    stopSession(sessionId, generation){
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN || this.status !== "authenticated") throw new Error("Remote engine connection is not authenticated.");
+      this.ws.send(JSON.stringify({ type: "session.stop", sessionId: sessionId, generation: generation }));
+    }
+    closeSession(sessionId){
+      if (sessionId && this.ws && this.ws.readyState === WebSocket.OPEN && this.status === "authenticated") {
+        try { this.ws.send(JSON.stringify({ type: "session.close", sessionId: sessionId })); } catch(e) {}
+      }
+      const record = sessionId ? this.sessions.get(sessionId) : null;
+      this.sessions.delete(sessionId);
+      if (record && record.workerKey) this.recoveryQueue = this.recoveryQueue.filter(item => item.workerKey !== record.workerKey);
+      // Keep one shared socket while any module has a session; close it after the last module is idle.
+      if (!this.sessions.size && !this.pendingSessions.size && this.ws && this.ws.readyState === WebSocket.OPEN) {
+        if (this.idleCloseTimer) clearTimeout(this.idleCloseTimer);
+        this.idleCloseTimer = setTimeout(() => {
+          if (!this.sessions.size && !this.pendingSessions.size && this.ws && this.ws.readyState === WebSocket.OPEN) {
+            this.intentionalClose = true;
+            this.stopHeartbeat();
+            try { this.ws.close(1000, "No active Olympus engine sessions"); } catch(e) {}
+          }
+          this.idleCloseTimer = null;
+        }, 1500);
+      }
+    }
+    unregisterWorker(workerKey){
+      if (!workerKey) return;
+      this.recoveryQueue = this.recoveryQueue.filter(record => record.workerKey !== workerKey);
+      for (const [sessionId, record] of Array.from(this.sessions.entries())) {
+        if (record.workerKey === workerKey) this.closeSession(sessionId);
+      }
+    }
+  }
+
+  const sharedConnection = new OlympusEngineConnection();
+
+  class OlympusRemoteStockfishWorker {
+    constructor(options){
+      options = options || {};
+      this.connection = options.connection || sharedConnection;
+      this.moduleId = options.moduleId || "study";
+      this.options = Object.assign({}, options.options || {});
+      if (options.mode) this.options.mode = options.mode;
+      this.workerKey = makeId("olympus-worker-");
+      this.sessionId = null;
+      this.generation = 0;
+      this.isReady = false;
+      this.terminated = false;
+      this.reconnecting = false;
+      this.restoring = false;
+      this.messageQueue = [];
+      this.optionCommands = new Map();
+      this.lastPositionCommand = null;
+      this.lastGoCommand = null;
+      this.hasNewGameCommand = false;
+      this.commandVersion = 0;
+      this.onmessage = null;
+      this.onerror = null;
+      this.onconnectionchange = null;
+      this.listeners = { message: [], error: [], connectionchange: [] };
+      this.initSession();
+    }
+
+    notifyConnection(state, detail){
+      const event = { state: state, moduleId: this.moduleId, detail: detail || null };
+      if (typeof this.onconnectionchange === "function") { try { this.onconnectionchange(event); } catch(e) {} }
+      this.listeners.connectionchange.forEach(callback => { try { callback(event); } catch(e) {} });
+    }
+
+    async initSession(){
+      let lastError = null;
+      for (let attempt = 0; attempt < INITIAL_SESSION_ATTEMPTS && !this.terminated; attempt++) {
+        try {
+          const sessionId = await this.connection.createSession(
+            this.moduleId, this.options,
+            message => this.dispatchMessage(message),
+            error => this.dispatchError(error),
+            error => this.handleConnectionLost(error),
+            newSessionId => this.handleSessionRestored(newSessionId),
+            this.workerKey,
+            () => !this.terminated
+          );
+          if (this.terminated) { this.connection.closeSession(sessionId); return; }
+          this.sessionId = sessionId;
+          this.isReady = true;
+          this.reconnecting = false;
+          while (this.messageQueue.length && !this.terminated) this.executeCommand(this.messageQueue.shift());
+          return;
+        } catch(error) {
+          lastError = error;
+          if (isPermanentError(error) || attempt === INITIAL_SESSION_ATTEMPTS - 1) break;
+          const wait = Math.min(8000, 1000 * Math.pow(2, attempt));
+          console.warn("[Olympus " + this.moduleId + "] Initial remote session attempt " + (attempt + 1) + " failed; retrying in " + wait + "ms:", error && error.message ? error.message : error);
+          await delay(wait);
+        }
+      }
+      if (!this.terminated) this.dispatchError(lastError || new Error("Unable to initialize remote Stockfish."));
+    }
+
+    handleConnectionLost(error){
+      if (this.terminated) return;
+      this.sessionId = null;
+      this.isReady = false;
+      this.reconnecting = true;
+      this.restoring = false;
+      this.notifyConnection("disconnected", error);
+    }
+
+    handleSessionRestored(sessionId){
+      if (this.terminated) { this.connection.closeSession(sessionId); return; }
+      this.sessionId = sessionId;
+      this.isReady = false;
+      this.reconnecting = true;
+      this.restoring = true;
+      this.notifyConnection("restoring", { sessionId: sessionId });
+      try {
+        // Recreate the UCI handshake and the latest configured options.
+        this.connection.sendUci(this.sessionId, this.generation, "uci");
+        this.optionCommands.forEach(command => this.connection.sendUci(this.sessionId, this.generation, command));
+        this.connection.sendUci(this.sessionId, this.generation, "isready");
+      } catch(error) {
+        this.dispatchError(error);
+      }
+    }
+
+    rememberCommand(command){
+      if (/^setoption\s+name\s+/i.test(command)) {
+        const match = /^setoption\s+name\s+(.+?)\s+value\s+(.+)$/i.exec(command);
+        if (match) this.optionCommands.set(match[1].trim().toLowerCase(), command);
+        this.commandVersion++;
+        return;
+      }
+      if (command === "ucinewgame") { this.hasNewGameCommand = true; this.lastPositionCommand = null; this.lastGoCommand = null; this.commandVersion++; return; }
+      if (command.indexOf("position ") === 0) { this.generation++; this.lastPositionCommand = command; this.lastGoCommand = null; this.commandVersion++; return; }
+      if (command.indexOf("go") === 0) { this.lastGoCommand = command; this.commandVersion++; return; }
+      if (command === "stop") { this.lastGoCommand = null; this.commandVersion++; return; }
+    }
+
+    postMessage(message){
+      const command = typeof message === "string" ? message : (message && message.command ? message.command : String(message));
+      if (this.terminated) return;
+      this.rememberCommand(command);
+      if (command === "quit") { this.terminate(); return; }
+
+      if (this.restoring || (this.reconnecting && !this.sessionId)) {
+        // Preserve each ready check issued by a caller. In particular, Game Review
+        // waits for uciok, then sends isready and waits for its own readyok.
+        if (command === "isready") {
+          if (this.messageQueue.length < 200) this.messageQueue.push(command);
+          return;
+        }
+        // The current UCI state is retained above and replayed after readyok.
+        // Non-stateful extension commands are kept for the recovered session.
+        const replayable = command === "uci" || command === "stop" || command === "ucinewgame" || /^setoption\s+/i.test(command) || /^position\s+/i.test(command) || /^go(?:\s|$)/i.test(command);
+        if (!replayable && this.messageQueue.length < 200) this.messageQueue.push(command);
+        return;
+      }
+      if (!this.isReady || !this.sessionId) {
+        if (this.messageQueue.length >= 200) { this.dispatchError(new Error("Remote engine command queue limit reached.")); return; }
+        this.messageQueue.push(command);
+      } else this.executeCommand(command);
+    }
+
+    executeCommand(command){
+      if (!this.sessionId || this.terminated) return;
+      try {
+        if (command === "quit") { this.terminate(); return; }
+        if (command === "stop") { this.connection.stopSession(this.sessionId, this.generation); return; }
+        this.connection.sendUci(this.sessionId, this.generation, command);
+      } catch(error) {
+        // A lost socket is recoverable; don't make the host engine tear down this worker.
+        if (!this.connection.ws || this.connection.ws.readyState !== WebSocket.OPEN || this.connection.status !== "authenticated") {
+          this.handleConnectionLost(error);
+          return;
+        }
+        this.dispatchError(error);
+      }
+    }
+
+    replayLatestState(){
+      if (!this.sessionId || this.terminated || !this.connection.ws || this.connection.status !== "authenticated") return;
+      try {
+        this.optionCommands.forEach(command => this.connection.sendUci(this.sessionId, this.generation, command));
+        if (this.hasNewGameCommand) this.connection.sendUci(this.sessionId, this.generation, "ucinewgame");
+        if (this.lastPositionCommand) this.connection.sendUci(this.sessionId, this.generation, this.lastPositionCommand);
+        if (this.lastGoCommand) this.connection.sendUci(this.sessionId, this.generation, this.lastGoCommand);
+        while (this.messageQueue.length && !this.terminated) this.executeCommand(this.messageQueue.shift());
+      } catch(error) { this.dispatchError(error); }
+    }
+
+    dispatchMessage(message){
+      if (this.terminated) return;
+      const line = message && message.data;
+      if (typeof line === "string" && line.indexOf("bestmove") === 0) this.lastGoCommand = null;
+      const event = { data: line };
+
+      if (this.restoring && line === "readyok") {
+        // Let the existing app handler process readyok first. Any fresh position/go
+        // it sends is captured, then the newest state is replayed once.
+        this.isReady = true;
+        const beforeDispatchVersion = this.commandVersion;
+        if (typeof this.onmessage === "function") { try { this.onmessage(event); } catch(error) { console.error(error); } }
+        this.listeners.message.forEach(callback => { try { callback(event); } catch(error) { console.error(error); } });
+        setTimeout(() => {
+          if (this.terminated || !this.restoring) return;
+          this.restoring = false;
+          this.reconnecting = false;
+          this.replayLatestState();
+          this.notifyConnection("reconnected", { sessionId: this.sessionId, commandsChangedDuringRestore: this.commandVersion !== beforeDispatchVersion });
+          console.info("[Olympus " + this.moduleId + "] Remote Stockfish session recovered; analysis state restored.");
+        }, 0);
+        return;
+      }
+
+      if (typeof this.onmessage === "function") { try { this.onmessage(event); } catch(error) { console.error(error); } }
+      this.listeners.message.forEach(callback => { try { callback(event); } catch(error) { console.error(error); } });
+    }
+
+    dispatchError(error){
+      if (this.terminated) return;
+      const event = { message: error && error.message ? error.message : String(error), error: error };
+      this.notifyConnection("failed", event);
+      if (typeof this.onerror === "function") { try { this.onerror(event); } catch(e) {} }
+      this.listeners.error.forEach(callback => { try { callback(event); } catch(e) {} });
+    }
+    addEventListener(type, callback){ if (this.listeners[type] && typeof callback === "function") this.listeners[type].push(callback); }
+    removeEventListener(type, callback){ if (this.listeners[type]) this.listeners[type] = this.listeners[type].filter(fn => fn !== callback); }
+    terminate(){
+      if (this.terminated) return;
+      this.terminated = true;
+      this.isReady = false;
+      this.reconnecting = false;
+      this.restoring = false;
+      this.messageQueue.length = 0;
+      this.connection.unregisterWorker(this.workerKey);
+      if (this.sessionId) this.connection.closeSession(this.sessionId);
+      this.sessionId = null;
+    }
+  }
+
+  window.OlympusEngineModes = {
+    getMode: getMode,
+    setMode: setMode,
+    isServer: function(moduleId){ return getMode(moduleId) === "server"; },
+    getServerUrl: function(){ return window.OLYMPUS_ENGINE_SERVER_URL; },
+    setServerUrl: function(url){
+      if (!/^wss:\/\//i.test(String(url || ""))) throw new Error("The Olympus engine URL must use wss:// in production.");
+      window.OLYMPUS_ENGINE_SERVER_URL = String(url);
+      if (sharedConnection.status !== "disconnected") throw new Error("Change the engine URL before opening remote engine sessions.");
+      sharedConnection.serverUrl = String(url);
+    },
+    getConnection: function(){ return sharedConnection; },
+    createWorker: function(moduleId, options){
+      if (!VALID_MODULES.has(moduleId)) throw new Error("Unknown Olympus engine module: " + moduleId);
+      return new OlympusRemoteStockfishWorker(Object.assign({}, options || {}, { moduleId: moduleId, connection: sharedConnection }));
+    }
+  };
+  window.OlympusRemoteStockfishWorker = OlympusRemoteStockfishWorker;
+})();
+</script>
+
 </head>
 <body>
 
@@ -54819,6 +55411,14 @@ title="Voice volume"
   </div>
 
   <div id="studySfSettings" class="sf-settings" style="display:none">
+    <div class="olympus-engine-mode-row">
+      <label for="studyEngineModeSelect">Engine environment</label>
+      <select id="studyEngineModeSelect" aria-label="Study engine environment">
+        <option value="local">🖥 Local Analysis</option>
+        <option value="server">☁️ Server Analysis</option>
+      </select>
+      <span id="studyEngineModeNote" class="olympus-engine-mode-note">Local Stockfish runs on this device. Server mode uses the authenticated Olympus remote engine.</span>
+    </div>
     <div class="sf-set-row">
       <label for="sfLines">Multiple lines</label>
       <input id="sfLines" type="range" min="1" max="10" step="1">
@@ -56333,6 +56933,14 @@ data-role="admin-only">
   </div>
 
   <div id="lpSfSettings" class="lpx-settings" style="display:none">
+    <div class="olympus-engine-mode-row lpx-engine-mode-row">
+      <label for="lpSfEngineModeSelect">Engine environment</label>
+      <select id="lpSfEngineModeSelect" aria-label="Classroom engine environment">
+        <option value="local">🖥 Local Analysis</option>
+        <option value="server">☁️ Server Analysis</option>
+      </select>
+      <span id="lpSfEngineModeNote" class="olympus-engine-mode-note">Local Stockfish runs on this device. Server mode uses the authenticated Olympus remote engine.</span>
+    </div>
     <div class="lpx-set-row"><label for="lpSfLines">Multiple lines</label><input id="lpSfLines" type="range" min="1" max="10" step="1"><span id="lpSfLinesVal" class="lpx-val"></span></div>
     <div class="lpx-set-row"><label for="lpSfTime">Search time</label><input id="lpSfTime" type="range" min="5" max="65" step="5" title="Above 60s the search runs until you move (infinite)"><span id="lpSfTimeVal" class="lpx-val"></span></div>
     <div class="lpx-set-row"><label for="lpSfThreads">Threads</label><input id="lpSfThreads" type="range" min="1" max="1" step="1"><span id="lpSfThreadsVal" class="lpx-val"></span></div>
@@ -115140,6 +115748,14 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
             <summary>⚙️ Engine controls (cloud · threads · depth)</summary>
             <div class="ogr-adv-body">
 
+              <div class="ogr-field ogr-engine-mode">
+                <span>Stockfish execution</span>
+                <select id="ogrEngineModeSel" aria-label="Game Review Stockfish execution">
+                  <option value="local">🖥 Local Stockfish</option>
+                  <option value="server">☁️ Server Stockfish</option>
+                </select>
+              </div>
+
               <div class="ogr-field">
                 <span>Evaluation source</span>
                 <select id="ogrSourceSel">
@@ -115359,7 +115975,8 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
   const cfg = {
     preset: "fast",
     seconds: 30,
-    source: "hybrid",     /* hybrid | local */
+    source: "hybrid",     /* hybrid | local; cloud evaluation preference only */
+    engineMode: "local", /* local | server; Stockfish execution location */
     workers: 0,           /* 0 = auto */
     hashMb: 0,            /* 0 = auto */
     depthCap: 0,          /* 0 = auto (engine stops by time) */
@@ -115375,6 +115992,7 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
       if (s.seconds >= 5 && s.seconds <= 300) cfg.seconds = Math.round(s.seconds / 5) * 5;
       if (s.preset === "custom" || PRESETS[s.preset]) cfg.preset = s.preset;
       if (s.source === "hybrid" || s.source === "local") cfg.source = s.source;
+      if (s.engineMode === "local" || s.engineMode === "server") cfg.engineMode = s.engineMode;
       if (s.workers >= 0 && s.workers <= MAX_WORKERS) cfg.workers = s.workers | 0;
       if (s.hashMb === 0 || HASH_CHOICES.indexOf(s.hashMb) >= 0) cfg.hashMb = s.hashMb | 0;
       if (s.depthCap === 0 || DEPTH_CHOICES.indexOf(s.depthCap) >= 0) cfg.depthCap = s.depthCap | 0;
@@ -115383,6 +116001,7 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
       });
     } catch (e) {}
   })();
+  if (window.OlympusEngineModes) window.OlympusEngineModes.setMode("game-review", cfg.engineMode);
 
   function saveSettings() {
     try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(cfg)); } catch (e) {}
@@ -115405,11 +116024,17 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
     const totalMs = sec * 1000;
     const safety = Math.max(500, Math.min(2500, totalMs * 0.05));
 
-    const workers = c.workers > 0 ? Math.min(MAX_WORKERS, c.workers) : AUTO_WORKERS;
-    const threads = CAN_THREAD ? Math.max(1, Math.floor(AUTO_WORKERS / workers)) : 1;
+    const remoteEngine = c.engineMode === "server";
+    const autoWorkers = remoteEngine ? MAX_WORKERS : AUTO_WORKERS;
+    const workers = c.workers > 0 ? Math.min(MAX_WORKERS, c.workers) : autoWorkers;
+    // Remote Game Review uses separate one-thread server sessions by default.
+    // This keeps eight parallel lanes independent without multiplying server
+    // thread allocations by the viewer's local hardwareConcurrency.
+    const threads = remoteEngine ? 1 : (CAN_THREAD ? Math.max(1, Math.floor(AUTO_WORKERS / workers)) : 1);
     const hashMb = c.hashMb > 0 ? c.hashMb : (sec <= 30 ? 32 : sec <= 120 ? 64 : 128);
 
     return {
+      engineMode: remoteEngine ? "server" : "local",
       sec: sec,
       totalMs: totalMs,
       softMs: totalMs - safety,          /* normal search ends here */
@@ -116814,12 +117439,15 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
      STOCKFISH WORKER WRAPPER
   ========================================================= */
 
-  function EngineWorker(threaded) {
+  function EngineWorker(threaded, remoteMode, hashMb, threads) {
 
     const self = this;
 
     this.threaded = !!threaded;
-    this.worker = new Worker(this.threaded ? STOCKFISH_THREADED : STOCKFISH_SINGLE);
+    this.remote = !!remoteMode;
+    this.worker = this.remote
+      ? window.OlympusEngineModes.createWorker("game-review", { mode: "batch", options: { multiPV: 1, hashMb: hashMb || 32, threads: threads || 1 } })
+      : new Worker(this.threaded ? STOCKFISH_THREADED : STOCKFISH_SINGLE);
     this.waiter = null;
     this.job = null;
     this.dead = false;
@@ -116837,21 +117465,64 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
       self.dead = true;
       self.settleAll();
     };
+
+    // A temporary server interruption must not consume a batch job's search
+    // timeout while its remote session is being restored.
+    this.worker.onconnectionchange = function (event) {
+      if (!self.remote || !event) return;
+      if (event.state === "disconnected" || event.state === "restoring") self.pauseForConnection();
+      else if (event.state === "reconnected") self.resumeAfterConnection();
+    };
   }
+
+  EngineWorker.prototype.pauseForConnection = function () {
+    const pause = function (item) {
+      if (!item || !item.timer) return;
+      item.remainingMs = Math.max(0, (item.deadlineAt || Date.now()) - Date.now());
+      clearTimeout(item.timer);
+      item.timer = null;
+    };
+    pause(this.waiter);
+    pause(this.job);
+  };
+
+  EngineWorker.prototype.resumeAfterConnection = function () {
+    const arm = function (item, callback) {
+      if (!item || item.timer || typeof callback !== "function") return;
+      const remaining = Math.max(0, Number.isFinite(item.remainingMs) ? item.remainingMs : 0);
+      item.deadlineAt = Date.now() + remaining;
+      item.timer = setTimeout(callback, remaining);
+    };
+    const self = this;
+    if (this.waiter) {
+      const waiter = this.waiter;
+      arm(waiter, function () {
+        if (self.waiter === waiter) self.waiter = null;
+        waiter.timer = null;
+        waiter.reject(new Error("Stockfish did not answer in time"));
+      });
+    }
+    if (this.job && typeof this.job.armTimer === "function" && !this.job.timer) {
+      const job = this.job;
+      job.armTimer(Number.isFinite(job.remainingMs) ? job.remainingMs : 0, job.timeoutStage || 0);
+    }
+  };
 
   EngineWorker.prototype.settleAll = function () {
 
     if (this.waiter) {
       const w = this.waiter;
       this.waiter = null;
-      clearTimeout(w.timer);
+      if (w.timer) clearTimeout(w.timer);
+      w.timer = null;
       w.reject(new Error("Stockfish worker error"));
     }
 
     if (this.job) {
       const j = this.job;
       this.job = null;
-      clearTimeout(j.timer);
+      if (j.timer) clearTimeout(j.timer);
+      j.timer = null;
       j.finish(null);
     }
   };
@@ -116875,10 +117546,11 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
     const self = this;
 
     return new Promise(function (resolve, reject) {
-      const w = { re: re, resolve: resolve, reject: reject, timer: null };
+      const w = { re: re, resolve: resolve, reject: reject, timer: null, remainingMs: timeoutMs, deadlineAt: Date.now() + timeoutMs };
 
       w.timer = setTimeout(function () {
         if (self.waiter === w) self.waiter = null;
+        w.timer = null;
         reject(new Error("Stockfish did not answer in time"));
       }, timeoutMs);
 
@@ -116896,7 +117568,7 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
     this.setOpt("MultiPV", "1");
     this.setOpt("Hash", hashMb);
 
-    if (this.threaded) this.setOpt("Threads", Math.max(1, threads));
+    if (this.remote || this.threaded) this.setOpt("Threads", Math.max(1, threads));
   };
 
   EngineWorker.prototype.init = async function (hashMb, threads) {
@@ -116927,7 +117599,8 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
     if (this.waiter && this.waiter.re.test(line)) {
       const w = this.waiter;
       this.waiter = null;
-      clearTimeout(w.timer);
+      if (w.timer) clearTimeout(w.timer);
+      w.timer = null;
       w.resolve(line);
       return;
     }
@@ -116968,7 +117641,8 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
 
     if (bm) {
       this.job = null;
-      clearTimeout(job.timer);
+      if (job.timer) clearTimeout(job.timer);
+      job.timer = null;
       job.finish(bm[1]);
     }
   };
@@ -117010,16 +117684,24 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
       };
 
       /* safety: ask the engine to stop, and if it still stays silent give up on it */
-      job.timer = setTimeout(function () {
-        self.send("stop");
+      job.timeoutStage = 0;
+      job.armTimer = function (remainingMs, stage) {
+        job.timeoutStage = stage;
+        job.remainingMs = Math.max(0, remainingMs);
+        job.deadlineAt = Date.now() + job.remainingMs;
         job.timer = setTimeout(function () {
-          if (self.job === job) {
+          job.timer = null;
+          if (stage === 0) {
+            self.send("stop");
+            job.armTimer(1500, 1);
+          } else if (self.job === job) {
             self.job = null;
             self.dead = true;             /* a silent engine is replaced */
             job.finish(null);
           }
-        }, 1500);
-      }, o.movetime + 2000);
+        }, job.remainingMs);
+      };
+      job.armTimer(o.movetime + 2000, 0);
 
       self.job = job;
 
@@ -117070,24 +117752,25 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
     },
 
     /* calls are queued, so a prewarm and a real run never create duplicate workers */
-    ensure: function (want, hashMb, threads) {
+    ensure: function (want, hashMb, threads, engineMode) {
       const self = this;
-      const go = function () { return self.ensureNow(want, hashMb, threads); };
+      const go = function () { return self.ensureNow(want, hashMb, threads, engineMode || "local"); };
       this.lock = (this.lock || Promise.resolve()).then(go, go);
       return this.lock;
     },
 
     /* returns the ready workers (may be fewer than wanted, never throws unless none can start) */
-    ensureNow: async function (want, hashMb, threads) {
+    ensureNow: async function (want, hashMb, threads, engineMode) {
 
       this.cancelIdle();
 
-      const wantThreaded = threads > 1 && CAN_THREAD && !threadedFailed;
+      const remoteMode = engineMode === "server";
+      const wantThreaded = !remoteMode && threads > 1 && CAN_THREAD && !threadedFailed;
 
       this.list = this.list.filter(function (w) { return !w.dead; });
 
       this.list = this.list.filter(function (w) {
-        if (w.threaded !== wantThreaded) { w.terminate(); return false; }
+        if (!!w.remote !== remoteMode || w.threaded !== wantThreaded) { w.terminate(); return false; }
         return true;
       });
 
@@ -117097,7 +117780,7 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
 
       while (this.list.length + fresh.length < want) {
         try {
-          fresh.push(new EngineWorker(wantThreaded));
+          fresh.push(new EngineWorker(wantThreaded, remoteMode, hashMb, threads));
         } catch (e) {
           break;                              /* creating a Worker can throw (for example on file://) */
         }
@@ -117120,7 +117803,7 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
 
       if (!this.list.length && wantThreaded) {
         /* multi-thread build missing or broken: silently fall back to single-thread */
-        return this.ensureNow(want, hashMb, 1);
+        return this.ensureNow(want, hashMb, 1, "local");
       }
 
       return this.list.slice();
@@ -117130,7 +117813,7 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
     prewarm: function (plan) {
       if (currentRun) return;
       const p = plan || makePlan(cfg);
-      this.ensure(p.workers, p.hashMb, p.threads).then(function () {
+      this.ensure(p.workers, p.hashMb, p.threads, p.engineMode).then(function () {
         if (!currentRun) Pool.scheduleIdle();
       }).catch(function () {});
     }
@@ -117378,7 +118061,7 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
     /* ---------- engine start-up ---------- */
     report("Starting Stockfish…");
 
-    const poolPromise = Pool.ensure(plan.workers, plan.hashMb, plan.threads);
+    const poolPromise = Pool.ensure(plan.workers, plan.hashMb, plan.threads, plan.engineMode);
 
     /* cloud-only answers may already cover everything: wait for both before deciding */
     ready = await Promise.race([poolPromise, forced.then(function () { return []; })]);
@@ -118878,6 +119561,7 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
   const secSlider = $("ogrSecSlider");
   const presetRow = $("ogrPresetRow");
   const sourceSel = $("ogrSourceSel");
+  const engineModeSel = $("ogrEngineModeSel");
   const workersSel = $("ogrWorkersSel");
   const hashSel = $("ogrHashSel");
   const depthSel = $("ogrDepthSel");
@@ -118919,6 +119603,13 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
     });
 
     sourceSel.value = cfg.source;
+    if (engineModeSel) engineModeSel.value = cfg.engineMode;
+    // Keep the existing evaluation-source setting and values, but describe
+    // the engine fallback accurately for the selected execution environment.
+    const hybridOption = sourceSel.querySelector('option[value="hybrid"]');
+    const engineOnlyOption = sourceSel.querySelector('option[value="local"]');
+    if (hybridOption) hybridOption.textContent = cfg.engineMode === "server" ? "☁️ Cloud + Server (strongest)" : "☁️ Cloud + Local (strongest)";
+    if (engineOnlyOption) engineOnlyOption.textContent = cfg.engineMode === "server" ? "🖥 Server only (cloud off)" : "🖥 Local only (offline)";
     workersSel.value = String(cfg.workers);
     hashSel.value = String(cfg.hashMb);
     depthSel.value = String(cfg.depthCap);
@@ -118935,24 +119626,31 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
     planTextEl.textContent =
       "≈ depth " + p.targetDepth + "+ per position · " +
       p.workers + (p.workers === 1 ? " worker" : " workers") +
-      (p.threads > 1 ? " × " + p.threads + " threads" : "") +
+      (p.threads > 1 ? " × " + p.threads + " threads" : (p.engineMode === "server" ? " · remote 1-thread lanes" : "")) +
       " · " + p.hashMb + " MB each · " +
       (cfg.source === "hybrid" ? "cloud on" : "cloud off") +
-      (cfg.deepen ? " · critical-move deepening" : "");
+      (cfg.deepen ? " · critical-move deepening" : "") +
+      (p.engineMode === "server" ? " · SERVER STOCKFISH" : " · LOCAL STOCKFISH");
   }
 
-  fillSelect(workersSel, [[0, "Auto (" + AUTO_WORKERS + ")"]].concat(
-    Array.from({ length: MAX_WORKERS }, function (_, k) {
-      return [k + 1, String(k + 1) + (k + 1 === 1 ? " worker" : " workers")];
-    })
-  ));
+  function refreshWorkerChoices(){
+    const autoCount = cfg.engineMode === "server" ? MAX_WORKERS : AUTO_WORKERS;
+    fillSelect(workersSel, [[0, "Auto (" + autoCount + ")"]].concat(
+      Array.from({ length: MAX_WORKERS }, function (_, k) {
+        return [k + 1, String(k + 1) + (k + 1 === 1 ? " worker" : " workers")];
+      })
+    ));
+    workersSel.value = String(cfg.workers);
+    workersSel.title = cfg.engineMode === "server"
+      ? "Remote Stockfish sessions are scheduled by the Olympus server; server admission limits still apply."
+      : (CAN_THREAD ? "Fewer workers = more threads per worker (multi-thread engine active)." : "Multi-thread needs cross-origin isolation (COOP/COEP headers). Parallel workers are used instead.");
+  }
+  refreshWorkerChoices();
 
   fillSelect(hashSel, [[0, "Auto"]].concat(HASH_CHOICES.map(function (h) { return [h, h + " MB"]; })));
   fillSelect(depthSel, [[0, "Auto (time decides)"]].concat(DEPTH_CHOICES.map(function (d) { return [d, "Depth " + d]; })));
 
-  workersSel.title = CAN_THREAD
-    ? "Fewer workers = more threads per worker (multi-thread engine active)."
-    : "Multi-thread needs cross-origin isolation (COOP/COEP headers). Parallel workers are used instead.";
+
 
   function setPreset(name) {
     cfg.preset = name;
@@ -118981,6 +119679,21 @@ if (!document.querySelector(".nav-btn:not(#chess3dNavBtn)")) { sec.classList.rem
   });
 
   sourceSel.addEventListener("change", function () { cfg.source = sourceSel.value; saveSettings(); paintSettings(); });
+  if (engineModeSel) {
+    engineModeSel.value = cfg.engineMode;
+    engineModeSel.addEventListener("change", function () {
+      const nextMode = engineModeSel.value === "server" ? "server" : "local";
+      if (nextMode === cfg.engineMode) return;
+      if (analysing) cancelAnalysis();
+      Pool.terminateAll();
+      cfg.engineMode = nextMode;
+      if (window.OlympusEngineModes) window.OlympusEngineModes.setMode("game-review", nextMode);
+      saveSettings();
+      refreshWorkerChoices();
+      paintSettings();
+      showMessage(nextMode === "server" ? "Game Review will use remote Stockfish workers. Start Analyse to begin a new run." : "Game Review will use local Stockfish workers. Start Analyse to begin a new run.", "info");
+    });
+  }
   workersSel.addEventListener("change", function () { cfg.workers = Number(workersSel.value) || 0; saveSettings(); paintSettings(); });
   hashSel.addEventListener("change", function () { cfg.hashMb = Number(hashSel.value) || 0; saveSettings(); paintSettings(); });
   depthSel.addEventListener("change", function () { cfg.depthCap = Number(depthSel.value) || 0; saveSettings(); paintSettings(); });
@@ -160182,7 +160895,7 @@ const studyMaxThreads = studyCanThread
 let studyThreadedOK = studyCanThread;     // flips to false if the threaded worker fails to start
 let studyEngineThreaded = false;
 let studyAppliedOpts = {};
-const studyCfg = { lines: 5, timeSec: 30, threads: studyMaxThreads, hashMb: 128, tablebase: true, cache: true, wiki: false, openingEco: false, showEvalBar: false, variationHiding: false, showBestMoveArrows: false, showVariationArrows: false };
+const studyCfg = { lines: 5, timeSec: 30, threads: studyMaxThreads, serverThreads: 4, hashMb: 128, tablebase: true, cache: true, wiki: false, openingEco: false, showEvalBar: false, variationHiding: false, showBestMoveArrows: false, showVariationArrows: false };
 let studyThreatMode = false;
 let studyThreatFen = null;
 let studyThreatBaseFen = null;
@@ -160194,6 +160907,7 @@ try {
   if (saved.lines >= 1 && saved.lines <= 10) studyCfg.lines = saved.lines | 0;
   if (saved.timeSec >= 5 && saved.timeSec <= 65) studyCfg.timeSec = saved.timeSec | 0;   // above 60 = infinite
   if (saved.threads >= 1) studyCfg.threads = Math.min(studyMaxThreads, saved.threads | 0);
+  if (saved.serverThreads >= 1 && saved.serverThreads <= 16) studyCfg.serverThreads = saved.serverThreads | 0;
   if (STUDY_HASH_STEPS.includes(saved.hashMb)) studyCfg.hashMb = saved.hashMb;
   if (typeof saved.tablebase === "boolean") studyCfg.tablebase = saved.tablebase;
   if (typeof saved.cache === "boolean") studyCfg.cache = saved.cache;
@@ -160221,7 +160935,8 @@ function studyApplyEngineOptions() {
     "Hash": String(studyCfg.hashMb),
     "MultiPV": String(studyCfg.lines)
   };
-  if (studyEngineThreaded) want["Threads"] = String(Math.max(1, Math.min(studyMaxThreads, studyCfg.threads)));
+  if (window.OlympusEngineModes && window.OlympusEngineModes.isServer("study")) want["Threads"] = String(Math.max(1, Math.min(16, studyCfg.serverThreads || 4)));
+  else if (studyEngineThreaded) want["Threads"] = String(Math.max(1, Math.min(studyMaxThreads, studyCfg.threads)));
   for (const k in want) {
     if (studyAppliedOpts[k] !== want[k]) {
       studyEngine.postMessage("setoption name " + k + " value " + want[k]);
@@ -160231,16 +160946,76 @@ function studyApplyEngineOptions() {
 }
 
 
+function studyChangeEngineMode(mode) {
+  if (!window.OlympusEngineModes || (mode !== "local" && mode !== "server")) return;
+  const previous = window.OlympusEngineModes.getMode("study");
+  if (previous === mode) return;
+  // Persist the currently active source's latest PV before mode changes clear it.
+  // studySaveLocalToCache routes to the LOCAL or SERVER cache using the old mode.
+  studySaveLocalToCache();
+  window.OlympusEngineModes.setMode("study", mode);
+  const wasEnabled = !!studyEngineEnabled;
+  studyEngineGeneration++;
+  try { if (studyEngine) { studyEngine.postMessage("stop"); studyEngine.terminate(); } } catch (e) {}
+  studyEngine = null; studyEngineReady = false; studyEngineInitializing = false;
+  studyEngineSearching = false; studyEngineWaitingForStop = false;
+  studyEngineSearchFen = null; studyEnginePendingSearch = null; studyEnginePendingAnalysis = null;
+  studyPV = {}; studyLastDepth = 0; studyAppliedOpts = {};
+  const depth = document.getElementById("studyDepth"); if (depth) depth.textContent = "--";
+  const lines = document.getElementById("studyPVLines"); if (lines) lines.innerHTML = "";
+  const badge = document.getElementById("studyEngineSrc"); if (badge) { badge.textContent = mode === "server" ? "SERVER" : "LOCAL"; badge.title = mode === "server" ? "Stockfish calculations run on the remote Olympus server." : "Stockfish calculations run locally on this device."; }
+  if (window.__olympusRefreshStudyEngineModeUI) window.__olympusRefreshStudyEngineModeUI();
+  if (wasEnabled) { initStudyEngine(); analyzeStudyPosition(); }
+}
+
 function initStudyEngine() {
   if (studyEngine) return; // ONE persistent worker for the whole session
 
-  studyEngineThreaded = studyThreadedOK;
+  const remoteMode = !!(window.OlympusEngineModes && window.OlympusEngineModes.isServer("study"));
+  studyEngineThreaded = remoteMode ? true : studyThreadedOK;
   studyAppliedOpts = {};
-  studyEngine = new Worker(
-    studyEngineThreaded ? "./stockfish/stockfish-19-lite.js" : "./stockfish/stockfish-19-lite-single.js"
-  );
-  // If the multi-thread build is missing/broken, silently fall back to single-thread.
-  studyEngine.onerror = () => {
+  studyEngine = remoteMode
+    ? window.OlympusEngineModes.createWorker("study", { mode: "interactive", options: { multiPV: studyCfg.lines, hashMb: studyCfg.hashMb, threads: studyCfg.serverThreads || 4 } })
+    : new Worker(studyEngineThreaded ? "./stockfish/stockfish-19-lite.js" : "./stockfish/stockfish-19-lite-single.js");
+
+  // Preserve the last displayed Server evaluation as a depth floor during an
+  // automatic WebSocket recovery. The remote worker restarts Stockfish from
+  // the remembered FEN/go command; ignore its shallow warm-up output until it
+  // reaches the last displayed depth, then let fresh PVs replace the snapshot.
+  if (remoteMode && studyEngine) {
+    studyEngine.onconnectionchange = (event) => {
+      if (!event || !studyEngineEnabled) return;
+      if (event.state === "disconnected" || event.state === "restoring") {
+        const checkpointFen = studyEngineSearchFen || (studyChess && studyChess.fen());
+        const checkpointDepth = Number(studyLastDepth) || 0;
+        if (checkpointFen && checkpointDepth > 0 && studyPV && Object.keys(studyPV).length) {
+          // Persist the latest useful server snapshot before the new process starts.
+          // The cache helper enforces the same minimum-depth/cache-enabled rules.
+          studySaveServerToCache(checkpointFen, true);
+          studyServerCacheOverlayDepth = Math.max(studyServerCacheOverlayDepth || 0, checkpointDepth);
+          console.info("[Olympus Study] Keeping saved server evaluation visible during reconnect:", {
+            depth: studyServerCacheOverlayDepth,
+            fen: checkpointFen
+          });
+        }
+      } else if (event.state === "reconnected") {
+        console.info("[Olympus Study] Remote session reconnected; retaining the previous evaluation until the new search catches up.");
+      }
+    };
+  }
+
+  // A remote failure must remain a visible server error; never silently switch to local CPU.
+  // Local threaded builds retain their original single-thread recovery behaviour.
+  studyEngine.onerror = (event) => {
+    if (remoteMode) {
+      console.error("[Olympus Study] Remote Stockfish connection failed:", event && event.message ? event.message : event);
+      try { if (studyEngine) studyEngine.terminate(); } catch (e) {}
+      studyEngine = null; studyEngineReady = false; studyEngineInitializing = false;
+      studyEngineSearching = false; studyEngineWaitingForStop = false;
+      const badge = document.getElementById("studyEngineSrc");
+      if (badge) { badge.textContent = "SERVER ERROR"; badge.title = "Remote Stockfish is unavailable. Check server URL, Supabase authentication and WebSocket status."; }
+      return;
+    }
     if (!studyEngineThreaded) return;
     studyThreadedOK = false;
     try { studyEngine.terminate(); } catch (e) {}
@@ -160562,6 +161337,7 @@ function analyzeStudyPosition() {
   // ☁️ Hybrid: fire the Lichess cloud-eval request immediately (parallel to local search)
   studyLastDepth = 0;
   studyPV = {};
+  studyServerCacheOverlayDepth = 0;
   studyRenderEngineArrows({});
   let studyIsOver = false;
   try { studyIsOver = studyChess.game_over(); } catch (e) {}
@@ -160569,6 +161345,11 @@ function analyzeStudyPosition() {
   // callback BEFORE the reset below (eval "…", depth "0"), which wiped the cloud eval/depth.
   // So: invalidate the old lookup now, and start the new one once this function has finished.
   studyCloudToken++; studyCloud = null;
+  // Show a saved remote evaluation immediately while the new server search warms up.
+  // The generation guard prevents a late IndexedDB read from painting an older position.
+  if (window.OlympusEngineModes && window.OlympusEngineModes.isServer("study") && studyCfg.cache) {
+    studyRestoreServerCache(fen, generation);
+  }
   if (!studyIsOver) {
     Promise.resolve().then(() => {
       if (generation !== studyEngineGeneration || !studyEngineEnabled) return;
@@ -160802,6 +161583,10 @@ function beginStudyEngineSearch() {
   studyEngineSearchIsThreat = !!studyThreatMode;
   studyEngineSearching = true;
   sfxResetLocalCheckpoint(studyLocalCheckpointState, pending.fen);
+  studyServerCheckpointState.fen = pending.fen;
+  studyServerCheckpointState.depth = 0;
+  studyServerCheckpointState.count = 0;
+  studyServerCheckpointState.savedAt = 0;
 
   studyApplyEngineOptions();
   studyEngine.postMessage("position fen " + pending.fen);
@@ -160812,6 +161597,8 @@ function beginStudyEngineSearch() {
 // ===== ENGINE STATE =====
 let studyLastDepth = 0;
 const studyLocalCheckpointState = { fen: null, depth: 0, count: 0, savedAt: 0 };
+const studyServerCheckpointState = { fen: null, depth: 0, count: 0, savedAt: 0 };
+let studyServerCacheOverlayDepth = 0;
 const STUDY_MIN_EVAL_DEPTH = 4; // show the local fallback earlier while it continues searching
 
 // =====================================================
@@ -161067,6 +161854,73 @@ async function sfxCachePut(fen, e) {
       });
       if (++sfxPuts % 200 === 0) sfxPrune(db);
     } catch (err) {}
+  });
+  sfxPutQueues.set(k, job);
+  try { await job; }
+  finally { if (sfxPutQueues.get(k) === job) sfxPutQueues.delete(k); }
+}
+
+
+// Server Stockfish evaluations use a separate IndexedDB key namespace. This
+// prevents a remote result from being mislabeled as LOCAL or overwriting the
+// existing local-engine cache for the same FEN.
+function sfxServerCacheKey(fen, scope) {
+  // Keep the original Study namespace unchanged. Classroom receives its own
+  // namespace so the two modules never overwrite each other's remote snapshots.
+  return sfxKey(fen) + (scope === "classroom" ? "|classroom-server-stockfish" : "|server-stockfish");
+}
+
+async function sfxServerCacheGet(fen, scope) {
+  if (!fen) return null;
+  const rec = await sfxCacheGetByKey(sfxServerCacheKey(fen, scope));
+  return rec && rec.src === "server" ? rec : null;
+}
+
+async function sfxServerCachePut(fen, e, scope) {
+  if (!fen || !e || !Array.isArray(e.rows) || !e.rows.length) return;
+  const k = sfxServerCacheKey(fen, scope);
+  const previous = sfxPutQueues.get(k) || Promise.resolve();
+  const job = previous.catch(() => {}).then(async () => {
+    try {
+      const existing = await sfxCacheGetByKey(k);
+      const depth = Number(e.depth) || 0;
+      const count = e.rows.length;
+      if (existing && existing.src === "server") {
+        const oldDepth = Number(existing.depth) || 0;
+        const oldCount = Number(existing.count) || (existing.rows || []).length;
+        // Keep the stronger snapshot unless the incoming result has advanced
+        // depth or supplies more PV rows at effectively the same depth.
+        if (depth < oldDepth && !(count > oldCount && depth >= oldDepth - 2)) return;
+      }
+      const rec = {
+        k,
+        fen: String(fen),
+        depth,
+        count,
+        reqLines: count,
+        src: "server",
+        rows: e.rows.map(row => ({
+          uci: String(row.uci || "").trim(),
+          cp: typeof row.cp === "number" ? row.cp : null,
+          mate: typeof row.mate === "number" ? row.mate : null
+        })).filter(row => row.uci),
+        t: Date.now()
+      };
+      if (!rec.rows.length) return;
+      sfxMem.set(k, rec);
+      const db = await sfxOpen();
+      if (!db) return;
+      await new Promise(resolve => {
+        try {
+          const tx = db.transaction(SFX_STORE, "readwrite");
+          tx.objectStore(SFX_STORE).put(rec);
+          tx.oncomplete = tx.onerror = tx.onabort = () => resolve();
+        } catch (error) { resolve(); }
+      });
+      if (++sfxPuts % 200 === 0) sfxPrune(db);
+    } catch (error) {
+      console.warn("[Olympus Engine] Could not save server evaluation cache:", error);
+    }
   });
   sfxPutQueues.set(k, job);
   try { await job; }
@@ -161531,15 +162385,111 @@ function sfxSaveLocal(fen, pvStore, depth, lines) {
 
 function sfxSourceBadge(el, kind) {
   if (!el) return;
-  el.textContent = kind === "cloud" ? "CLOUD" : kind === "cache" ? "SAVED" : kind === "tb" ? "TABLEBASE" : kind === "local" ? "LOCAL" : "";
+  el.textContent = kind === "cloud" ? "CLOUD" : kind === "cache" ? "SAVED" : kind === "tb" ? "TABLEBASE" : kind === "server" ? "SERVER" : kind === "local" ? "LOCAL" : "";
   const green = kind === "cloud" || kind === "cache" || kind === "tb";
-  el.style.background = green ? "#629924" : "";
-  el.style.color = green ? "#0e1a04" : "";
+  const remote = kind === "server";
+  el.style.background = green ? "#629924" : remote ? "#315f9c" : "";
+  el.style.color = green ? "#0e1a04" : remote ? "#e8f2ff" : "";
   el.classList.toggle("cloud", green);
+}
+
+function studyServerCacheRows(pvStore, depth, lines) {
+  const rows = [];
+  for (let i = 1; i <= Math.max(1, lines | 0); i++) {
+    const entry = pvStore && pvStore[String(i)];
+    if (!entry || !entry.uci || entry._depth !== depth ||
+        (entry.cp == null && entry.mate == null)) break;
+    rows.push({ uci: entry.uci, cp: entry.cp, mate: entry.mate });
+  }
+  return rows;
+}
+
+function studySaveServerToCache(fen, force) {
+  if (!fen || studyThreatMode || studyEngineSearchIsThreat || !studyCfg.cache) return;
+  if (!(window.OlympusEngineModes && window.OlympusEngineModes.isServer("study"))) return;
+  if (studyCloud && studyCloud.fen && sfxKey(studyCloud.fen) === sfxKey(fen) &&
+      (studyCloud.src === "cloud" || studyCloud.src === "tb")) return;
+  const depth = Number(studyLastDepth) || 0;
+  if (depth < SFX_MIN_LOCAL_DEPTH) return;
+  const rows = studyServerCacheRows(studyPV, depth, studyCfg.lines);
+  if (!rows.length) return;
+  const state = studyServerCheckpointState;
+  const now = Date.now();
+  const advanced = depth >= (state.depth || 0) + 2;
+  const moreRows = depth === state.depth && rows.length > (state.count || 0);
+  const periodic = depth > (state.depth || 0) && now - (state.savedAt || 0) >= 15000;
+  if (!force && !advanced && !moreRows && !periodic) return;
+  state.fen = fen;
+  state.depth = depth;
+  state.count = rows.length;
+  state.savedAt = now;
+  sfxServerCachePut(fen, { depth, rows });
+}
+
+async function studyRestoreServerCache(fen, generation) {
+  if (!fen || !studyCfg.cache || studyThreatMode ||
+      !(window.OlympusEngineModes && window.OlympusEngineModes.isServer("study"))) return false;
+  try {
+    const rec = await sfxServerCacheGet(fen);
+    if (!rec || !rec.rows || !rec.rows.length) return false;
+    if (!studyEngineEnabled || generation !== studyEngineGeneration ||
+        !(window.OlympusEngineModes && window.OlympusEngineModes.isServer("study"))) return false;
+    let currentFen = null;
+    try { currentFen = studyChess && studyChess.fen(); } catch (e) {}
+    if (currentFen && sfxKey(currentFen) !== sfxKey(fen)) return false;
+    if (studyLastDepth > 0 && Object.keys(studyPV || {}).length) return false;
+    if (studyCloud && studyCloud.fen && sfxKey(studyCloud.fen) === sfxKey(fen) &&
+        (studyCloud.src === "cloud" || studyCloud.src === "tb")) return false;
+
+    const restored = {};
+    rec.rows.slice(0, Math.max(1, studyCfg.lines | 0)).forEach((row, index) => {
+      if (!row || !row.uci) return;
+      let line = "";
+      try { line = studyFormatPV(fen, row.uci); } catch (e) {}
+      if (!line) return;
+      const cp = typeof row.cp === "number" ? row.cp : null;
+      const mate = typeof row.mate === "number" ? row.mate : null;
+      restored[String(index + 1)] = {
+        eval: studyRowEval(cp == null ? 0 : cp, mate),
+        line,
+        cp,
+        mate,
+        uci: row.uci,
+        _depth: Number(rec.depth) || 0
+      };
+    });
+    if (!restored["1"]) return false;
+    if (studyLastDepth > 0 && studyLastDepth >= (Number(rec.depth) || 0)) return false;
+
+    studyPV = restored;
+    studyLastDepth = Number(rec.depth) || 0;
+    studyServerCacheOverlayDepth = studyLastDepth;
+    const top = restored["1"];
+    if (top.cp != null || top.mate != null) setStudyEvalBox(top.cp == null ? 0 : top.cp, top.mate);
+    const depthBox = document.getElementById("studyDepth");
+    if (depthBox) depthBox.textContent = String(studyLastDepth);
+    setStudySrcBadge("cache");
+    if (top.uci) {
+      try {
+        const first = studyFirstSan(fen, top.uci);
+        if (first) { window.studyBestMove = first; window.studyBestMoveFen = fen; }
+      } catch (e) {}
+    }
+    renderStudyPVLines();
+    console.info("[Olympus Study] Restored saved server evaluation from IndexedDB:", { depth: studyLastDepth, lines: Object.keys(restored).length });
+    return true;
+  } catch (error) {
+    console.warn("[Olympus Study] Server evaluation cache restore failed:", error);
+    return false;
+  }
 }
 
 function studySaveLocalToCache() {
   if (studyThreatMode || studyEngineSearchIsThreat || !studyCfg.cache) return; // Never store synthetic null-move threat positions
+  if (window.OlympusEngineModes && window.OlympusEngineModes.isServer("study")) {
+    studySaveServerToCache(studyEngineSearchFen, true);
+    return;
+  }
   if (studyCloud && studyCloud.fen && studyEngineSearchFen &&
       sfxKey(studyCloud.fen) === sfxKey(studyEngineSearchFen) &&
       (studyCloud.src === "cloud" || studyCloud.src === "tb")) return;
@@ -163334,17 +164284,25 @@ async function startStudyCloudEval(fen) {
 
   const lines = $("sfLines"), time = $("sfTime"), thr = $("sfThreads"), hash = $("sfHash");
   const linesV = $("sfLinesVal"), timeV = $("sfTimeVal"), thrV = $("sfThreadsVal"), hashV = $("sfHashVal");
+  const engineModeSelect = $("studyEngineModeSelect");
 
   function paint() {
+    const remoteMode = !!(window.OlympusEngineModes && window.OlympusEngineModes.isServer("study"));
+    const maxThreads = remoteMode ? 16 : studyMaxThreads;
+    const currentThreads = remoteMode ? (studyCfg.serverThreads || 4) : studyCfg.threads;
     lines.value = studyCfg.lines;  linesV.textContent = studyCfg.lines + " / 10";
     time.value = studyCfg.timeSec; timeV.textContent = sfxTimeLabel(studyCfg.timeSec);
-    thr.max = studyMaxThreads;     thr.value = studyCfg.threads;
-    thr.disabled = !studyCanThread;
-    thr.title = studyCanThread ? "" : "Multi-thread needs cross-origin isolation (COOP/COEP headers)";
-    thrV.textContent = studyCanThread ? (studyCfg.threads + " / " + studyMaxThreads) : "1 / 1";
+    thr.max = maxThreads; thr.value = Math.min(maxThreads, currentThreads);
+    thr.disabled = !remoteMode && !studyCanThread;
+    thr.title = remoteMode ? "Threads allocated to this remote Stockfish session (server limit applies)." : (studyCanThread ? "" : "Multi-thread needs cross-origin isolation (COOP/COEP headers)");
+    thrV.textContent = remoteMode ? (Math.min(maxThreads, currentThreads) + " / " + maxThreads + " server") : (studyCanThread ? (studyCfg.threads + " / " + studyMaxThreads) : "1 / 1");
     hash.value = STUDY_HASH_STEPS.indexOf(studyCfg.hashMb);
     hashV.textContent = studyCfg.hashMb + "MB";
+    if (engineModeSelect) engineModeSelect.value = remoteMode ? "server" : "local";
+    const note = $("studyEngineModeNote");
+    if (note) note.textContent = remoteMode ? "Stockfish runs on the remote Olympus server. Cloud evaluation and tablebase remain unchanged." : "Stockfish runs on this device. Cloud evaluation and tablebase remain unchanged.";
   }
+  window.__olympusRefreshStudyEngineModeUI = paint;
 
   let t = null;
   function restart() {                        // debounce, then re-run analysis with the new options
@@ -163362,7 +164320,8 @@ async function startStudyCloudEval(fen) {
   if (threatBtn) threatBtn.onclick = () => studySetThreatMode(!studyThreatMode);
   lines.oninput = () => { studyCfg.lines = +lines.value; paint(); renderStudyPVLines(); restart(); };
   time.oninput  = () => { studyCfg.timeSec = +time.value; paint(); restart(); };
-  thr.oninput   = () => { studyCfg.threads = +thr.value; paint(); restart(); };
+  thr.oninput   = () => { if (window.OlympusEngineModes.isServer("study")) studyCfg.serverThreads = +thr.value; else studyCfg.threads = +thr.value; paint(); restart(); };
+  if (engineModeSelect) { engineModeSelect.value = window.OlympusEngineModes.getMode("study"); engineModeSelect.addEventListener("change", () => studyChangeEngineMode(engineModeSelect.value)); }
   hash.oninput  = () => { studyCfg.hashMb = STUDY_HASH_STEPS[+hash.value] || 128; paint(); restart(); };
 
   const tbChk = $("sfTablebase"), cacheChk = $("sfCache"), clearBtn = $("sfCacheClear");
@@ -163466,10 +164425,20 @@ function updateStudyEngineUI(line) {
   /* ================= DEPTH ================= */
   const depthMatch = line.match(/depth (\d+)/);
   if (depthMatch) {
-    studyLastDepth = parseInt(depthMatch[1], 10);
+    const incomingDepth = parseInt(depthMatch[1], 10);
+    if (studyServerCacheOverlayDepth > 0 && incomingDepth < studyServerCacheOverlayDepth) {
+      // Keep the last complete saved server PV visible while the new session
+      // warms up. Do not mix shallow fresh lines with a deeper cached snapshot.
+      return;
+    }
+    if (studyServerCacheOverlayDepth > 0 && incomingDepth >= studyServerCacheOverlayDepth) {
+      studyServerCacheOverlayDepth = 0;
+      studyPV = {};
+    }
+    studyLastDepth = incomingDepth;
     if (!studyCloudWins()) {
       document.getElementById("studyDepth").textContent = studyLastDepth;
-      setStudySrcBadge("local");
+      setStudySrcBadge(window.OlympusEngineModes && window.OlympusEngineModes.isServer("study") ? "server" : "local");
     } else {
       studyReassertCloud();
     }
@@ -163597,7 +164566,11 @@ let evalText = "";
     _depth: studyLastDepth
   };
 
-  if (studyCfg.timeSec > 60 && studyEngineSearching) {
+  if (window.OlympusEngineModes && window.OlympusEngineModes.isServer("study")) {
+    // Checkpoint remote PVs every meaningful depth advance / interval, including
+    // finite timed searches, so an interruption cannot discard the last useful eval.
+    studySaveServerToCache(analysisFen, false);
+  } else if (studyCfg.timeSec > 60 && studyEngineSearching) {
     const studyHigherSourceActive = !!(studyCloud && studyCloud.fen &&
       sfxKey(studyCloud.fen) === sfxKey(analysisFen) &&
       (studyCloud.src === "cloud" || studyCloud.src === "tb"));
@@ -254602,9 +255575,11 @@ let lpSfSearchIsThreat = false;
 let lpSfWaitingForStop = false;
 let lpSfPendingSearch = null;       // { gen, fen } queued until old search stops
 let lpSfPendingStart = null;        // { gen, fen } queued until engine is ready
-let lpSfPV = {};                    // local PV rows
+let lpSfPV = {};                    // active-engine PV rows (local or server)
 let lpSfLastDepth = 0;
 const lpSfLocalCheckpointState = { fen: null, depth: 0, count: 0, savedAt: 0 };
+const lpSfServerCheckpointState = { fen: null, depth: 0, count: 0, savedAt: 0 };
+let lpSfServerCacheOverlayDepth = 0;
 let lpSfRenderScheduled = false;
 
 let lpSfCloud = null;               // { fen, depth, pv, count }
@@ -254619,7 +255594,7 @@ let lpSfThreaded = false;
 let lpSfAppliedOpts = {};
 let lpSfUiWired = false;
 
-const lpSfCfg = { lines: 5, timeSec: 30, threads: studyMaxThreads, hashMb: 128, tablebase: true, cache: true, wiki: false, showEvalBar: false };
+const lpSfCfg = { lines: 5, timeSec: 30, threads: studyMaxThreads, serverThreads: 4, hashMb: 128, tablebase: true, cache: true, wiki: false, showEvalBar: false };
 let lpSfThreatMode = false;
 let lpSfThreatFen = null;
 let lpSfThreatBaseFen = null;
@@ -254631,6 +255606,7 @@ try {
   if (saved.lines >= 1 && saved.lines <= 10) lpSfCfg.lines = saved.lines | 0;
   if (saved.timeSec >= 5 && saved.timeSec <= 65) lpSfCfg.timeSec = saved.timeSec | 0;   // above 60 = infinite
   if (saved.threads >= 1) lpSfCfg.threads = Math.min(studyMaxThreads, saved.threads | 0);
+  if (saved.serverThreads >= 1 && saved.serverThreads <= 16) lpSfCfg.serverThreads = saved.serverThreads | 0;
   if (STUDY_HASH_STEPS.includes(saved.hashMb)) lpSfCfg.hashMb = saved.hashMb;
   if (typeof saved.tablebase === "boolean") lpSfCfg.tablebase = saved.tablebase;
   if (typeof saved.cache === "boolean") lpSfCfg.cache = saved.cache;
@@ -254662,7 +255638,8 @@ function lpSfApplyOptions() {
     "Hash": String(lpSfCfg.hashMb),
     "MultiPV": String(lpSfCfg.lines)
   };
-  if (lpSfThreaded) want["Threads"] = String(Math.max(1, Math.min(studyMaxThreads, lpSfCfg.threads)));
+  if (window.OlympusEngineModes && window.OlympusEngineModes.isServer("classroom")) want["Threads"] = String(Math.max(1, Math.min(16, lpSfCfg.serverThreads || 4)));
+  else if (lpSfThreaded) want["Threads"] = String(Math.max(1, Math.min(studyMaxThreads, lpSfCfg.threads)));
   for (const k in want) {
     if (lpSfAppliedOpts[k] !== want[k]) {
       lpSfWorker.postMessage("setoption name " + k + " value " + want[k]);
@@ -254675,14 +255652,105 @@ function lpSfApplyOptions() {
 function lpSfEl(id) { return document.getElementById(id); }
 
 function lpSfSetBadge(kind) {
+  if (kind === "local" && window.OlympusEngineModes && window.OlympusEngineModes.isServer("classroom")) kind = "server";
   sfxSourceBadge(lpSfEl("lpSfSrc"), kind);
 }
+function lpSfServerCacheRows(pvStore, depth, lines) {
+  const rows = [];
+  for (let i = 1; i <= Math.max(1, lines | 0); i++) {
+    const entry = pvStore && pvStore[String(i)];
+    if (!entry || !entry.uci || entry._depth !== depth ||
+        (entry.cp == null && entry.mate == null)) break;
+    rows.push({ uci: entry.uci, cp: entry.cp, mate: entry.mate });
+  }
+  return rows;
+}
+
+function lpSfSaveServerToCache(fen, force) {
+  if (!fen || lpSfThreatMode || lpSfSearchIsThreat || !lpSfCfg.cache) return;
+  if (!(window.OlympusEngineModes && window.OlympusEngineModes.isServer("classroom"))) return;
+  if (lpSfCloud && lpSfCloud.fen && sfxKey(lpSfCloud.fen) === sfxKey(fen) &&
+      (lpSfCloud.src === "cloud" || lpSfCloud.src === "tb")) return;
+  const depth = Number(lpSfLastDepth) || 0;
+  if (depth < SFX_MIN_LOCAL_DEPTH) return;
+  const rows = lpSfServerCacheRows(lpSfPV, depth, lpSfCfg.lines);
+  if (!rows.length) return;
+  const state = lpSfServerCheckpointState;
+  const now = Date.now();
+  const advanced = depth >= (state.depth || 0) + 2;
+  const moreRows = depth === state.depth && rows.length > (state.count || 0);
+  const periodic = depth > (state.depth || 0) && now - (state.savedAt || 0) >= 15000;
+  if (!force && !advanced && !moreRows && !periodic) return;
+  state.fen = fen;
+  state.depth = depth;
+  state.count = rows.length;
+  state.savedAt = now;
+  sfxServerCachePut(fen, { depth, rows }, "classroom");
+}
+
+async function lpSfRestoreServerCache(fen, generation) {
+  if (!fen || !lpSfCfg.cache || lpSfThreatMode ||
+      !(window.OlympusEngineModes && window.OlympusEngineModes.isServer("classroom"))) return false;
+  try {
+    const rec = await sfxServerCacheGet(fen, "classroom");
+    if (!rec || !rec.rows || !rec.rows.length) return false;
+    if (!lpSfEnabled || generation !== lpSfGen ||
+        !(window.OlympusEngineModes && window.OlympusEngineModes.isServer("classroom"))) return false;
+    const currentFen = lpSfGetCurrentPositionFen();
+    if (currentFen && sfxKey(currentFen) !== sfxKey(fen)) return false;
+    if (lpSfCloud && lpSfCloud.fen && sfxKey(lpSfCloud.fen) === sfxKey(fen) &&
+        (lpSfCloud.src === "cloud" || lpSfCloud.src === "tb")) return false;
+    if (lpSfLastDepth > 0 && Object.keys(lpSfPV || {}).length) return false;
+
+    const restored = {};
+    rec.rows.slice(0, Math.max(1, lpSfCfg.lines | 0)).forEach((row, index) => {
+      if (!row || !row.uci) return;
+      let line = "";
+      try { line = studyFormatPV(fen, row.uci); } catch (e) {}
+      if (!line) return;
+      const cp = typeof row.cp === "number" ? row.cp : null;
+      const mate = typeof row.mate === "number" ? row.mate : null;
+      restored[String(index + 1)] = {
+        eval: studyRowEval(cp == null ? 0 : cp, mate),
+        line,
+        cp,
+        mate,
+        uci: row.uci,
+        _depth: Number(rec.depth) || 0
+      };
+    });
+    if (!restored["1"]) return false;
+    if (lpSfLastDepth > 0 && lpSfLastDepth >= (Number(rec.depth) || 0)) return false;
+
+    lpSfPV = restored;
+    lpSfLastDepth = Number(rec.depth) || 0;
+    lpSfServerCacheOverlayDepth = lpSfLastDepth;
+    const top = restored["1"];
+    if (top.cp != null || top.mate != null) lpSfSetHeader(top.cp == null ? 0 : top.cp, top.mate);
+    const depthBox = lpSfEl("lpSfDepth");
+    if (depthBox) depthBox.textContent = String(lpSfLastDepth);
+    lpSfSetBadge("cache");
+    lpSfScheduleRender();
+    console.info("[Olympus Classroom] Restored saved server evaluation from IndexedDB:", {
+      depth: lpSfLastDepth, lines: Object.keys(restored).length
+    });
+    return true;
+  } catch (error) {
+    console.warn("[Olympus Classroom] Server evaluation cache restore failed:", error);
+    return false;
+  }
+}
+
 function lpSfSaveLocalToCache() {
   if (lpSfThreatMode || lpSfSearchIsThreat || !lpSfCfg.cache) return; // Never store synthetic null-move threat positions
+  if (window.OlympusEngineModes && window.OlympusEngineModes.isServer("classroom")) {
+    lpSfSaveServerToCache(lpSfSearchFen, true);
+    return;
+  }
   if (lpSfCloud && lpSfCloud.fen && lpSfSearchFen &&
       sfxKey(lpSfCloud.fen) === sfxKey(lpSfSearchFen) &&
       (lpSfCloud.src === "cloud" || lpSfCloud.src === "tb")) return;
-  // Save only this engine's local fallback; the shared cache rank guard protects cloud/TB records.
+  // Keep the existing local-engine cache and namespace unchanged.
   sfxSaveLocal(lpSfSearchFen, lpSfPV, lpSfLastDepth, lpSfCfg.lines);
 }
 
@@ -254747,6 +255815,7 @@ function clearLivePuzzleSfUI() {
   lpSfCloud = null;
   lpSfPV = {};
   lpSfLastDepth = 0;
+  lpSfServerCacheOverlayDepth = 0;
   lpSfSetHeader(null, null);
   const d = lpSfEl("lpSfDepth"); if (d) d.textContent = "–";
   lpSfSetBadge("");
@@ -254821,14 +255890,46 @@ async function lpSfStartCloud(fen) {
 function initLivePuzzleSfWorker() {
   if (lpSfWorker) return;
 
-  lpSfThreaded = lpSfThreadedOK;
+  const remoteMode = !!(window.OlympusEngineModes && window.OlympusEngineModes.isServer("classroom"));
+  lpSfThreaded = remoteMode ? true : lpSfThreadedOK;
   lpSfAppliedOpts = {};
-  lpSfWorker = new Worker(lpSfThreaded ? LP_SF_THREADED : LP_SF_SINGLE);
+  lpSfWorker = remoteMode
+    ? window.OlympusEngineModes.createWorker("classroom", { mode: "interactive", options: { multiPV: lpSfCfg.lines, hashMb: lpSfCfg.hashMb, threads: lpSfCfg.serverThreads || 4 } })
+    : new Worker(lpSfThreaded ? LP_SF_THREADED : LP_SF_SINGLE);
   lpSfInitializing = true;
   lpSfReady = false;
 
-  // multi-thread build missing/broken -> silently fall back to single-thread
-  lpSfWorker.onerror = () => {
+  // A remote failure must remain a visible server error; local fallback is only for local threaded WASM.
+  if (remoteMode && lpSfWorker) {
+    // Persist the last complete classroom server result before a transient
+    // WebSocket interruption, then keep it visible while the remote session
+    // recreates and the new search catches up to the saved depth.
+    lpSfWorker.onconnectionchange = (event) => {
+      if (!event || !lpSfEnabled) return;
+      if (event.state === "disconnected" || event.state === "restoring") {
+        const checkpointFen = lpSfSearchFen || lpSfFen || lpSfGetCurrentPositionFen();
+        const checkpointDepth = Number(lpSfLastDepth) || 0;
+        if (checkpointFen && checkpointDepth > 0 && lpSfPV && Object.keys(lpSfPV).length) {
+          lpSfSaveServerToCache(checkpointFen, true);
+          lpSfServerCacheOverlayDepth = Math.max(lpSfServerCacheOverlayDepth || 0, checkpointDepth);
+          console.info("[Olympus Classroom] Keeping saved server evaluation visible during reconnect:", {
+            depth: lpSfServerCacheOverlayDepth, fen: checkpointFen
+          });
+        }
+      } else if (event.state === "reconnected") {
+        console.info("[Olympus Classroom] Remote session reconnected; retaining the previous evaluation until the new search catches up.");
+      }
+    };
+  }
+
+  lpSfWorker.onerror = (event) => {
+    if (remoteMode) {
+      console.error("[Olympus Classroom] Remote Stockfish connection failed:", event && event.message ? event.message : event);
+      try { if (lpSfWorker) lpSfWorker.terminate(); } catch (e) {}
+      lpSfWorker = null; lpSfReady = false; lpSfInitializing = false; lpSfSearching = false; lpSfWaitingForStop = false;
+      const badge = lpSfEl("lpSfSrc"); if (badge) { badge.textContent = "SERVER ERROR"; badge.title = "Remote Stockfish is unavailable. Check server URL, Supabase authentication and WebSocket status."; }
+      return;
+    }
     if (!lpSfThreaded) return;
     lpSfThreadedOK = false;
     try { lpSfWorker.terminate(); } catch (e) {}
@@ -254918,10 +256019,21 @@ function lpSfHandleInfo(line) {
 
   const depthMatch = line.match(/depth (\d+)/);
   if (depthMatch) {
-    lpSfLastDepth = parseInt(depthMatch[1], 10);
+    const incomingDepth = parseInt(depthMatch[1], 10);
+    if (window.OlympusEngineModes && window.OlympusEngineModes.isServer("classroom") && lpSfServerCacheOverlayDepth > 0) {
+      if (incomingDepth < lpSfServerCacheOverlayDepth) {
+        // Do not mix shallow warm-up PVs with the deeper saved server snapshot.
+        return;
+      }
+      // Fresh Stockfish has caught up. Its complete MultiPV set can now replace
+      // the restored snapshot without exposing a temporary evaluation regression.
+      lpSfServerCacheOverlayDepth = 0;
+      lpSfPV = {};
+    }
+    lpSfLastDepth = incomingDepth;
     if (!lpSfCloudWins()) {
       const d = lpSfEl("lpSfDepth"); if (d) d.textContent = lpSfLastDepth;
-      lpSfSetBadge("local");
+      lpSfSetBadge(window.OlympusEngineModes && window.OlympusEngineModes.isServer("classroom") ? "server" : "local");
     } else {
       lpSfReassertCloud();
     }
@@ -254946,7 +256058,10 @@ function lpSfHandleInfo(line) {
 
   lpSfPV[String(index)] = { eval: studyRowEval(cp, mate), line: text, cp, mate, uci: pvMatch[2], _depth: lpSfLastDepth };
 
-  if (lpSfCfg.timeSec > 60 && lpSfSearching) {
+  if (window.OlympusEngineModes && window.OlympusEngineModes.isServer("classroom")) {
+    // Server snapshots are saved for both finite and infinite searches, matching Study.
+    lpSfSaveServerToCache(fen, false);
+  } else if (lpSfCfg.timeSec > 60 && lpSfSearching) {
     const lpHigherSourceActive = !!(lpSfCloud && lpSfCloud.fen &&
       sfxKey(lpSfCloud.fen) === sfxKey(fen) &&
       (lpSfCloud.src === "cloud" || lpSfCloud.src === "tb"));
@@ -255234,9 +256349,20 @@ function lpAnalyseCurrentPosition() {
   lpSfFen = fen;
   lpSfPV = {};
   lpSfLastDepth = 0;
+  lpSfServerCacheOverlayDepth = 0;
+  lpSfServerCheckpointState.fen = fen;
+  lpSfServerCheckpointState.depth = 0;
+  lpSfServerCheckpointState.count = 0;
+  lpSfServerCheckpointState.savedAt = 0;
   lpSfCloud = null;
   lpSfPendingSearch = null;
   lpSfPendingStart = null;
+
+  // Restore the last remote evaluation immediately for this classroom position.
+  // The generation guard prevents a delayed IndexedDB read from painting a newer move.
+  if (window.OlympusEngineModes && window.OlympusEngineModes.isServer("classroom") && lpSfCfg.cache) {
+    lpSfRestoreServerCache(fen, gen);
+  }
 
   // Finished games are never sent to the engine (avoids a stuck worker).
   let over = false;
@@ -255281,6 +256407,21 @@ function lpAnalyseCurrentPosition() {
 }
 
 // ---------------- Init / toggle / settings drawer ----------------
+function lpSfChangeEngineMode(mode) {
+  if (!window.OlympusEngineModes || (mode !== "local" && mode !== "server")) return;
+  const previous = window.OlympusEngineModes.getMode("classroom");
+  if (previous === mode) return;
+  // Persist the outgoing engine's latest result before changing the mode flag.
+  lpSfSaveLocalToCache();
+  window.OlympusEngineModes.setMode("classroom", mode);
+  lpSfGen++; lpSfPendingSearch = null; lpSfPendingStart = null;
+  try { if (lpSfWorker) { lpSfWorker.postMessage("stop"); lpSfWorker.terminate(); } } catch (e) {}
+  lpSfWorker = null; lpSfReady = false; lpSfInitializing = false; lpSfSearching = false; lpSfWaitingForStop = false;
+  lpSfSearchFen = null; lpSfSearchIsThreat = false; lpSfAppliedOpts = {}; lpSfPV = {}; lpSfLastDepth = 0; lpSfServerCacheOverlayDepth = 0;
+  if (window.__olympusRefreshLiveEngineModeUI) window.__olympusRefreshLiveEngineModeUI();
+  if (lpSfEnabled) { initLivePuzzleSfWorker(); setTimeout(() => lpAnalyseCurrentPosition(), 100); }
+}
+
 function initLivePuzzleStockfish() {
   const toggleBtn = document.getElementById("lpStockfishToggleBtn");
   const panel = document.getElementById("lpStockfishPanel");
@@ -255322,18 +256463,26 @@ function initLivePuzzleStockfish() {
   const gear = lpSfEl("lpSfGear"), drawer = lpSfEl("lpSfSettings");
   const lines = lpSfEl("lpSfLines"), time = lpSfEl("lpSfTime"), thr = lpSfEl("lpSfThreads"), hash = lpSfEl("lpSfHash");
   const linesV = lpSfEl("lpSfLinesVal"), timeV = lpSfEl("lpSfTimeVal"), thrV = lpSfEl("lpSfThreadsVal"), hashV = lpSfEl("lpSfHashVal");
+  const engineModeSelect = lpSfEl("lpSfEngineModeSelect");
   if (!gear || !drawer || !lines || !time || !thr || !hash) return;
 
   function paint() {
+    const remoteMode = !!(window.OlympusEngineModes && window.OlympusEngineModes.isServer("classroom"));
+    const maxThreads = remoteMode ? 16 : studyMaxThreads;
+    const currentThreads = remoteMode ? (lpSfCfg.serverThreads || 4) : lpSfCfg.threads;
     lines.value = lpSfCfg.lines;  linesV.textContent = lpSfCfg.lines + " / 10";
     time.value = lpSfCfg.timeSec; timeV.textContent = sfxTimeLabel(lpSfCfg.timeSec);
-    thr.max = studyMaxThreads;    thr.value = lpSfCfg.threads;
-    thr.disabled = !studyCanThread;
-    thr.title = studyCanThread ? "" : "Multi-thread needs cross-origin isolation (COOP/COEP headers)";
-    thrV.textContent = studyCanThread ? (lpSfCfg.threads + " / " + studyMaxThreads) : "1 / 1";
+    thr.max = maxThreads; thr.value = Math.min(maxThreads, currentThreads);
+    thr.disabled = !remoteMode && !studyCanThread;
+    thr.title = remoteMode ? "Threads allocated to this remote Stockfish session (server limit applies)." : (studyCanThread ? "" : "Multi-thread needs cross-origin isolation (COOP/COEP headers)");
+    thrV.textContent = remoteMode ? (Math.min(maxThreads, currentThreads) + " / " + maxThreads + " server") : (studyCanThread ? (lpSfCfg.threads + " / " + studyMaxThreads) : "1 / 1");
     hash.value = STUDY_HASH_STEPS.indexOf(lpSfCfg.hashMb);
     hashV.textContent = lpSfCfg.hashMb + "MB";
+    if (engineModeSelect) engineModeSelect.value = remoteMode ? "server" : "local";
+    const note = lpSfEl("lpSfEngineModeNote");
+    if (note) note.textContent = remoteMode ? "Stockfish runs on the remote Olympus server. Cloud evaluation and tablebase remain unchanged." : "Stockfish runs on this device. Cloud evaluation and tablebase remain unchanged.";
   }
+  window.__olympusRefreshLiveEngineModeUI = paint;
   let t = null;
   function restart() {
     lpSfSaveCfg();
@@ -255349,7 +256498,8 @@ function initLivePuzzleStockfish() {
   if (threatBtn) threatBtn.onclick = () => lpSfSetThreatMode(!lpSfThreatMode);
   lines.oninput = () => { lpSfCfg.lines = +lines.value; paint(); lpSfRenderRows(); restart(); };
   time.oninput  = () => { lpSfCfg.timeSec = +time.value; paint(); restart(); };
-  thr.oninput   = () => { lpSfCfg.threads = +thr.value; paint(); restart(); };
+  thr.oninput   = () => { if (window.OlympusEngineModes.isServer("classroom")) lpSfCfg.serverThreads = +thr.value; else lpSfCfg.threads = +thr.value; paint(); restart(); };
+  if (engineModeSelect) { engineModeSelect.value = window.OlympusEngineModes.getMode("classroom"); engineModeSelect.addEventListener("change", () => lpSfChangeEngineMode(engineModeSelect.value)); }
   hash.oninput  = () => { lpSfCfg.hashMb = STUDY_HASH_STEPS[+hash.value] || 128; paint(); restart(); };
 
   const tbChk = lpSfEl("lpSfTablebase"), cacheChk = lpSfEl("lpSfCache"), clearBtn = lpSfEl("lpSfCacheClear");
