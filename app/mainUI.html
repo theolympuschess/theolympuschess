@@ -54752,7 +54752,7 @@ async function getFullArticle(url, teaserText) {
 <option value="black">Black</option>
 </select>
 <button id="studyGameReviewBtn" class="study-action-btn" title="Send the current Study chapter to Olympus Game Review">
-📊 Game Review
+📊 AI Review
 </button>
 <!-- 🔎 LICHESS QUICK FETCH -->
 <!-- 🔎 QUICK LICHESS FETCH -->
@@ -155619,29 +155619,37 @@ speechSynthesis.speak(utter);
 
 function startOpeningTrainer() {
   trainerMistakes = 0;
-trainerCorrectMoves = 0;
-trainerTargetMoves = calculateTrainerTargetMoves(studyMoveTreeRoot);
+  trainerCorrectMoves = 0;
+  trainerTargetMoves = calculateTrainerTargetMoves(studyMoveTreeRoot);
 
+  // Always begin from the chapter's actual root position.
   trainerNode = studyMoveTreeRoot;
+  if (!trainerNode) return;
 
-  const side = trainerSide;
+  const side = trainerSide === "black" ? "black" : "white";
 
-  if (side === "black") {
+  // Read the side-to-move from the root FEN, not from an assumed
+  // standard starting position. PGNs may begin with Black to move.
+  const rootFen = String(trainerNode.fen || "").trim();
+  const rootFenFields = rootFen.split(/\s+/);
+  const rootSideToMove = rootFenFields[1] === "b" ? "black" : "white";
 
-    const first = trainerNode.children[0];
+  // The trainer should make the first move only when the selected
+  // training side is NOT the side to move in the root position.
+  // Examples:
+  //   White-to-move PGN + train Black => auto-play White's first move.
+  //   Black-to-move PGN + train White => auto-play Black's first move.
+  //   Matching side => leave the root position untouched for the trainee.
+  if (side !== rootSideToMove) {
+    const first = trainerNode.children?.[0];
 
     if (first) {
-
       goToStudyTreeNode(first);
-
       trainerNode = first;
-
     }
-
   }
 
   coachSpeak("Play the next move");
-
 }
 // ==========================================
 // 🎯 TRAINER AUTO OPPONENT MOVE
@@ -157827,14 +157835,15 @@ if (trainerBtn) {
     if (openingTrainerEnabled) {
 
       trainerSide = trainerSideSelect?.value || "white";
-      // 🔁 always start from beginning
-  studyGoToStart();
-  // 🔄 AUTO FLIP BOARD IF PLAYING BLACK
-if (trainerSide === "black") {
-  studyBoard.flip();
-} else {
-  studyBoard.orientation("white");
-}
+      // 🔁 Always start from the chapter's root position.
+      studyGoToStart();
+
+      // 🔄 Set orientation explicitly (never toggle with flip()).
+      // The selected training colour controls the board POV, and the
+      // coordinate labels are refreshed from the same orientation state.
+      setStudyBoardOrientationAndSync(
+        trainerSide === "black" ? "black" : "white"
+      );
 
       startOpeningTrainer();
       showJoinBanner(
@@ -158688,6 +158697,23 @@ function setStudyOrientationFromFen(fen) {
 
 // 🔄 Study board flip state
 let studyBoardFlipped = false;
+
+// Keep the board, coordinate labels, and keyboard flip state synchronized.
+// Use an explicit orientation rather than Chessboard.flip(), because flip()
+// toggles whatever the previous chapter orientation happened to be.
+function setStudyBoardOrientationAndSync(orientation) {
+  if (!studyBoard || typeof studyBoard.orientation !== "function") return;
+
+  const normalizedOrientation = orientation === "black" ? "black" : "white";
+
+  studyBoard.orientation(normalizedOrientation);
+  studyBoardFlipped = normalizedOrientation === "black";
+
+  // initStudyCoordinates listens for this event to redraw file/rank labels.
+  requestAnimationFrame(() => {
+    document.dispatchEvent(new Event("studyBoardFlipped"));
+  });
+}
 
 // ⌨️ Keyboard shortcut: F = flip board
 document.addEventListener("keydown", (e) => {
