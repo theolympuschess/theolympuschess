@@ -43788,9 +43788,15 @@ body.admin-view #lpDrawHelpWrapper {
   const MODE_PREFIX = "olympus.engineMode.";
   const VALID_MODULES = new Set(["study", "classroom", "game-review"]);
   const VALID_MODES = new Set(["local", "server"]);
-  const INITIAL_SESSION_ATTEMPTS = 5;
-  const MAX_RECONNECT_ATTEMPTS = 12;
+  // Reconnect indefinitely for transient Cloud Run / WebSocket failures.
+  // Backoff is capped so a temporarily unavailable service does not get flooded.
+  const INITIAL_RETRY_BASE_MS = 1000;
+  const MAX_RETRY_DELAY_MS = 30000;
   const SESSION_CREATE_TIMEOUT_MS = 30000;
+  const READY_RESPONSE_TIMEOUT_MS = 45000;
+  const SEARCH_OUTPUT_TIMEOUT_MS = 90000;
+  const WORKER_WATCHDOG_INTERVAL_MS = 10000;
+  const WATCHDOG_RECOVERY_COOLDOWN_MS = 120000;
 
   const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
   const isPermanentError = error => /authenticat|invalid|unauthori[sz]ed|expired|maximum concurrent|session limit|access token missing/i.test(String(error && error.message || error || ""));
@@ -43862,14 +43868,19 @@ body.admin-view #lpDrawHelpWrapper {
         const token = await getRealSupabaseAccessToken();
         await new Promise((resolve, reject) => {
           let settled = false;
+          let socket = null;
           const finish = err => {
             if (settled) return;
             settled = true;
             clearTimeout(authTimeout);
-            if (err) reject(err); else resolve(true);
+            if (err) {
+              // Do not leave an unauthenticated or timed-out socket open. Its close
+              // event will clear connection state in the normal shared handler.
+              try { if (socket && socket.readyState !== WebSocket.CLOSED) socket.close(4001, "Authentication attempt failed"); } catch(e) {}
+              reject(err);
+            } else resolve(true);
           };
           const authTimeout = setTimeout(() => finish(new Error("Timed out while authenticating with the Olympus engine server.")), 20000);
-          let socket;
           try { socket = new WebSocket(this.serverUrl); }
           catch(err){ this.status = "error"; finish(err); return; }
           this.ws = socket;
@@ -43975,6 +43986,9 @@ body.admin-view #lpDrawHelpWrapper {
           record.sessionId = message.sessionId;
           this.sessions.set(message.sessionId, record);
           pending.resolve(message.sessionId);
+        } else if (message.sessionId && this.ws && this.ws.readyState === WebSocket.OPEN && this.status === "authenticated") {
+          // A late session.created must not leak an orphaned server Stockfish process.
+          try { this.ws.send(JSON.stringify({ type: "session.close", sessionId: message.sessionId })); } catch(e) {}
         }
         return;
       }
@@ -43992,7 +44006,17 @@ body.admin-view #lpDrawHelpWrapper {
         if (session && session.onMessage) session.onMessage({ data: message.line, sessionId: message.sessionId, generation: message.generation, sequence: message.sequence });
         return;
       }
-      if (message.type === "session.closed") { this.sessions.delete(message.sessionId); return; }
+      if (message.type === "session.closed") {
+        const record = this.sessions.get(message.sessionId);
+        this.sessions.delete(message.sessionId);
+        if (record && (!record.isActive || record.isActive())) {
+          record.sessionId = null;
+          const error = new Error("The Olympus server closed the active " + (record.moduleId || "Stockfish") + " session unexpectedly.");
+          if (record.onDisconnect) { try { record.onDisconnect(error); } catch(e) {} }
+          this.queueRecovery([record]);
+        }
+        return;
+      }
       if (message.type === "error") this.emit("error", new Error(message.message || "Remote engine error."));
     }
 
@@ -44050,16 +44074,25 @@ body.admin-view #lpDrawHelpWrapper {
       if (this.recoveryPromise) return this.recoveryPromise;
       this.recoveryPromise = (async () => {
         let failures = 0;
-        while (this.recoveryQueue.length && failures < MAX_RECONNECT_ATTEMPTS) {
-          if (failures > 0) {
-            const backoff = Math.min(30000, 1000 * Math.pow(1.7, failures - 1));
-            await delay(backoff + Math.floor(Math.random() * 350));
-          }
+        while (this.recoveryQueue.length) {
           const record = this.recoveryQueue[0];
           if (!record || (record.isActive && !record.isActive())) {
             this.recoveryQueue.shift();
             continue;
           }
+
+          if (failures > 0) {
+            const backoff = Math.min(MAX_RETRY_DELAY_MS, INITIAL_RETRY_BASE_MS * Math.pow(2, Math.min(failures - 1, 5)));
+            await delay(backoff + Math.floor(Math.random() * 500));
+          }
+
+          if (!this.recoveryQueue.includes(record)) continue;
+          if (record.isActive && !record.isActive()) {
+            const staleIndex = this.recoveryQueue.indexOf(record);
+            if (staleIndex >= 0) this.recoveryQueue.splice(staleIndex, 1);
+            continue;
+          }
+
           try {
             await this.connect();
             const newSessionId = await this.createSession(
@@ -44074,16 +44107,24 @@ body.admin-view #lpDrawHelpWrapper {
               continue;
             }
             console.info("[Olympus Engine] Restored " + record.moduleId + " session:", newSessionId);
-            if (record.onRestore) { try { record.onRestore(newSessionId); } catch(e) { console.error("[Olympus Engine] Session restore callback failed:", e); } }
+            if (record.onRestore) { try { record.onRestore(newSessionId); } catch(e) {
+              console.error("[Olympus Engine] Session restore callback failed:", e);
+              const restoredRecord = this.sessions.get(newSessionId);
+              if (restoredRecord) this.recoverWorkerSession(record.workerKey, e);
+            } }
           } catch(error) {
-            if (isPermanentError(error) || ++failures >= MAX_RECONNECT_ATTEMPTS) {
-              const message = new Error("Unable to restore remote " + (record && record.moduleId || "Stockfish") + " session after reconnection attempts: " + (error && error.message ? error.message : error));
-              const failedRecords = this.recoveryQueue.splice(0);
-              failedRecords.forEach(failed => { if (failed.onError && (!failed.isActive || failed.isActive())) { try { failed.onError(message); } catch(e) {} } });
-              console.error("[Olympus Engine] Remote session recovery stopped:", message);
-              break;
+            failures++;
+            const retryMs = Math.min(MAX_RETRY_DELAY_MS, INITIAL_RETRY_BASE_MS * Math.pow(2, Math.min(failures - 1, 5)));
+            console.warn(
+              "[Olympus Engine] Reconnection attempt " + failures + " failed; retrying automatically in " + Math.round(retryMs / 1000) + "s:",
+              error && error.message ? error.message : error
+            );
+            // Let another module recover while this one backs off. A failed Study
+            // session must not block Classroom (or another active remote module).
+            const failedIndex = this.recoveryQueue.indexOf(record);
+            if (failedIndex === 0 && this.recoveryQueue.length > 1) {
+              this.recoveryQueue.push(this.recoveryQueue.shift());
             }
-            console.warn("[Olympus Engine] Reconnection attempt " + failures + "/" + MAX_RECONNECT_ATTEMPTS + " failed:", error && error.message ? error.message : error);
           }
         }
       })().finally(() => {
@@ -44121,6 +44162,29 @@ body.admin-view #lpDrawHelpWrapper {
         }, 1500);
       }
     }
+    recoverWorkerSession(workerKey, reason){
+      if (!workerKey) return false;
+      if (this.recoveryQueue.some(record => record && record.workerKey === workerKey)) return true;
+
+      for (const [sessionId, record] of Array.from(this.sessions.entries())) {
+        if (!record || record.workerKey !== workerKey) continue;
+        this.sessions.delete(sessionId);
+        record.sessionId = null;
+        const detail = reason && reason.message ? reason.message : String(reason || "remote engine stopped responding");
+        const error = new Error("Recycling the stalled Olympus " + (record.moduleId || "Stockfish") + " session: " + detail);
+
+        // Close only the affected server session. The shared WebSocket and other
+        // module sessions (Study/Classroom/Game Review) remain untouched.
+        if (this.ws && this.ws.readyState === WebSocket.OPEN && this.status === "authenticated") {
+          try { this.ws.send(JSON.stringify({ type: "session.close", sessionId: sessionId })); } catch(e) {}
+        }
+        if (record.onDisconnect) { try { record.onDisconnect(error); } catch(e) {} }
+        this.queueRecovery([record]);
+        return true;
+      }
+      return false;
+    }
+
     unregisterWorker(workerKey){
       if (!workerKey) return;
       this.recoveryQueue = this.recoveryQueue.filter(record => record.workerKey !== workerKey);
@@ -44150,8 +44214,14 @@ body.admin-view #lpDrawHelpWrapper {
       this.optionCommands = new Map();
       this.lastPositionCommand = null;
       this.lastGoCommand = null;
+      this.stopRequested = false;
       this.hasNewGameCommand = false;
       this.commandVersion = 0;
+      this.awaitingReadyAt = 0;
+      this.searchStartedAt = 0;
+      this.lastSearchOutputAt = 0;
+      this.lastWatchdogRecoveryAt = 0;
+      this.watchdogTimer = setInterval(() => this.checkWatchdog(), WORKER_WATCHDOG_INTERVAL_MS);
       this.onmessage = null;
       this.onerror = null;
       this.onconnectionchange = null;
@@ -44165,9 +44235,32 @@ body.admin-view #lpDrawHelpWrapper {
       this.listeners.connectionchange.forEach(callback => { try { callback(event); } catch(e) {} });
     }
 
+    checkWatchdog(){
+      if (this.terminated || this.reconnecting || this.restoring || !this.sessionId) return;
+      const now = Date.now();
+      let reason = null;
+
+      if (this.awaitingReadyAt && now - this.awaitingReadyAt > READY_RESPONSE_TIMEOUT_MS) {
+        reason = "Stockfish did not return readyok after the UCI handshake.";
+      } else if (this.lastGoCommand && this.searchStartedAt &&
+          now - (this.lastSearchOutputAt || this.searchStartedAt) > SEARCH_OUTPUT_TIMEOUT_MS) {
+        reason = "Stockfish search produced no UCI output for " + Math.round(SEARCH_OUTPUT_TIMEOUT_MS / 1000) + " seconds.";
+      }
+
+      if (!reason || now - this.lastWatchdogRecoveryAt < WATCHDOG_RECOVERY_COOLDOWN_MS) return;
+      this.lastWatchdogRecoveryAt = now;
+      console.warn("[Olympus " + this.moduleId + "] Remote engine watchdog detected a stalled session; reconnecting automatically:", reason);
+      const recovered = this.connection.recoverWorkerSession(this.workerKey, new Error(reason));
+      if (!recovered) {
+        // A disconnect may already have moved this worker into the shared
+        // recovery queue. Do not create a second recovery or destroy the worker.
+        this.reconnecting = this.reconnecting || this.connection.recoveryQueue.some(record => record && record.workerKey === this.workerKey);
+      }
+    }
+
     async initSession(){
-      let lastError = null;
-      for (let attempt = 0; attempt < INITIAL_SESSION_ATTEMPTS && !this.terminated; attempt++) {
+      let attempt = 0;
+      while (!this.terminated) {
         try {
           const sessionId = await this.connection.createSession(
             this.moduleId, this.options,
@@ -44182,17 +44275,21 @@ body.admin-view #lpDrawHelpWrapper {
           this.sessionId = sessionId;
           this.isReady = true;
           this.reconnecting = false;
+          attempt = 0;
           while (this.messageQueue.length && !this.terminated) this.executeCommand(this.messageQueue.shift());
           return;
         } catch(error) {
-          lastError = error;
-          if (isPermanentError(error) || attempt === INITIAL_SESSION_ATTEMPTS - 1) break;
-          const wait = Math.min(8000, 1000 * Math.pow(2, attempt));
-          console.warn("[Olympus " + this.moduleId + "] Initial remote session attempt " + (attempt + 1) + " failed; retrying in " + wait + "ms:", error && error.message ? error.message : error);
-          await delay(wait);
+          if (this.terminated) return;
+          attempt++;
+          const wait = Math.min(MAX_RETRY_DELAY_MS, INITIAL_RETRY_BASE_MS * Math.pow(2, Math.min(attempt - 1, 5)));
+          this.reconnecting = true;
+          console.warn(
+            "[Olympus " + this.moduleId + "] Initial remote session attempt " + attempt + " failed; retrying automatically in " + Math.round(wait / 1000) + "s:",
+            error && error.message ? error.message : error
+          );
+          await delay(wait + Math.floor(Math.random() * 350));
         }
       }
-      if (!this.terminated) this.dispatchError(lastError || new Error("Unable to initialize remote Stockfish."));
     }
 
     handleConnectionLost(error){
@@ -44215,9 +44312,10 @@ body.admin-view #lpDrawHelpWrapper {
         // Recreate the UCI handshake and the latest configured options.
         this.connection.sendUci(this.sessionId, this.generation, "uci");
         this.optionCommands.forEach(command => this.connection.sendUci(this.sessionId, this.generation, command));
+        this.awaitingReadyAt = Date.now();
         this.connection.sendUci(this.sessionId, this.generation, "isready");
       } catch(error) {
-        this.dispatchError(error);
+        if (!this.connection.recoverWorkerSession(this.workerKey, error)) this.handleConnectionLost(error);
       }
     }
 
@@ -44228,10 +44326,24 @@ body.admin-view #lpDrawHelpWrapper {
         this.commandVersion++;
         return;
       }
-      if (command === "ucinewgame") { this.hasNewGameCommand = true; this.lastPositionCommand = null; this.lastGoCommand = null; this.commandVersion++; return; }
-      if (command.indexOf("position ") === 0) { this.generation++; this.lastPositionCommand = command; this.lastGoCommand = null; this.commandVersion++; return; }
-      if (command.indexOf("go") === 0) { this.lastGoCommand = command; this.commandVersion++; return; }
-      if (command === "stop") { this.lastGoCommand = null; this.commandVersion++; return; }
+      if (command === "ucinewgame") { this.hasNewGameCommand = true; this.lastPositionCommand = null; this.lastGoCommand = null; this.stopRequested = false; this.searchStartedAt = 0; this.lastSearchOutputAt = 0; this.commandVersion++; return; }
+      if (command.indexOf("position ") === 0) { this.generation++; this.lastPositionCommand = command; this.lastGoCommand = null; this.stopRequested = false; this.searchStartedAt = 0; this.lastSearchOutputAt = 0; this.commandVersion++; return; }
+      if (command.indexOf("go") === 0) {
+        this.lastGoCommand = command;
+        this.stopRequested = false;
+        this.searchStartedAt = Date.now();
+        this.lastSearchOutputAt = this.searchStartedAt;
+        this.commandVersion++;
+        return;
+      }
+      if (command === "stop") {
+        // Keep the active go command until bestmove arrives. If a reconnect
+        // happens during stop, replay go then stop so the app still receives
+        // bestmove and can launch its already-pending newest position.
+        this.stopRequested = !!this.lastGoCommand;
+        this.commandVersion++;
+        return;
+      }
     }
 
     postMessage(message){
@@ -44264,14 +44376,17 @@ body.admin-view #lpDrawHelpWrapper {
       try {
         if (command === "quit") { this.terminate(); return; }
         if (command === "stop") { this.connection.stopSession(this.sessionId, this.generation); return; }
+        if (command === "isready") this.awaitingReadyAt = Date.now();
+        if (command.indexOf("go") === 0) {
+          this.searchStartedAt = Date.now();
+          this.lastSearchOutputAt = this.searchStartedAt;
+        }
         this.connection.sendUci(this.sessionId, this.generation, command);
       } catch(error) {
-        // A lost socket is recoverable; don't make the host engine tear down this worker.
-        if (!this.connection.ws || this.connection.ws.readyState !== WebSocket.OPEN || this.connection.status !== "authenticated") {
+        // Recycle only this stalled session; never require a local/server toggle.
+        if (!this.connection.recoverWorkerSession(this.workerKey, error)) {
           this.handleConnectionLost(error);
-          return;
         }
-        this.dispatchError(error);
       }
     }
 
@@ -44281,15 +44396,32 @@ body.admin-view #lpDrawHelpWrapper {
         this.optionCommands.forEach(command => this.connection.sendUci(this.sessionId, this.generation, command));
         if (this.hasNewGameCommand) this.connection.sendUci(this.sessionId, this.generation, "ucinewgame");
         if (this.lastPositionCommand) this.connection.sendUci(this.sessionId, this.generation, this.lastPositionCommand);
-        if (this.lastGoCommand) this.connection.sendUci(this.sessionId, this.generation, this.lastGoCommand);
+        if (this.lastGoCommand) {
+          this.searchStartedAt = Date.now();
+          this.lastSearchOutputAt = this.searchStartedAt;
+          this.connection.sendUci(this.sessionId, this.generation, this.lastGoCommand);
+          if (this.stopRequested) this.connection.stopSession(this.sessionId, this.generation);
+        }
         while (this.messageQueue.length && !this.terminated) this.executeCommand(this.messageQueue.shift());
-      } catch(error) { this.dispatchError(error); }
+      } catch(error) {
+        if (!this.connection.recoverWorkerSession(this.workerKey, error)) this.handleConnectionLost(error);
+      }
     }
 
     dispatchMessage(message){
       if (this.terminated) return;
       const line = message && message.data;
-      if (typeof line === "string" && line.indexOf("bestmove") === 0) this.lastGoCommand = null;
+      if (typeof line === "string") {
+        const now = Date.now();
+        if (line === "readyok") this.awaitingReadyAt = 0;
+        if (this.searchStartedAt) this.lastSearchOutputAt = now;
+        if (line.indexOf("bestmove") === 0) {
+          this.lastGoCommand = null;
+          this.stopRequested = false;
+          this.searchStartedAt = 0;
+          this.lastSearchOutputAt = 0;
+        }
+      }
       const event = { data: line };
 
       if (this.restoring && line === "readyok") {
@@ -44318,6 +44450,7 @@ body.admin-view #lpDrawHelpWrapper {
       if (this.terminated) return;
       const event = { message: error && error.message ? error.message : String(error), error: error };
       this.notifyConnection("failed", event);
+      if (this.sessionId && !this.reconnecting) this.connection.recoverWorkerSession(this.workerKey, error);
       if (typeof this.onerror === "function") { try { this.onerror(event); } catch(e) {} }
       this.listeners.error.forEach(callback => { try { callback(event); } catch(e) {} });
     }
@@ -44329,6 +44462,11 @@ body.admin-view #lpDrawHelpWrapper {
       this.isReady = false;
       this.reconnecting = false;
       this.restoring = false;
+      if (this.watchdogTimer) clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
+      this.awaitingReadyAt = 0;
+      this.searchStartedAt = 0;
+      this.lastSearchOutputAt = 0;
       this.messageQueue.length = 0;
       this.connection.unregisterWorker(this.workerKey);
       if (this.sessionId) this.connection.closeSession(this.sessionId);
@@ -160782,12 +160920,11 @@ function initStudyEngine() {
   // Local threaded builds retain their original single-thread recovery behaviour.
   studyEngine.onerror = (event) => {
     if (remoteMode) {
-      console.error("[Olympus Study] Remote Stockfish connection failed:", event && event.message ? event.message : event);
-      try { if (studyEngine) studyEngine.terminate(); } catch (e) {}
-      studyEngine = null; studyEngineReady = false; studyEngineInitializing = false;
-      studyEngineSearching = false; studyEngineWaitingForStop = false;
+      // Keep the remote Worker alive. OlympusEngineConnection retries the
+      // session indefinitely and restores its UCI options, FEN, search and cache.
+      console.warn("[Olympus Study] Remote Stockfish is recovering automatically:", event && event.message ? event.message : event);
       const badge = document.getElementById("studyEngineSrc");
-      if (badge) { badge.textContent = "SERVER ERROR"; badge.title = "Remote Stockfish is unavailable. Check server URL, Supabase authentication and WebSocket status."; }
+      if (badge) { badge.textContent = "SERVER RETRYING"; badge.title = "Remote Stockfish is reconnecting automatically. The previous evaluation is retained while the server session is restored."; }
       return;
     }
     if (!studyEngineThreaded) return;
@@ -255166,10 +255303,10 @@ function initLivePuzzleSfWorker() {
 
   lpSfWorker.onerror = (event) => {
     if (remoteMode) {
-      console.error("[Olympus Classroom] Remote Stockfish connection failed:", event && event.message ? event.message : event);
-      try { if (lpSfWorker) lpSfWorker.terminate(); } catch (e) {}
-      lpSfWorker = null; lpSfReady = false; lpSfInitializing = false; lpSfSearching = false; lpSfWaitingForStop = false;
-      const badge = lpSfEl("lpSfSrc"); if (badge) { badge.textContent = "SERVER ERROR"; badge.title = "Remote Stockfish is unavailable. Check server URL, Supabase authentication and WebSocket status."; }
+      // Do not tear down the server Worker on a transient failure. The shared
+      // transport owns retries and restores the last position/search automatically.
+      console.warn("[Olympus Classroom] Remote Stockfish is recovering automatically:", event && event.message ? event.message : event);
+      const badge = lpSfEl("lpSfSrc"); if (badge) { badge.textContent = "SERVER RETRYING"; badge.title = "Remote Stockfish is reconnecting automatically. The previous evaluation is retained while the server session is restored."; }
       return;
     }
     if (!lpSfThreaded) return;
