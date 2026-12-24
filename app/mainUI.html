@@ -55977,12 +55977,28 @@ data-role="admin-only">
   box-shadow:0 6px 18px rgba(47,191,113,.42);
 }
 
-/* Only the Server Review action remains in this modal. */
-#mpReplayModal .mpx-controls .mpx-server{ grid-column:1 / -1; }
+/* Student Game Review uses local Stockfish only. */
+#mpReplayModal .mpx-controls .mpx-local{
+  grid-column:1 / -1;
+  background:linear-gradient(135deg,#5578e8,#354db6);
+  border-color:rgba(255,255,255,.22);
+  color:#fff;
+  box-shadow:0 4px 14px rgba(75,105,220,.28);
+}
+#mpReplayModal .mpx-controls .mpx-local:hover{
+  background:linear-gradient(135deg,#6688f3,#405acb);
+  border-color:rgba(255,255,255,.35);
+  box-shadow:0 6px 18px rgba(75,105,220,.42);
+}
+
+/* Keep exactly one role-appropriate review action visible. */
+#mpReplayModal .mpx-controls .mpx-server,
+#mpReplayModal .mpx-controls .mpx-local{ grid-column:1 / -1; }
 @media (min-width:420px){
   #mpReplayModal .mpx-controls{ grid-template-columns:repeat(6,1fr); }
   #mpReplayModal .mpx-controls .mpx-nav{ grid-column:span 2; }
-  #mpReplayModal .mpx-controls .mpx-server{ grid-column:1 / -1; }
+  #mpReplayModal .mpx-controls .mpx-server,
+  #mpReplayModal .mpx-controls .mpx-local{ grid-column:1 / -1; }
 }
 </style>
 
@@ -55991,6 +56007,7 @@ data-role="admin-only">
   <button id="mpNextMove" class="mpx-btn mpx-nav">Next ⏭</button>
   <button id="mpCopyReplayPGN" class="mpx-btn mpx-nav">📋 Copy PGN</button>
   <button id="mpOpenInAnalysis" class="btn-success mpx-btn mpx-server">🌐 Server Review</button>
+  <button id="mpOpenLocalGameReview" class="mpx-btn mpx-local" hidden>📊 Game Review · Local Analysis</button>
 </div>
 
     </div>
@@ -59198,10 +59215,207 @@ data-role="admin-only">
   </div>
 </section>
 
+<style id="ct-timer-layout-styles">
+  /* Board Coordinate Training: timer controls and display only. */
+  #coordtrain-section .ct-game-stage {
+    display: grid;
+    grid-template-columns: minmax(175px, 215px) minmax(0, 620px) minmax(175px, 215px);
+    gap: clamp(14px, 2vw, 28px);
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    max-width: 1380px;
+    margin: 16px auto 18px;
+  }
+
+  #coordtrain-section .ct-control-panel,
+  #coordtrain-section .ct-timer-panel {
+    box-sizing: border-box;
+    width: 100%;
+    min-width: 0;
+    max-width: 230px;
+    margin: 0 auto;
+    padding: 18px 16px;
+    border: 1px solid rgba(255, 215, 0, 0.18);
+    border-radius: 16px;
+    background: linear-gradient(155deg, rgba(31, 37, 62, 0.98), rgba(17, 22, 42, 0.98));
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.22);
+  }
+
+  #coordtrain-section .ct-panel-heading {
+    margin: 0 0 14px;
+    color: #ffd700;
+    font-size: 16px;
+    font-weight: 900;
+    text-align: center;
+  }
+
+  #coordtrain-section .ct-duration-label {
+    display: block;
+    margin: 0 0 7px;
+    color: #c6cbe0;
+    font-size: 13px;
+    font-weight: 800;
+  }
+
+  #coordtrain-section .ct-duration-select {
+    display: block;
+    width: 100%;
+    min-height: 44px;
+    padding: 10px 12px;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 10px;
+    outline: none;
+    background: #11172c;
+    color: #fff;
+    font: inherit;
+    font-size: 14px;
+    font-weight: 800;
+    box-sizing: border-box;
+  }
+
+  #coordtrain-section .ct-control-actions {
+    display: grid;
+    gap: 9px;
+    margin-top: 14px;
+  }
+
+  #coordtrain-section .ct-control-btn {
+    width: 100%;
+    min-height: 42px;
+    padding: 10px 12px;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 10px;
+    cursor: pointer;
+    font: inherit;
+    font-size: 14px;
+    font-weight: 900;
+    transition: filter 0.15s ease, transform 0.15s ease;
+  }
+
+  #coordtrain-section .ct-control-btn:hover { filter: brightness(1.08); }
+  #coordtrain-section .ct-control-btn:active { transform: scale(0.98); }
+  #coordtrain-section .ct-control-btn.ct-start-btn { background: #78b887; color: #07130b; }
+  #coordtrain-section .ct-control-btn.ct-stop-btn { background: rgba(255, 255, 255, 0.08); color: #fff; }
+  #coordtrain-section .ct-control-btn.ct-reset-btn { background: rgba(255, 215, 0, 0.12); color: #ffd700; border-color: rgba(255, 215, 0, 0.22); }
+
+  #coordtrain-section .ct-game-status {
+    min-height: 34px;
+    margin-top: 13px;
+    color: #aeb6d0;
+    font-size: 12px;
+    font-weight: 700;
+    line-height: 1.45;
+    text-align: center;
+  }
+
+  #coordtrain-section .ct-board-area {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+  }
+
+  #coordtrain-section .ct-board-area > div:first-child {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
+    margin-bottom: 8px !important;
+  }
+
+  #coordtrain-section .ct-board-area .cfc-board-wrapper {
+    width: max-content;
+    max-width: 100%;
+    margin: 12px auto 4px;
+  }
+
+  #coordtrain-section .ct-timer-panel {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    min-height: 174px;
+  }
+
+  #coordtrain-section .ct-timer-caption {
+    margin-bottom: 12px;
+    color: #ffd700;
+    font-size: 15px;
+    font-weight: 900;
+    text-align: center;
+  }
+
+  #coordtrain-section .ct-timer-display {
+    color: #ffd700;
+    font-size: clamp(42px, 4.6vw, 62px);
+    font-weight: 1000;
+    line-height: 1;
+    letter-spacing: -1.5px;
+    text-align: center;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+    text-shadow: 0 3px 18px rgba(255, 215, 0, 0.15);
+  }
+
+  #coordtrain-section .ct-timer-display.ct-timer-danger {
+    color: #ff4d5a;
+    text-shadow: 0 0 18px rgba(255, 77, 90, 0.35);
+    animation: ctTimerPulse 0.55s ease-in-out infinite alternate;
+  }
+
+  #coordtrain-section .ct-timer-mode {
+    min-height: 18px;
+    margin-top: 12px;
+    color: #aeb6d0;
+    font-size: 12px;
+    font-weight: 800;
+    text-align: center;
+  }
+
+  @keyframes ctTimerPulse {
+    from { transform: scale(1); }
+    to { transform: scale(1.07); }
+  }
+
+  @media (max-width: 1100px) {
+    #coordtrain-section .ct-game-stage {
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      max-width: 900px;
+      align-items: stretch;
+    }
+    #coordtrain-section .ct-control-panel { grid-column: 1; grid-row: 1; }
+    #coordtrain-section .ct-timer-panel { grid-column: 2; grid-row: 1; }
+    #coordtrain-section .ct-board-area { grid-column: 1 / -1; grid-row: 2; }
+    #coordtrain-section .ct-control-panel,
+    #coordtrain-section .ct-timer-panel { max-width: 100%; }
+  }
+
+  @media (max-width: 650px) {
+    #coordtrain-section .ct-game-stage {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 12px;
+    }
+    #coordtrain-section .ct-control-panel { grid-column: 1; grid-row: 1; }
+    #coordtrain-section .ct-timer-panel { grid-column: 1; grid-row: 2; min-height: 130px; }
+    #coordtrain-section .ct-board-area { grid-column: 1; grid-row: 3; }
+    #coordtrain-section .ct-control-panel { padding: 14px; }
+    #coordtrain-section .ct-control-actions { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    #coordtrain-section .ct-control-btn { padding: 9px 5px; font-size: 12px; }
+    #coordtrain-section .ct-board-area .cfc-board-wrapper { max-width: 100%; }
+    #coordtrain-section .ct-board-area #ctBoard {
+      width: min(550px, calc(100vw - 76px)) !important;
+      height: auto !important;
+      aspect-ratio: 1 / 1;
+    }
+  }
+</style>
+
 <section id="coordtrain-section" class="section hidden">
   <h2>📍 Board Coordinate Training</h2>
 
-  <!-- MENU -->
+  <!-- MENU / ENTRY -->
   <div class="card" id="ctMenu">
     <h3>Find the Square!</h3>
     <p>
@@ -59210,42 +59424,75 @@ data-role="admin-only">
       3 Wrong moves and the Game will over
     </p>
 
-    <button class="btn-primary" onclick="startCT()">▶️ Start</button>
+    <button class="btn-primary" onclick="startCT()">▶️ Open Training</button>
   </div>
 
   <!-- GAME -->
   <div id="ctGame" class="hidden">
     <div class="memory-top">
-      <div>🎯 Target: <span id="ctTarget">e4</span></div>
+      <div>🎯 Target: <span id="ctTarget">—</span></div>
       <div>⭐ Score: <span id="ctScore">0</span></div>
       <div>❌ Miss: <span id="ctMiss">0</span></div>
     </div>
-    <div style="margin-bottom: 10px; text-align: center;">
-  <button class="btn-secondary" id="ctToggleCoords" onclick="toggleCTCoords()">
-    👁 Hide Files & Ranks
-  </button>
-  <button class="btn-secondary" onclick="toggleCTFlip()">
-  ⚪ White POV
-</button>
-</div>
 
+    <div class="ct-game-stage">
+      <!-- LEFT: TIMER SETTINGS AND GAME CONTROLS -->
+      <aside class="ct-control-panel" aria-label="Game timer controls">
+        <h3 class="ct-panel-heading">⏱️ Game Timer</h3>
+        <label class="ct-duration-label" for="ctDuration">Choose Duration</label>
+        <select id="ctDuration" class="ct-duration-select" onchange="updateCTSelectedDuration()">
+          <option value="30">30 Seconds</option>
+          <option value="60">1 Minute</option>
+          <option value="120">2 Minutes</option>
+          <option value="180">3 Minutes</option>
+          <option value="240">4 Minutes</option>
+          <option value="300">5 Minutes</option>
+          <option value="0">Unlimited</option>
+        </select>
 
-    <div class="cfc-board-wrapper">
-      
-      <!-- RANKS -->
-      <div class="cfc-ranks">
-        <span>8</span><span>7</span><span>6</span><span>5</span>
-        <span>4</span><span>3</span><span>2</span><span>1</span>
+        <div class="ct-control-actions">
+          <button type="button" class="ct-control-btn ct-start-btn" onclick="startCTTimer()">▶ Start</button>
+          <button type="button" class="ct-control-btn ct-stop-btn" onclick="stopCTTimer()">■ Stop</button>
+          <button type="button" class="ct-control-btn ct-reset-btn" onclick="resetCTGame()">↻ Reset</button>
+        </div>
+        <div id="ctGameStatus" class="ct-game-status" role="status" aria-live="polite">Choose a time and press Start.</div>
+      </aside>
+
+      <!-- CENTER: EXISTING CHESSBOARD AND ORIENTATION CONTROLS -->
+      <div class="ct-board-area">
+        <div>
+          <button class="btn-secondary" id="ctToggleCoords" onclick="toggleCTCoords()">
+            👁 Hide Files &amp; Ranks
+          </button>
+          <button class="btn-secondary" onclick="toggleCTFlip()">
+            ⚪ White POV
+          </button>
+        </div>
+
+        <div class="cfc-board-wrapper">
+          <!-- RANKS -->
+          <div class="cfc-ranks">
+            <span>8</span><span>7</span><span>6</span><span>5</span>
+            <span>4</span><span>3</span><span>2</span><span>1</span>
+          </div>
+
+          <!-- BOARD -->
+          <div id="ctBoard" class="mini-board board-8"></div>
+
+          <!-- FILES -->
+          <div class="cfc-files">
+            <span>a</span><span>b</span><span>c</span><span>d</span>
+            <span>e</span><span>f</span><span>g</span><span>h</span>
+          </div>
+        </div>
       </div>
 
-      <!-- BOARD -->
-      <div id="ctBoard" class="mini-board board-8"></div>
-
-      <!-- FILES -->
-      <div class="cfc-files">
-        <span>a</span><span>b</span><span>c</span><span>d</span>
-        <span>e</span><span>f</span><span>g</span><span>h</span>
-      </div>
+      <!-- RIGHT: LARGE TIMER DISPLAY -->
+      <aside class="ct-timer-panel" aria-label="Time remaining">
+        <div class="ct-timer-caption">⏰ Time Left</div>
+        <div id="ctTimerDisplay" class="ct-timer-display" aria-live="off">00:30</div>
+        <div id="ctTimerMode" class="ct-timer-mode">Selected: 30 seconds</div>
+      </aside>
     </div>
 
     <button class="btn-secondary" onclick="exitCT()">⬅ Exit</button>
@@ -98096,7 +98343,7 @@ function params(n, level) {
         <div>
           <h2 style="margin:0;color:#fff;font-size:26px;font-weight:900;">Find Five Differences Challenge</h2>
           <p style="margin:5px 0 0;color:#aeb3cf;font-size:14px;font-weight:600;">
-            Two boards, five differences, ten seconds. Click a difference on either board.
+            Two boards, five differences, fifty seconds. Click a difference on either board.
           </p>
         </div>
       </div>
@@ -98158,7 +98405,7 @@ function params(n, level) {
           <div style="font-size:46px;color:#ffd700;">🔍</div>
           <div style="color:#fff;font-size:22px;font-weight:900;">Ready?</div>
           <div style="color:#aeb3cf;font-size:14px;font-weight:600;max-width:320px;line-height:1.5;">
-            Find 5 differences between the two boards in 30 seconds. The clock starts when you press Start.
+            Find 5 differences between the two boards in 50 seconds. The clock starts when you press Start.
           </div>
           <button type="button" id="fdStartBtn" class="fd-btn fd-btn-green" style="width:auto;padding:13px 40px;">▶ Start</button>
         </div>
@@ -98170,7 +98417,7 @@ function params(n, level) {
 
         <div class="fd-card">
           <div class="fd-card-title">⏰ Time Left</div>
-          <div id="fdTimer" class="fd-timer">10.0<small>s</small></div>
+          <div id="fdTimer" class="fd-timer">50.0<small>s</small></div>
           <div class="fd-bar"><div id="fdBarFill" class="fd-bar-fill"></div></div>
         </div>
 
@@ -98219,7 +98466,7 @@ function params(n, level) {
         The two boards look almost the same. Exactly five squares are different.
       </p>
       <div style="display:grid;gap:10px;margin-top:15px;font-size:14px;">
-        <div>1️⃣ Press Start. You get 30 seconds.</div>
+        <div>1️⃣ Press Start. You get 50 seconds.</div>
         <div>2️⃣ Click a difference on either board.</div>
         <div>3️⃣ The same square is marked on both boards.</div>
         <div>4️⃣ A difference can be a missing piece, an extra piece, a different piece or a swapped colour.</div>
@@ -98263,7 +98510,7 @@ function params(n, level) {
    Completely isolated game engine.
 
    - Two 8x8 boards side by side (Board A / Board B)
-   - Exactly 5 differences every level, always 10 seconds
+   - Exactly 5 differences every level, always 50 seconds
    - Differences: a missing piece, an extra piece, a changed
      piece type, or a swapped colour
    - Positions can be illegal (many kings, queens, ...)
@@ -98289,7 +98536,7 @@ function params(n, level) {
 
   const SIZE = 8;
   const DIFFS = 5;
-    const TIME_LIMIT = 30000;       // 30 seconds, always
+    const TIME_LIMIT = 50000;       // 50 seconds, always
 
   const ASSET_PATH = "assets/pieces/";
 
@@ -98866,7 +99113,7 @@ function params(n, level) {
     if (phase === "playing" || phase === "ready") {
       messageEl.textContent =
         "Level " + level + " · " + (layout ? layout.pieceCount : 0) +
-        " pieces · 5 differences · 30 seconds";
+        " pieces · 5 differences · 50 seconds";
       messageEl.style.color = "#aeb3cf";
       messageEl.style.background = "rgba(255,255,255,0.05)";
     }
@@ -180062,6 +180309,7 @@ function showCFCGameOver(win) {
 
 // ================================
 // 📍 BOARD COORDINATE TRAINING
+// Timer controls are isolated to this game.
 // ================================
 
 const ctBoardEl = document.getElementById("ctBoard");
@@ -180071,6 +180319,10 @@ const ctGame = document.getElementById("ctGame");
 const ctTargetEl = document.getElementById("ctTarget");
 const ctScoreEl = document.getElementById("ctScore");
 const ctMissEl = document.getElementById("ctMiss");
+const ctDurationEl = document.getElementById("ctDuration");
+const ctTimerDisplayEl = document.getElementById("ctTimerDisplay");
+const ctTimerModeEl = document.getElementById("ctTimerMode");
+const ctGameStatusEl = document.getElementById("ctGameStatus");
 
 let ctTarget = "";
 let ctScore = 0;
@@ -180078,6 +180330,16 @@ let ctMiss = 0;
 const CT_MAX_MISS = 3;
 let ctFlipped = false;
 let ctRatingEligible = false;
+let ctScoreSaved = false;
+
+let ctTimerInterval = null;
+let ctFeedbackTimeout = null;
+let ctGameActive = false;
+let ctGameEnded = false;
+let ctUnlimitedMode = false;
+let ctActiveDurationMs = 30000;
+let ctRemainingMs = 30000;
+let ctDeadline = 0;
 
 // ================================
 // 🔊 COORD TRAINING SOUNDS (ISOLATED)
@@ -180099,23 +180361,145 @@ function playCTWrongSound() {
   } catch (e) {}
 }
 
+// ================================
+// ⏱️ TIMER HELPERS (ISOLATED)
+// ================================
 
-// START
+function getCTSelectedDuration() {
+  const value = Number(ctDurationEl ? ctDurationEl.value : 30);
+  return Number.isFinite(value) && value >= 0 ? value : 30;
+}
+
+function getCTDurationLabel(seconds) {
+  if (seconds === 0) return "Unlimited";
+  if (seconds < 60) return seconds + " seconds";
+  const minutes = seconds / 60;
+  return minutes + (minutes === 1 ? " minute" : " minutes");
+}
+
+function formatCTTime(milliseconds) {
+  const totalSeconds = Math.max(0, Math.ceil(milliseconds / 1000));
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return String(minutes).padStart(2, "0") + ":" + String(seconds).padStart(2, "0");
+}
+
+function clearCTTimer() {
+  if (ctTimerInterval !== null) {
+    clearInterval(ctTimerInterval);
+    ctTimerInterval = null;
+  }
+}
+
+function clearCTFeedback() {
+  if (ctFeedbackTimeout !== null) {
+    clearTimeout(ctFeedbackTimeout);
+    ctFeedbackTimeout = null;
+  }
+}
+
+function clearCTBoardHighlights() {
+  if (ctBoardEl) {
+    ctBoardEl.querySelectorAll(".square").forEach(function (square) {
+      square.style.boxShadow = "";
+    });
+  }
+}
+
+function updateCTTimerDisplay() {
+  if (!ctTimerDisplayEl) return;
+
+  if (ctUnlimitedMode) {
+    ctTimerDisplayEl.textContent = "∞";
+    ctTimerDisplayEl.classList.remove("ct-timer-danger");
+    if (ctTimerModeEl) ctTimerModeEl.textContent = "Unlimited time";
+    return;
+  }
+
+  ctTimerDisplayEl.textContent = formatCTTime(ctRemainingMs);
+  ctTimerDisplayEl.classList.toggle(
+    "ct-timer-danger",
+    ctGameActive && ctRemainingMs <= 5000
+  );
+
+  if (ctTimerModeEl) {
+    ctTimerModeEl.textContent = ctGameActive
+      ? "Countdown · " + getCTDurationLabel(ctActiveDurationMs / 1000)
+      : "Selected: " + getCTDurationLabel(getCTSelectedDuration());
+  }
+}
+
+window.updateCTSelectedDuration = function () {
+  const selectedSeconds = getCTSelectedDuration();
+  if (!ctGameActive) {
+    ctUnlimitedMode = selectedSeconds === 0;
+    ctActiveDurationMs = selectedSeconds * 1000;
+    ctRemainingMs = ctActiveDurationMs;
+    updateCTTimerDisplay();
+    if (ctGameStatusEl) {
+      ctGameStatusEl.textContent = "Selected " + getCTDurationLabel(selectedSeconds) + ". Press Start when ready.";
+    }
+  } else if (ctGameStatusEl) {
+    ctGameStatusEl.textContent = "New duration selected. Press Start to restart with this time.";
+  }
+};
+
+function tickCTTimer() {
+  if (!ctGameActive || ctUnlimitedMode) return;
+
+  ctRemainingMs = Math.max(0, ctDeadline - Date.now());
+  updateCTTimerDisplay();
+
+  if (ctRemainingMs <= 0) {
+    finishCTGame("time");
+  }
+}
+
+function saveCTScoreOnce() {
+  if (ctScoreSaved) return;
+  if (ctRatingEligible && ctScore >= 10) {
+    saveMiniGameScore("coordtrain", ctScore);
+  }
+  ctScoreSaved = true;
+}
+
+function finishCTGame(reason) {
+  if (ctGameEnded) return;
+
+  ctGameActive = false;
+  ctGameEnded = true;
+  clearCTTimer();
+  clearCTFeedback();
+  clearCTBoardHighlights();
+
+  if (reason === "time") {
+    ctRemainingMs = 0;
+    updateCTTimerDisplay();
+    if (ctGameStatusEl) ctGameStatusEl.textContent = "Time is up. Press Reset or Start for a new game.";
+  } else {
+    updateCTTimerDisplay();
+    if (ctGameStatusEl) ctGameStatusEl.textContent = "Three misses. Press Reset or Start for a new game.";
+  }
+
+  saveCTScoreOnce();
+  playKGCompleteSound();
+  showCTResult(ctScore, reason);
+}
+
+// ================================
+// START / STOP / RESET
+// ================================
+
+// Opens the board first. The actual timed round starts from the left panel.
 window.startCT = function () {
-  ctScore = 0;
-  ctMiss = 0;
-  ctScoreEl.textContent = "0";
-  ctMissEl.textContent = "0";
-
   ctMenu.classList.add("hidden");
   ctGame.classList.remove("hidden");
 
   drawCTBoard();
   updateCTCoordinates();
 
-  // ✅ FORCE coordinates OFF at start (IMPORTANT)
+  // Preserve the existing default training setup: coordinates hidden.
   ctCoordsVisible = false;
-
   const ranks = document.querySelector("#coordtrain-section .cfc-ranks");
   const files = document.querySelector("#coordtrain-section .cfc-files");
   const btn = document.getElementById("ctToggleCoords");
@@ -180126,18 +180510,106 @@ window.startCT = function () {
     btn.textContent = "🙈 Show Files & Ranks";
   }
 
-  // ✅ Rating starts as eligible (since coords are OFF)
   ctRatingEligible = true;
+  resetCTGame();
+};
 
+window.startCTTimer = function () {
+  clearCTTimer();
+  clearCTFeedback();
+
+  // Every Start begins a fresh round using the currently selected duration.
+  ctScore = 0;
+  ctMiss = 0;
+  ctScoreSaved = false;
+  ctGameEnded = false;
+  ctGameActive = true;
+  ctRatingEligible = !ctCoordsVisible;
+
+  ctScoreEl.textContent = "0";
+  ctMissEl.textContent = "0";
+  ctTarget = "";
+  ctTargetEl.textContent = "—";
+
+  const selectedSeconds = getCTSelectedDuration();
+  ctUnlimitedMode = selectedSeconds === 0;
+  ctActiveDurationMs = selectedSeconds * 1000;
+  ctRemainingMs = ctActiveDurationMs;
+
+  // Clear any leftover square highlight from the previous round.
+  if (ctBoardEl) {
+    ctBoardEl.querySelectorAll(".square").forEach(function (square) {
+      square.style.boxShadow = "";
+    });
+  }
+
+  if (ctGameStatusEl) ctGameStatusEl.textContent = "Game running. Find the target square!";
+  updateCTTimerDisplay();
   nextCTTarget();
+
+  if (!ctUnlimitedMode) {
+    ctDeadline = Date.now() + ctActiveDurationMs;
+    ctTimerInterval = setInterval(tickCTTimer, 100);
+  }
+};
+
+window.stopCTTimer = function () {
+  if (!ctGameActive) {
+    if (ctGameStatusEl && !ctGameEnded) ctGameStatusEl.textContent = "Game is already stopped. Press Start to begin.";
+    return;
+  }
+
+  if (!ctUnlimitedMode) {
+    ctRemainingMs = Math.max(0, ctDeadline - Date.now());
+  }
+  ctGameActive = false;
+  clearCTTimer();
+  clearCTFeedback();
+  clearCTBoardHighlights();
+  updateCTTimerDisplay();
+  if (ctGameStatusEl) ctGameStatusEl.textContent = "Stopped. Press Start to begin a new round.";
+};
+
+window.resetCTGame = function () {
+  clearCTTimer();
+  clearCTFeedback();
+
+  ctGameActive = false;
+  ctGameEnded = false;
+  ctScoreSaved = false;
+  ctScore = 0;
+  ctMiss = 0;
+  ctTarget = "";
+  ctScoreEl.textContent = "0";
+  ctMissEl.textContent = "0";
+  ctTargetEl.textContent = "—";
+  ctTargetEl.style.opacity = "1";
+
+  const selectedSeconds = getCTSelectedDuration();
+  ctUnlimitedMode = selectedSeconds === 0;
+  ctActiveDurationMs = selectedSeconds * 1000;
+  ctRemainingMs = ctActiveDurationMs;
+  ctRatingEligible = !ctCoordsVisible;
+
+  clearCTBoardHighlights();
+
+  updateCTTimerDisplay();
+  if (ctGameStatusEl) ctGameStatusEl.textContent = "Reset complete. Press Start to play.";
 };
 
 // EXIT
 window.exitCT = function () {
-  // 🏆 SAVE BEST SCORE (Board Coordinate Training)
-if (ctRatingEligible && ctScore >= 10) {
-  saveMiniGameScore("coordtrain", ctScore);
-}
+  if (ctGameActive && !ctUnlimitedMode) {
+    ctRemainingMs = Math.max(0, ctDeadline - Date.now());
+  }
+  ctGameActive = false;
+  clearCTTimer();
+  clearCTFeedback();
+  saveCTScoreOnce();
+
+  const overlay = document.getElementById("ctResultOverlay");
+  if (overlay) overlay.classList.add("hidden");
+
   ctGame.classList.add("hidden");
   ctMenu.classList.remove("hidden");
 };
@@ -180147,15 +180619,11 @@ function drawCTBoard() {
   ctBoardEl.innerHTML = "";
 
   for (let row = 0; row < 8; row++) {
-
     const y = ctFlipped ? row : 7 - row;
 
     for (let col = 0; col < 8; col++) {
-
       const x = ctFlipped ? 7 - col : col;
-
       const sq = document.createElement("div");
-
       const isLight = (x + y) % 2 === 1;
       sq.className = "square " + (isLight ? "light" : "dark");
 
@@ -180165,99 +180633,79 @@ function drawCTBoard() {
 
       sq.dataset.coord = coord;
       sq.onclick = () => handleCTClick(coord, sq);
-
       ctBoardEl.appendChild(sq);
     }
   }
 }
 
 function updateCTCoordinates() {
-
   const ranks = document.querySelectorAll("#coordtrain-section .cfc-ranks span");
   const files = document.querySelectorAll("#coordtrain-section .cfc-files span");
-
   if (!ranks.length || !files.length) return;
 
   const rankValues = ctFlipped
-    ? ["1","2","3","4","5","6","7","8"]
-    : ["8","7","6","5","4","3","2","1"];
-
+    ? ["1", "2", "3", "4", "5", "6", "7", "8"]
+    : ["8", "7", "6", "5", "4", "3", "2", "1"];
   const fileValues = ctFlipped
-    ? ["h","g","f","e","d","c","b","a"]
-    : ["a","b","c","d","e","f","g","h"];
+    ? ["h", "g", "f", "e", "d", "c", "b", "a"]
+    : ["a", "b", "c", "d", "e", "f", "g", "h"];
 
   ranks.forEach((el, i) => el.textContent = rankValues[i]);
   files.forEach((el, i) => el.textContent = fileValues[i]);
 }
+
 // TARGET
 function nextCTTarget() {
+  if (!ctGameActive || ctGameEnded) return;
 
   const file = String.fromCharCode(97 + Math.floor(Math.random() * 8));
   const rank = Math.floor(Math.random() * 8) + 1;
-
   ctTarget = file + rank;
-
   ctTargetEl.textContent = ctTarget;
 
-  // 🔊 Coach speaks the coordinate
+  // Coach speaks the coordinate.
   if (typeof coachSay === "function") {
-    coachSay(`${ctTarget}`);
+    coachSay(ctTarget);
   }
 
-  // 🔥 flash effect
+  // Preserve the existing target flash effect.
   ctTargetEl.style.opacity = "0";
-  setTimeout(() => (ctTargetEl.style.opacity = "1"), 100);
-
+  setTimeout(() => {
+    if (ctGameActive && !ctGameEnded) ctTargetEl.style.opacity = "1";
+  }, 100);
 }
 
 // CLICK
 function handleCTClick(coord, sq) {
-
-  // 🛑 Prevent clicks after game over
-  if (ctMiss >= 3) return;
+  if (!ctGameActive || ctGameEnded || ctMiss >= CT_MAX_MISS) return;
 
   if (coord === ctTarget) {
-
-    playCTCorrectSound(); // 🔊 correct
+    playCTCorrectSound();
     ctScore++;
     ctScoreEl.textContent = ctScore;
-
     sq.style.boxShadow = "inset 0 0 0 4px #51cf66";
 
-    setTimeout(() => {
+    clearCTFeedback();
+    ctFeedbackTimeout = setTimeout(() => {
       sq.style.boxShadow = "";
-      nextCTTarget();
+      if (ctGameActive && !ctGameEnded) nextCTTarget();
+      ctFeedbackTimeout = null;
     }, 300);
-
   } else {
-
-    playCTWrongSound(); // 🔊 wrong
+    playCTWrongSound();
     ctMiss++;
     ctMissEl.textContent = ctMiss;
-
     sq.style.boxShadow = "inset 0 0 0 4px #ff6b6b";
-    setTimeout(() => (sq.style.boxShadow = ""), 300);
 
-    // 🛑 GAME OVER CONDITION
-    if (ctMiss >= 3) {
-
-      setTimeout(() => {
-
-        // 🏆 Save best score
-       if (ctRatingEligible && ctScore >= 10) {
-  saveMiniGameScore("coordtrain", ctScore);
-} else {
-  console.log("🚫 XP not awarded (min 3 correct required)");
-}
-        playKGCompleteSound()
-
-        // 🎬 Show result (use your modal if preferred)
-        showCTResult(ctScore);
-
-      }, 300);
-    }
+    clearCTFeedback();
+    ctFeedbackTimeout = setTimeout(() => {
+      sq.style.boxShadow = "";
+      ctFeedbackTimeout = null;
+      if (ctGameActive && ctMiss >= CT_MAX_MISS) finishCTGame("misses");
+    }, 300);
   }
 }
+
 // ================================
 // 👁 TOGGLE FILES & RANKS (ISOLATED)
 // ================================
@@ -180276,14 +180724,11 @@ window.toggleCTCoords = function () {
     files.style.visibility = "visible";
     btn.textContent = "👀 Hide Files & Ranks";
 
-    // ❌ disable rating permanently
+    // Enabling coordinates disables rating eligibility for this round.
     if (ctRatingEligible) {
       alert("⚠️ Coordinates turned ON!\n\nThis round will NOT count for XP.\nTry without help to earn XP");
     }
-
-    // ❌ If turned ON during game → rating disabled forever
     ctRatingEligible = false;
-
   } else {
     ranks.style.visibility = "hidden";
     files.style.visibility = "hidden";
@@ -180293,35 +180738,36 @@ window.toggleCTCoords = function () {
 
 window.toggleCTFlip = function () {
   ctFlipped = !ctFlipped;
-
   drawCTBoard();
   updateCTCoordinates();
 
-  event.target.textContent = ctFlipped
-    ? "⚫ Black POV"
-    : "⚪ White POV";
+  const btn = document.querySelector("#coordtrain-section .ct-board-area button:last-child");
+  if (btn) btn.textContent = ctFlipped ? "⚫ Black POV" : "⚪ White POV";
 };
+
 // ================================
 // 📍 COORD TRAIN MODAL LOGIC
 // ================================
 
-window.showCTResult = function(score) {
+window.showCTResult = function (score, reason) {
   const overlay = document.getElementById("ctResultOverlay");
+  const title = document.getElementById("ctResultTitle");
   const text = document.getElementById("ctResultText");
-
   if (!overlay || !text) return;
 
-  text.textContent = `Final Score: ${score}`;
+  if (title) title.textContent = reason === "time" ? "⏱️ Time's Up" : "📍 Game Over";
+  text.textContent = reason === "time"
+    ? `Final Score: ${score} · Time ran out.`
+    : `Final Score: ${score} · Three misses.`;
   overlay.classList.remove("hidden");
 };
 
-window.closeCTResult = function() {
+window.closeCTResult = function () {
   const overlay = document.getElementById("ctResultOverlay");
-  overlay.classList.add("hidden");
+  if (overlay) overlay.classList.add("hidden");
 
-  // Return to menu
-  ctGame.classList.add("hidden");
-  ctMenu.classList.remove("hidden");
+  // Keep the board open so the player can immediately Reset or Start again.
+  if (ctGameStatusEl) ctGameStatusEl.textContent = "Round finished. Press Reset or Start for another game.";
 };
 
 // ======================================
@@ -185419,11 +185865,16 @@ function mpOpenReplay(game) {
   mpReplayPGN = replayPGN;
   mpReplayModal.classList.remove('hidden');
 
+  const isAdmin = document.body.classList.contains("admin-view");
   const serverReviewButton = document.getElementById("mpOpenInAnalysis");
+  const localReviewButton = document.getElementById("mpOpenLocalGameReview");
   if (serverReviewButton) {
-    const isAdmin = document.body.classList.contains("admin-view");
     serverReviewButton.hidden = !isAdmin;
     serverReviewButton.style.display = isAdmin ? "" : "none";
+  }
+  if (localReviewButton) {
+    localReviewButton.hidden = isAdmin;
+    localReviewButton.style.display = isAdmin ? "none" : "";
   }
 
   mpReplayChess = new Chess();
@@ -185506,28 +185957,45 @@ function mpOpenReplay(game) {
 }
 
 
-document.getElementById("mpOpenInAnalysis").onclick = () => {
-  if (!document.body.classList.contains("admin-view")) {
-    alert("Server Review is available to admin accounts only.");
-    return;
-  }
-  if (!mpCurrentReplayGame) return;
-
-  const game = mpCurrentReplayGame;
-  const fullPGN = mpFormatLiveMatchPgn(game.pgn, game, null);
+function mpBuildReplayReviewPGN() {
+  if (!mpCurrentReplayGame) return null;
+  const fullPGN = mpFormatLiveMatchPgn(mpCurrentReplayGame.pgn, mpCurrentReplayGame, null);
   const verifyGame = new Chess();
   try { verifyGame.load_pgn(fullPGN); }
   catch (error) { console.warn("Live Match PGN validation failed:", error); }
 
   if (!verifyGame.history().length) {
     alert("No complete move history was found for this archived game. The current position alone cannot be reviewed as a full game.");
+    return null;
+  }
+  return fullPGN;
+}
+
+document.getElementById("mpOpenInAnalysis").onclick = () => {
+  if (!document.body.classList.contains("admin-view")) {
+    alert("Server Review is available to admin accounts only.");
     return;
   }
+  const fullPGN = mpBuildReplayReviewPGN();
+  if (!fullPGN) return;
 
   mpReplayModal.classList.add("hidden");
   window.olympusOpenGameReviewWithPgn(fullPGN, {
     engineMode: "server",
     source: "hybrid"
+  });
+};
+
+document.getElementById("mpOpenLocalGameReview").onclick = () => {
+  // Students receive local-only analysis. Admins retain the Server Review action.
+  if (document.body.classList.contains("admin-view")) return;
+  const fullPGN = mpBuildReplayReviewPGN();
+  if (!fullPGN) return;
+
+  mpReplayModal.classList.add("hidden");
+  window.olympusOpenGameReviewWithPgn(fullPGN, {
+    engineMode: "local",
+    source: "local"
   });
 };
 
@@ -214794,11 +215262,18 @@ function openVsReplay(game) {
   }
 
   updateVsReplayUI();
+  const isAdmin = document.body.classList.contains("admin-view");
   const serverReviewButton = document.getElementById("vsServerReview");
+  const localReviewButton = document.getElementById("vsOpenInAnalysis");
   if (serverReviewButton) {
-    const isAdmin = document.body.classList.contains("admin-view");
     serverReviewButton.hidden = !isAdmin;
     serverReviewButton.style.display = isAdmin ? "" : "none";
+  }
+  if (localReviewButton) {
+    localReviewButton.hidden = isAdmin;
+    localReviewButton.style.display = isAdmin ? "none" : "";
+    localReviewButton.textContent = "📊 Game Review · Local Analysis";
+    localReviewButton.title = "Open this complete game in Game Review using local Stockfish";
   }
   document.getElementById("vsReplayModal").classList.remove("hidden");
 }
@@ -214837,36 +215312,29 @@ document.getElementById("vsCopyReplayPGN").onclick = async () => {
 };
 
 document.getElementById("vsOpenInAnalysis").onclick = () => {
-
+  // This action is reserved for students; admins use Server Review below.
+  if (document.body.classList.contains("admin-view")) return;
   if (!vsCurrentReplayGame) return;
 
   const game = vsCurrentReplayGame;
-
   const whiteName = game.player_color === "white"
     ? (game.student_name || "You")
     : (game.bot_name || "Olympus Bot");
-
   const blackName = game.player_color === "white"
     ? (game.bot_name || "Olympus Bot")
     : (game.student_name || "You");
 
   let result = "*";
+  if (game.result === "win") result = game.player_color === "white" ? "1-0" : "0-1";
+  else if (game.result === "loss") result = game.player_color === "white" ? "0-1" : "1-0";
+  else if (game.result === "draw") result = "1/2-1/2";
 
-  if (game.result === "win") {
-    result = game.player_color === "white" ? "1-0" : "0-1";
+  const date = new Date(game.created_at || Date.now()).toISOString().split("T")[0].replace(/-/g, ".");
+  const savedPGN = String(game.pgn || "").trim();
+  if (!savedPGN) {
+    alert("No game PGN is available to review.");
+    return;
   }
-
-  if (game.result === "loss") {
-    result = game.player_color === "white" ? "0-1" : "1-0";
-  }
-
-  if (game.result === "draw") {
-    result = "1/2-1/2";
-  }
-
-  const date = new Date(game.created_at || Date.now())
-    .toISOString()
-    .split("T")[0];
 
   const header =
 `[Event "Bot Game"]
@@ -214877,62 +215345,21 @@ document.getElementById("vsOpenInAnalysis").onclick = () => {
 [Result "${result}"]
 
 `;
+  const fullPGN = /\[(Event|White|Black|Result)\s+"/i.test(savedPGN) ? savedPGN : header + savedPGN;
 
-  const savedPGN = (game.pgn || "").trim();
-
-  let fullPGN = savedPGN;
-
-  // Add headers only when the saved game contains moves only.
-  if (!/\[(Event|White|Black|Result)\s+"/i.test(savedPGN)) {
-    fullPGN = header + savedPGN;
-  }
-
-  // 🔥 SWITCH TO STUDY TAB — NOT ANALYSIS TAB
-  document.querySelector('.nav-btn[data-tab="study"]')?.click();
-
-  setTimeout(() => {
-
-    const pgnBox = document.getElementById("studyPgnInput");
-    const confirmBtn = document.getElementById("importStudyConfirm");
-
-    if (!pgnBox || !confirmBtn) {
-      console.error("❌ Study import controls not found");
-      return;
-    }
-
-    // Put the game into Study import box.
-    pgnBox.value = fullPGN;
-
-    // ⭐ IMPORTANT:
-    // This is the NORMAL "Open in Study" flow.
-    // Keep this as a normal Study import; review starts only from the Game Review tab.
-   // ⭐ Use player names for the imported Study chapter
-window.pendingBotReviewChapterName =
-  `${whiteName} vs ${blackName}`;
-
-// ⭐ Run the existing Study import pipeline.
-confirmBtn.click();
-
-// ⭐ Automatically select the first imported chapter.
-// This only selects the imported chapter in Study.
-setTimeout(() => {
-
-  const firstChapter = document.querySelector(".study-chapter");
-
-  if (!firstChapter) {
-    console.error("❌ Study: first chapter not found.");
+  const verifyGame = new Chess();
+  try { verifyGame.load_pgn(fullPGN); }
+  catch (error) { console.warn("Bot Game PGN validation failed:", error); }
+  if (!verifyGame.history().length) {
+    alert("No complete move history was found for this bot game. The position alone cannot be reviewed as a full game.");
     return;
   }
 
-  // Same action as manually clicking Chapter 1.
-  firstChapter.click();
-
-}, 300);
-
-  }, 200);
-
-  // Close replay modal.
   document.getElementById("vsReplayModal")?.classList.add("hidden");
+  window.olympusOpenGameReviewWithPgn(fullPGN, {
+    engineMode: "local",
+    source: "local"
+  });
 };
 
 // 🖥 SERVER REVIEW — paste the whole bot-game PGN into the Game Review engine (does not start analysis)
@@ -303554,8 +303981,18 @@ height: 34px;
   animation:opcpg-glow 2.6s ease-in-out 1.2s infinite;
 }
 #opcpg-root .opcpg-server:hover{ background:linear-gradient(135deg,#40dd8a,#22a863) !important; transform:translateY(-1px); }
-#opcpg-root .opcpg-server .opcpg-b1{ display:block; font:900 16px/1.2 system-ui,sans-serif !important; }
-#opcpg-root .opcpg-server .opcpg-b2{ display:block; margin-top:3px; font:600 12px/1.3 system-ui,sans-serif !important; opacity:.82; }
+#opcpg-root .opcpg-server .opcpg-b1,
+#opcpg-root .opcpg-local .opcpg-b1{ display:block; font:900 16px/1.2 system-ui,sans-serif !important; }
+#opcpg-root .opcpg-server .opcpg-b2,
+#opcpg-root .opcpg-local .opcpg-b2{ display:block; margin-top:3px; font:600 12px/1.3 system-ui,sans-serif !important; opacity:.86; }
+#opcpg-root .opcpg-local{
+  padding:14px 14px 13px !important;
+  background:linear-gradient(135deg,#6688f3,#405acb) !important;
+  border:1px solid rgba(255,255,255,.25) !important;
+  color:#fff !important;
+  box-shadow:0 8px 24px rgba(75,105,220,.32);
+}
+#opcpg-root .opcpg-local:hover{ background:linear-gradient(135deg,#7898ff,#4c66dc) !important; transform:translateY(-1px); }
 #opcpg-root .opcpg-tag{
   position:absolute; top:-10px; left:50%; transform:translateX(-50%);
   padding:3px 10px; border-radius:999px;
@@ -303684,6 +304121,41 @@ height: 34px;
     }, 220);
   }
 
+
+  /* Student Game Review always uses local Stockfish and local evaluation only. */
+  function localReview(d) {
+    if (document.body.classList.contains("admin-view")) return;
+    var pgn = fullPgn(d);
+    if (typeof window.olympusOpenGameReviewWithPgn === "function") {
+      window.olympusOpenGameReviewWithPgn(pgn, {
+        engineMode: "local",
+        source: "local"
+      });
+      return;
+    }
+
+    var nav = document.querySelector('.nav-btn[data-tab="gameReview"]');
+    if (nav) nav.click();
+    setTimeout(function () {
+      var engineSel = $("ogrEngineModeSel");
+      if (engineSel) {
+        engineSel.value = "local";
+        engineSel.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      var sourceSel = $("ogrSourceSel");
+      if (sourceSel) {
+        sourceSel.value = "local";
+        sourceSel.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      var api = window.OlympusGameReview;
+      if (api && typeof api.loadPgn === "function") api.loadPgn(pgn);
+      else {
+        var box = $("ogrPgnInput");
+        if (box) { box.value = pgn; box.dispatchEvent(new Event("input", { bubbles: true })); }
+      }
+    }, 220);
+  }
+
   /* ---------- close ---------- */
   function closePopup(instant) {
     seq++;
@@ -303713,6 +304185,18 @@ height: 34px;
     root.setAttribute("role", "dialog");
     root.setAttribute("aria-modal", "true");
     root.setAttribute("aria-label", "Review your game");
+    var isAdmin = document.body.classList.contains("admin-view");
+    var reviewActionHtml = isAdmin
+      ? '<button type="button" class="opcpg-btn opcpg-server opcpg-review opcpg-in opcpg-d4" data-opcpg="server">' +
+          '<span class="opcpg-tag">★ Admin analysis</span>' +
+          '<span class="opcpg-b1">🌐 Server Review</span>' +
+          '<span class="opcpg-b2">Cloud + remote Stockfish analysis</span>' +
+        '</button>'
+      : '<button type="button" class="opcpg-btn opcpg-local opcpg-review opcpg-in opcpg-d4" data-opcpg="local">' +
+          '<span class="opcpg-b1">📊 Game Review</span>' +
+          '<span class="opcpg-b2">Local Stockfish analysis on this device</span>' +
+        '</button>';
+
     root.innerHTML =
       '<div class="opcpg-backdrop" data-opcpg="later"></div>' +
       '<div class="opcpg-card">' +
@@ -303723,11 +304207,7 @@ height: 34px;
         (d.pieceTheme && d.fen && typeof window.Chessboard === "function"
           ? '<div class="opcpg-boardwrap opcpg-in opcpg-d2"><div id="opcpg-board"></div></div>' : '') +
         '<div class="opcpg-ask opcpg-in opcpg-d3">Review your game to find your mistakes and improve faster.</div>' +
-        '<button type="button" class="opcpg-btn opcpg-server opcpg-in opcpg-d4" data-opcpg="server">' +
-          '<span class="opcpg-tag">★ Strongly recommended</span>' +
-          '<span class="opcpg-b1">🌐 Server Review</span>' +
-          '<span class="opcpg-b2">Cloud + engine analysis · deeper and stronger</span>' +
-        '</button>' +
+        reviewActionHtml +
         '<div class="opcpg-row opcpg-in opcpg-d5">' +
           '<button type="button" class="opcpg-btn opcpg-later" data-opcpg="later">Maybe later</button>' +
         '</div>' +
@@ -303738,6 +304218,7 @@ height: 34px;
       if (!t) return;
       var what = t.getAttribute("data-opcpg");
       if (what === "server") { closePopup(); serverReview(d); }
+      else if (what === "local") { closePopup(); localReview(d); }
       else closePopup();
     });
 
@@ -303762,8 +304243,8 @@ height: 34px;
       }
     } catch (e) { board = null; }
 
-    var s = root.querySelector(".opcpg-server");
-    if (s) setTimeout(function () { try { s.focus({ preventScroll: true }); } catch (e) {} }, 1100);
+    var reviewButton = root.querySelector(".opcpg-review");
+    if (reviewButton) setTimeout(function () { try { reviewButton.focus({ preventScroll: true }); } catch (e) {} }, 1100);
   }
 
   /* wait until the app's own result modal has been dismissed, then show */
@@ -303795,8 +304276,11 @@ height: 34px;
     */
     offer: function (d) {
       try {
-        // This prompt now offers Server Stockfish only; keep it admin-only.
-        if (!document.body.classList.contains("admin-view")) return;
+        // Both admins and students receive the post-game card. The card exposes
+        // Server Review only to admins and Local Game Review only to students.
+        var isAdmin = document.body.classList.contains("admin-view");
+        var isStudent = document.body.classList.contains("student-view");
+        if (!isAdmin && !isStudent) return;
         if (!d || !d.pgn) return;
         var plies = countPlies(d.pgn);
         if (plies >= 0 && plies < MIN_PLIES) return;
