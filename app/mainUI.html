@@ -128734,10 +128734,11 @@ if (tab === "classSchedule") {
   if (tab === "livePuzzle" && typeof window.loadLibraryDropdown === "function") {
     if (!window.__olympusClassroomLibraryLoaded) window.loadLibraryDropdown();
   }
-  // Saved Study content is loaded only on the first Study-tab visit.
-  // Defer it until the section is visible and the board-init click handler
-  // has had a chance to create studyBoard/studyChess. This keeps the work
-  // out of application startup and avoids resetting an uninitialized board.
+  // Saved Study chapters are intentionally NOT auto-opened on the first
+  // Study-tab visit. The chapter list starts empty and remains empty until the
+  // user creates a chapter or explicitly loads/imports a PGN.
+  // The Study board itself remains deferred until this tab is opened, keeping
+  // all board work out of application startup.
 
   // show target section
   const section = document.getElementById(`${tab}-section`);
@@ -128747,30 +128748,18 @@ if (tab === "classSchedule") {
     // Prepare deferred feature styles and code after its section is visible.
     olympusActivateLazyTabResources(tab);
 
-    if (tab === "study" && !window.__olympusSavedStudyLoadStarted &&
-        typeof window.loadSavedStudyChapters === "function") {
-      window.__olympusSavedStudyLoadStarted = true;
-
+    if (tab === "study" && (!studyBoard || !studyChess) &&
+        typeof initStudyBoard === "function") {
       requestAnimationFrame(() => {
         try {
-          // The Study tab's regular on-click initializer normally creates these
-          // during this same event. The guarded call also covers alternate
-          // navigation paths without eagerly initializing Study at startup.
+          // Alternate navigation paths may call switchTab() without passing
+          // through the Study tab's normal click initializer. Initialize only
+          // the board here; never fetch or render a saved PGN automatically.
           if ((!studyBoard || !studyChess) && typeof initStudyBoard === "function") {
             initStudyBoard();
           }
-
-          if (!studyBoard || !studyChess) {
-            throw new Error("Study board was not ready after opening the Study tab.");
-          }
-
-          Promise.resolve(window.loadSavedStudyChapters()).catch(error => {
-            console.error("Saved Study lazy-load failed:", error);
-            window.__olympusSavedStudyLoadStarted = false;
-          });
         } catch (error) {
-          console.error("Saved Study lazy-load initialization failed:", error);
-          window.__olympusSavedStudyLoadStarted = false;
+          console.error("Study board lazy initialization failed:", error);
         }
       });
     }
@@ -226630,12 +226619,17 @@ window.downloadPGNViewerMP4 = async function () {
      (taller header only when the banner is used)
   ========================================== */
 
-  const SIZE = 600;
-  const HEADER_HEIGHT = plan.hasBanner ? 130 : 90;
-  const FOOTER_HEIGHT = pgnMp4HasPlayerPhotos() ? 90 : 0;
+const SIZE = 600;
+const HEADER_HEIGHT = plan.hasBanner ? 130 : 90;
+const FOOTER_HEIGHT = pgnMp4HasPlayerPhotos() ? 90 : 0;
 
-  const VIDEO_WIDTH = Math.ceil(SIZE / 16) * 16;
-  const VIDEO_HEIGHT = Math.ceil((SIZE + HEADER_HEIGHT + FOOTER_HEIGHT) / 16) * 16;
+// Extra horizontal space for balanced board positioning.
+const VIDEO_WIDTH = Math.ceil((SIZE + 64) / 16) * 16;
+const BOARD_LEFT = (VIDEO_WIDTH - SIZE) / 2;
+
+const VIDEO_HEIGHT = Math.ceil(
+  (SIZE + HEADER_HEIGHT + FOOTER_HEIGHT) / 16
+) * 16;
 
   const codecSupport = await VideoEncoder.isConfigSupported({
     codec: "avc1.42E028",
@@ -226718,6 +226712,8 @@ window.downloadPGNViewerMP4 = async function () {
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       ctx.fillStyle = "#1c1f35";
       ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.save();
+ctx.translate(BOARD_LEFT, 0);
 
       ctx.textAlign = "center";
       ctx.textBaseline = "alphabetic";
@@ -226777,31 +226773,50 @@ window.downloadPGNViewerMP4 = async function () {
           }
         }
       }
+       // RESTORE CANVAS STATE HERE
+      ctx.restore();
     }
 
     /* One complete frame: board + arrow + banner + annotation */
     const SQ = SIZE / 8;
 
-    function renderFrame(frame, annoProgress, plain) {
+function renderFrame(frame, annoProgress, plain) {
 
-           drawFrame(new Chess(frame.fen));
-      pgnMp4DrawPlayerPhotos(ctx, SIZE, HEADER_HEIGHT);
+  drawFrame(new Chess(frame.fen));
 
-      if (!plain && frame.move) {
-        drawPGNExportMoveArrow(
-          ctx, frame.move, SQ, HEADER_HEIGHT,
-          frame.theme === "var" ? "#0A6078" : undefined
-        );
-      }
+  // Keep every board overlay aligned with the centered board.
+  ctx.save();
+  ctx.translate(BOARD_LEFT, 0);
 
-      if (plan.hasBanner) pgnMp4DrawBanner(ctx, SIZE, frame.banner);
+  pgnMp4DrawPlayerPhotos(ctx, SIZE, HEADER_HEIGHT);
 
-      if (!plain && frame.anno && frame.move) {
-        window.drawPGNExportAnnotationRevealFrame(
-          ctx, frame.anno, frame.move, SQ, HEADER_HEIGHT, annoProgress
-        );
-      }
-    }
+  if (!plain && frame.move) {
+    drawPGNExportMoveArrow(
+      ctx,
+      frame.move,
+      SQ,
+      HEADER_HEIGHT,
+      frame.theme === "var" ? "#0A6078" : undefined
+    );
+  }
+
+  if (plan.hasBanner) {
+    pgnMp4DrawBanner(ctx, SIZE, frame.banner);
+  }
+
+  if (!plain && frame.anno && frame.move) {
+    window.drawPGNExportAnnotationRevealFrame(
+      ctx,
+      frame.anno,
+      frame.move,
+      SQ,
+      HEADER_HEIGHT,
+      annoProgress
+    );
+  }
+
+  ctx.restore();
+}
 
     /* ========================================
        🔊 AUDIO SETUP
