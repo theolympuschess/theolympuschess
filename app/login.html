@@ -20,9 +20,9 @@ button,input{font:inherit}
 .world{position:relative;isolation:isolate;min-height:100dvh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px 16px 40px;overflow:hidden;
  background:radial-gradient(circle at 50% 0%,#2b3a8f 0%,transparent 55%),radial-gradient(circle at 85% 90%,rgba(255,210,63,.18),transparent 40%),linear-gradient(180deg,#0a0f24,#101a45)}
 .floor{position:absolute;left:-40%;width:180%;height:60%;bottom:-18%;z-index:-3;transform:perspective(520px) rotateX(64deg);transform-origin:center bottom;
- background:conic-gradient(#25326e 25%,#0d1537 0 50%,#25326e 0 75%,#0d1537 0) 0 0/110px 110px;animation:floorMove 30s linear infinite;
- -webkit-mask-image:linear-gradient(transparent,#000 40%);mask-image:linear-gradient(transparent,#000 40%);opacity:.8}
-@keyframes floorMove{to{background-position:0 220px}}
+ -webkit-mask-image:linear-gradient(transparent,#000 40%);mask-image:linear-gradient(transparent,#000 40%);opacity:.8;pointer-events:none}
+.floor::before{content:"";position:absolute;inset:0;background:conic-gradient(#25326e 25%,#0d1537 0 50%,#25326e 0 75%,#0d1537 0) 0 0/110px 110px;animation:floorMove 30s linear infinite;will-change:transform}
+@keyframes floorMove{to{transform:translate3d(0,220px,0)}}
 .glow{position:absolute;width:520px;height:520px;left:50%;top:44%;transform:translate(-50%,-50%);z-index:-2;border-radius:50%;background:radial-gradient(circle,rgba(255,210,63,.22),transparent 65%);animation:breathe 6s ease-in-out infinite}
 @keyframes breathe{50%{transform:translate(-50%,-50%) scale(1.12);opacity:.7}}
 .drift{position:absolute;inset:0;z-index:-2;pointer-events:none;overflow:hidden}
@@ -388,6 +388,20 @@ input:-webkit-autofill{-webkit-text-fill-color:var(--text);-webkit-box-shadow:0 
 @media(max-width:480px){.card{padding:62px 20px 22px;border-radius:24px}.knight-run{font-size:2.4rem}.stage-slot,.stage{scale:.88;transform-origin:top left}:root{--s:.72}}
 @media(max-height:760px){.tagline{font-size:1.7rem}}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.001ms!important;animation-iteration-count:1!important;transition-duration:.001ms!important}.intro{display:none}}
+
+/* ---------- LOW-OVERHEAD ANIMATION MANAGEMENT ---------- */
+/* Hidden decorative scenes keep their full animation, but do not spend CPU/GPU time off-screen. */
+.sky *{animation-play-state:paused}
+body.lights-off .sky *{animation-play-state:running}
+.party{animation-play-state:paused}
+body.party .party{animation-play-state:running}
+.catwrap:not(.show) .cat-tail,
+.catwrap:not(.show) .cat-eyes{animation-play-state:paused}
+body.lights-off .moths .mo,
+body.lights-off .moths .mo b{animation-play-state:paused}
+.stage:not(.sleep) .zzz span{animation-play-state:paused}
+/* Browsers normally throttle background tabs; this also pauses every CSS animation explicitly. */
+body.page-hidden *,body.page-hidden *::before,body.page-hidden *::after{animation-play-state:paused!important}
 </style>
 </head>
 <body>
@@ -407,11 +421,11 @@ input:-webkit-autofill{-webkit-text-fill-color:var(--text);-webkit-box-shadow:0 
     <span class="spark" style="left:38%;top:30%;--s:.9s"></span><span class="spark" style="left:62%;top:34%;--s:1.5s"></span>
     <span class="spark" style="left:44%;top:52%;--s:2.1s"></span><span class="spark" style="left:57%;top:24%;--s:.4s"></span>
     <span class="spark" style="left:33%;top:46%;--s:1.2s"></span><span class="spark" style="left:67%;top:48%;--s:1.8s"></span>
-    <div class="king"><img src="logo.png" alt=""></div><div class="line"></div><div class="word">OLYMPUS</div>
+    <div class="king"><img src="logo.png" alt="" decoding="async"></div><div class="line"></div><div class="word">OLYMPUS</div>
   </div>
 
   <div class="brand">
-    <img src="favicons.png" alt="Olympus Chess Academy Logo">
+    <img src="favicons.png" alt="Olympus Chess Academy Logo" decoding="async">
     <div><strong>The Olympus Chess Academy</strong><small>Olympus Training Zone</small></div>
   </div>
   <h1 class="tagline">Think Deeper. <em>Rise Higher.</em></h1>
@@ -573,7 +587,23 @@ input:-webkit-autofill{-webkit-text-fill-color:var(--text);-webkit-box-shadow:0 
 </div>
 
 <script type="module">
-import { supabase } from './supabase-client.js';
+/* Schedule noncritical visual work only after the browser has had a chance to paint. */
+function runWhenIdle(callback, timeout = 1600) {
+  const schedule = () => {
+    if ('requestIdleCallback' in window) {
+      window.requestIdleCallback(callback, { timeout });
+    } else {
+      window.setTimeout(callback, Math.min(timeout, 900));
+    }
+  };
+  if ('requestAnimationFrame' in window) {
+    window.requestAnimationFrame(() => window.setTimeout(schedule, 0));
+  } else {
+    window.setTimeout(schedule, 0);
+  }
+}
+
+/* Supabase is intentionally imported only after valid credentials are submitted. */
 
 /* =========================================================
    DOM REFERENCES
@@ -593,6 +623,12 @@ const stage = document.getElementById('stage');
 const pupils = document.getElementById('pupils');
 const mate = document.getElementById('mate');
 const stageSlot = document.getElementById('stageSlot');
+const cinematicIntro = document.querySelector('.intro');
+if (cinematicIntro) {
+  cinematicIntro.addEventListener('animationend', (event) => {
+    if (event.animationName === 'introOut') cinematicIntro.style.display = 'none';
+  }, { once: true });
+}
 
 /* Keep the top-level Pip visual exactly over its invisible flex-layout placeholder.
    This lets Pip sit above the room-dark/night-sky overlays without changing the login layout. */
@@ -697,6 +733,9 @@ async function loginUser(username, password) {
   console.log('Login attempt for:', email);
 
   try {
+    /* Load the authentication client only when the user actually attempts to sign in. */
+    const { supabase } = await import('./supabase-client.js');
+
     /* 1. SUPABASE AUTHENTICATION */
     const { data: authData, error: authError } = await supabase.auth.signInWithPassword({ email, password });
 
@@ -823,11 +862,17 @@ function lookAtPassword() {
   const r = passwordInput.getBoundingClientRect();
   look(r.left + r.width / 2, r.top + r.height / 2);
 }
+let pointerLookFrame = 0;
 window.addEventListener('pointermove', (e) => {
   cursorX = e.clientX;
   cursorY = e.clientY;
-  if (!catBusy) look(cursorX, cursorY);
-});
+  if (!catBusy && !pointerLookFrame) {
+    pointerLookFrame = requestAnimationFrame(() => {
+      pointerLookFrame = 0;
+      if (!catBusy && !document.hidden) look(cursorX, cursorY);
+    });
+  }
+}, { passive: true });
 
 /* eyes follow the typing caret along the username */
 usernameInput.addEventListener('input', () => {
@@ -1027,6 +1072,7 @@ function tug() {
 function setLamp(on, silent) {
   if (on === !lampOff) return;
   lampOff = !on;
+  if (lampOff) buildNight(); // stars, fireflies and floating pieces are created only when first needed
 
   /* Lamp changes do not alter Mochi's cooldown; her scheduler owns the 20-second interval. */
 
@@ -1094,13 +1140,24 @@ ropeBtn.addEventListener('click', (e) => {
 /* =========================================================
    CARD EXTRAS: pointer spotlight + floating light motes
    ========================================================= */
+let spotlightFrame = 0, spotlightX = 0, spotlightY = 0;
 loginCard.addEventListener('pointermove', (e) => {
-  const r = loginCard.getBoundingClientRect();
-  loginCard.style.setProperty('--mx', (e.clientX - r.left) + 'px');
-  loginCard.style.setProperty('--my', (e.clientY - r.top) + 'px');
-});
-(function buildMotes() {
+  spotlightX = e.clientX;
+  spotlightY = e.clientY;
+  if (!spotlightFrame) {
+    spotlightFrame = requestAnimationFrame(() => {
+      spotlightFrame = 0;
+      if (document.hidden) return;
+      const r = loginCard.getBoundingClientRect();
+      loginCard.style.setProperty('--mx', (spotlightX - r.left) + 'px');
+      loginCard.style.setProperty('--my', (spotlightY - r.top) + 'px');
+    });
+  }
+}, { passive: true });
+function buildMotes() {
   const box = document.getElementById('motes');
+  if (!box || box.childElementCount) return;
+  const fragment = document.createDocumentFragment();
   for (let i = 0; i < 14; i++) {
     const m = document.createElement('span');
     m.className = 'mote';
@@ -1108,9 +1165,11 @@ loginCard.addEventListener('pointermove', (e) => {
     m.style.setProperty('--d', 7 + Math.random() * 7 + 's');
     m.style.setProperty('--l', -Math.random() * 10 + 's');
     m.style.setProperty('--x', (-40 + Math.random() * 80) + 'px');
-    box.appendChild(m);
+    fragment.appendChild(m);
   }
-})();
+  box.appendChild(fragment);
+}
+runWhenIdle(buildMotes, 1800);
 
 /* =========================================================
    SOUND  (only the login.mp3 music; the speaker button mutes it)
@@ -1130,36 +1189,49 @@ soundBtn.addEventListener('click', () => {
   muted = !muted;
   try { localStorage.setItem('olympusMute', muted ? '1' : '0'); } catch (e) {}
   paintSoundBtn();
-  if (muted) bgm.pause(); else tryMusic();
+  if (muted) { if (bgm) bgm.pause(); } else tryMusic();
 });
 
 /* =========================================================
    BACKGROUND MUSIC  (sounds/login.mp3, loops from the king intro)
-   Tries to autoplay as soon as the page opens. If the browser blocks
-   sound without a gesture, it starts on the first touch, click or key.
+   The Audio object and MP3 request are deferred until the browser is idle
+   or the user interacts, so they never compete with the first render.
    ========================================================= */
-const bgm = new Audio('sounds/login.mp3');   /* music file: sounds/login.mp3 */
-bgm.loop = true;
-bgm.volume = .35;
-bgm.preload = 'auto';
+let bgm = null;
+function getBackgroundMusic() {
+  if (!bgm) {
+    bgm = new Audio('sounds/login.mp3');
+    bgm.loop = true;
+    bgm.volume = .35;
+    bgm.preload = 'none';
+    bgm.addEventListener('canplaythrough', tryMusic, { once: true });
+  }
+  return bgm;
+}
 const UNLOCK = ['pointerdown', 'keydown', 'touchstart', 'click'];
 
 function tryMusic() {
-  if (muted || document.hidden || !bgm.paused) return;
-  bgm.play()
+  if (muted || document.hidden) return;
+  const audio = getBackgroundMusic();
+  if (!audio.paused) return;
+  audio.play()
     .then(() => UNLOCK.forEach(ev => document.removeEventListener(ev, tryMusic)))
     .catch(() => {});                  /* blocked by the browser: retried on the first gesture below */
 }
-tryMusic();                            /* 1) try to autoplay the moment the king appears */
-window.addEventListener('load', tryMusic);
-bgm.addEventListener('canplaythrough', tryMusic, { once: true });
-UNLOCK.forEach(ev => document.addEventListener(ev, tryMusic));   /* 2) fallback: very first touch, click or key */
+/* Preserve autoplay where permitted, but make the attempt after the first paint. */
+runWhenIdle(tryMusic, 4500);
+window.addEventListener('load', tryMusic, { once: true });
+UNLOCK.forEach(ev => document.addEventListener(ev, tryMusic));   /* fallback: first touch, click or key */
 
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) bgm.pause(); else tryMusic();
+  document.body.classList.toggle('page-hidden', document.hidden);
+  if (document.hidden) { if (bgm) bgm.pause(); }
+  else tryMusic();
 });
+if (document.hidden) document.body.classList.add('page-hidden');
 
 function fadeOutMusic() {
+  if (!bgm) return;
   const f = setInterval(() => {
     bgm.volume = Math.max(0, bgm.volume - .035);
     if (bgm.volume <= 0) { clearInterval(f); bgm.pause(); }
@@ -1219,6 +1291,7 @@ function celebrate() {
       const c = document.createElement('img');
       c.className = 'confetti';
       c.alt = '';
+      c.decoding = 'async';
       c.src = pieceSrc(PIECES[i % PIECES.length]);
       c.style.left = Math.random() * 100 + 'vw';
       c.style.width = 26 + Math.random() * 30 + 'px';
@@ -1236,9 +1309,14 @@ function celebrate() {
 const REDUCED = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 function buildDriftInto(box, n, golden) {
+  if (!box || box.childElementCount) return;
+  const fragment = document.createDocumentFragment();
   for (let i = 0; i < n; i++) {
     const s = document.createElement('img');
     s.alt = '';
+    s.loading = 'lazy';
+    s.decoding = 'async';
+    s.fetchPriority = 'low';
     s.src = pieceSrc(PIECES[i % PIECES.length]);
     if (golden && i % 4 === 0) s.className = 'g';
     s.style.left = Math.random() * 100 + '%';
@@ -1247,13 +1325,13 @@ function buildDriftInto(box, n, golden) {
     s.style.setProperty('--l', -Math.random() * 30 + 's');
     s.style.setProperty('--x', (-60 + Math.random() * 120) + 'px');
     s.style.setProperty('--r', (-40 + Math.random() * 80) + 'deg');
-    box.appendChild(s);
+    fragment.appendChild(s);
   }
+  box.appendChild(fragment);
 }
-(function buildDrift() {
-  if (REDUCED) return;
-  buildDriftInto(document.getElementById('drift'), window.innerWidth < 700 ? 10 : 20, true);
-})();
+runWhenIdle(() => {
+  if (!REDUCED) buildDriftInto(document.getElementById('drift'), window.innerWidth < 700 ? 10 : 20, true);
+}, 2200);
 
 /* =========================================================
    ★ EXTRAS: night sky, fireflies, party mode, cat Mochi
@@ -1261,10 +1339,15 @@ function buildDriftInto(box, n, golden) {
    ========================================================= */
 
 /* ---- night sky (stars + fireflies + glowing pieces) ---- */
-(function buildNight() {
+let nightBuilt = false;
+function buildNight() {
+  if (nightBuilt) return;
+  nightBuilt = true;
   const stars = document.getElementById('stars');
   const ff = document.getElementById('fireflies');
   const dn = document.getElementById('driftN');
+  const starFragment = document.createDocumentFragment();
+  const fireflyFragment = document.createDocumentFragment();
   for (let i = 0; i < 48; i++) {
     const s = document.createElement('span');
     s.className = 'star';
@@ -1275,7 +1358,7 @@ function buildDriftInto(box, n, golden) {
     s.style.height = z + 'px';
     s.style.setProperty('--d', 2 + Math.random() * 3 + 's');
     s.style.setProperty('--l', -Math.random() * 4 + 's');
-    stars.appendChild(s);
+    starFragment.appendChild(s);
   }
   for (let i = 0; i < 16; i++) {
     const f = document.createElement('span');
@@ -1286,10 +1369,12 @@ function buildDriftInto(box, n, golden) {
     f.style.setProperty('--y', (-80 + Math.random() * 160) + 'px');
     f.style.setProperty('--d', 5 + Math.random() * 6 + 's');
     f.style.setProperty('--l', -Math.random() * 6 + 's');
-    ff.appendChild(f);
+    fireflyFragment.appendChild(f);
   }
+  stars.appendChild(starFragment);
+  ff.appendChild(fireflyFragment);
   if (!REDUCED) buildDriftInto(dn, 12, false);
-})();
+}
 
 /* ---- shared helpers ---- */
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
@@ -1423,6 +1508,8 @@ async function catKnock() {                     /* the cat pushes a chess piece 
   const p = document.createElement('img');
   p.className = 'knock';
   p.alt = '';
+  p.decoding = 'async';
+  p.fetchPriority = 'low';
   p.src = pieceSrc(pick(PIECES));
   catwrap.appendChild(p);
   if (!await wait(600)) { p.remove(); return; }
@@ -1484,21 +1571,38 @@ catSvg.addEventListener('pointerdown', () => {  /* click the cat: purr + shoo */
 });
 
 /* ---- scheduler ---- */
+let catSchedulerTimer = 0;
 function stopExtras() {
   extrasStopped = true;
+  clearTimeout(catSchedulerTimer);
+  catSchedulerTimer = 0;
   endParty(true);
   catShoo = true;
 }
-if (!REDUCED) {
-  setInterval(() => {
-    /* Mochi visits on a repeating cycle, regardless of clicks or general activity. */
-    if (catBusy && isLoginTyping()) catShoo = true;
-    if (catEligible() && !catBusy && Date.now() >= nextCatAt) {
-      catVisit();
-    }
+function catSchedulerTick() {
+  catSchedulerTimer = 0;
+  if (document.hidden || extrasStopped || REDUCED) return;
 
-  }, 250);
+  /* Mochi visits on a repeating cycle, regardless of clicks or general activity. */
+  if (catBusy && isLoginTyping()) catShoo = true;
+  if (catEligible() && !catBusy && Date.now() >= nextCatAt) catVisit();
+
+  if (!extrasStopped && !document.hidden) catSchedulerTimer = setTimeout(catSchedulerTick, 1000);
 }
+function startCatScheduler() {
+  if (!REDUCED && !extrasStopped && !document.hidden && !catSchedulerTimer) {
+    catSchedulerTimer = setTimeout(catSchedulerTick, 1000);
+  }
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    clearTimeout(catSchedulerTimer);
+    catSchedulerTimer = 0;
+  } else {
+    startCatScheduler();
+  }
+});
+startCatScheduler();
 </script>
 <script src="./pwa-register.js" defer></script>
 </body>
