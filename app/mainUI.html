@@ -44516,6 +44516,9 @@ body.admin-view #lpDrawHelpWrapper {
     pointer-events: none !important;
     z-index: 18 !important;
   }
+  /* The old corner summary card is intentionally disabled. Prediction data
+     is shown only as move labels on destination squares. */
+  .olympus-human-prediction-panel { display: none !important; }
 
   /* Broadcast clocks: under 60s amber; under 10s red. */
   .osp-player .obg-clock.obg-low { background: #a85f16 !important; border-color: #f59e0b !important; color: #fff !important; }
@@ -319151,7 +319154,7 @@ if (savedEnabled === null) {
       wrapperId: "studyBoardWrapper",
       storageKey: "olympus.humanPrediction.study.enabled.v1",
       pollId: 0, controller: null, sequence: 0, currentKey: "",
-      currentFen: "", predictions: [], svg: null, panel: null, enabled: false
+      currentFen: "", predictions: [], svg: null, enabled: false
     },
     classroom: {
       key: "classroom",
@@ -319160,7 +319163,7 @@ if (savedEnabled === null) {
       wrapperId: "lpBoardWrapper",
       storageKey: "olympus.humanPrediction.classroom.enabled.v1",
       pollId: 0, controller: null, sequence: 0, currentKey: "",
-      currentFen: "", predictions: [], svg: null, panel: null, enabled: false
+      currentFen: "", predictions: [], svg: null, enabled: false
     }
   };
 
@@ -319212,10 +319215,8 @@ if (savedEnabled === null) {
     const button = document.getElementById(state.buttonId);
     if (!wrapper || !board || !button) return false;
 
-    // Remove the old board-corner prediction card if a previous version left
-    // one in the live DOM. Candidate information now lives only on the arrows.
-    wrapper.querySelectorAll(".olympus-human-prediction-panel").forEach(node => node.remove());
-    state.panel = null;
+    // Remove any legacy summary panel left by an earlier controller version.
+    wrapper.querySelectorAll(".olympus-human-prediction-panel").forEach(el => el.remove());
 
     if (!state.svg || !state.svg.isConnected) {
       state.svg = document.createElementNS(SVG_NS, "svg");
@@ -319227,16 +319228,10 @@ if (savedEnabled === null) {
     return true;
   }
   function setStatus(state, message, isError) {
-    // Keep status non-visual: no floating dialog is placed over the board.
     const button = document.getElementById(state.buttonId);
     if (!button) return;
-    if (message) {
-      button.setAttribute("aria-description", String(message));
-      button.dataset.predictionState = isError ? "error" : "working";
-    } else {
-      button.removeAttribute("aria-description");
-      delete button.dataset.predictionState;
-    }
+    const prefix = state.enabled ? "Hide human move predictions" : "Show human move predictions";
+    button.title = message ? prefix + " · " + (isError ? "Unavailable: " : "") + message : prefix;
   }
   function clearOverlay(state) {
     if (state.svg) {
@@ -319318,76 +319313,6 @@ if (savedEnabled === null) {
     Object.keys(attrs || {}).forEach(key => node.setAttribute(key, String(attrs[key])));
     return node;
   }
-  function segmentIntersectsRect(x1, y1, x2, y2, rect, pad) {
-    const left = rect.x - pad;
-    const right = rect.x + rect.width + pad;
-    const top = rect.y - pad;
-    const bottom = rect.y + rect.height + pad;
-    const dx = x2 - x1;
-    const dy = y2 - y1;
-    let t0 = 0, t1 = 1;
-    const clip = (p, q) => {
-      if (Math.abs(p) < 0.000001) return q >= 0;
-      const r = q / p;
-      if (p < 0) { if (r > t1) return false; if (r > t0) t0 = r; }
-      else { if (r < t0) return false; if (r < t1) t1 = r; }
-      return true;
-    };
-    return clip(-dx, x1 - left) && clip(dx, right - x1) &&
-      clip(-dy, y1 - top) && clip(dy, bottom - y1) && t0 <= t1;
-  }
-  function overlapArea(a, b) {
-    const w = Math.max(0, Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x));
-    const h = Math.max(0, Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y));
-    return w * h;
-  }
-  function chooseLabelPosition(targetRect, wrapperRect, wrapperWidth, wrapperHeight,
-                                labelWidth, labelHeight, arrowSegments, placedLabels, occupiedSquares) {
-    const tx = targetRect.left - wrapperRect.left;
-    const ty = targetRect.top - wrapperRect.top;
-    const tw = targetRect.width;
-    const th = targetRect.height;
-    const pad = 3;
-    const midX = tx + tw / 2;
-    const midY = ty + th / 2;
-    const candidates = [
-      { x: tx + pad, y: ty + pad },
-      { x: tx + tw - labelWidth - pad, y: ty + pad },
-      { x: tx + pad, y: ty + th - labelHeight - pad },
-      { x: tx + tw - labelWidth - pad, y: ty + th - labelHeight - pad },
-      { x: midX - labelWidth / 2, y: ty - labelHeight - 3 },
-      { x: midX - labelWidth / 2, y: ty + th + 3 },
-      { x: tx - labelWidth - 3, y: midY - labelHeight / 2 },
-      { x: tx + tw + 3, y: midY - labelHeight / 2 }
-    ];
-    let best = null;
-    let bestScore = Infinity;
-    for (const c of candidates) {
-      const r = { x: c.x, y: c.y, width: labelWidth, height: labelHeight };
-      const out = c.x < 1 || c.y < 1 || c.x + labelWidth > wrapperWidth - 1 || c.y + labelHeight > wrapperHeight - 1;
-      if (out) continue;
-      let score = Math.hypot((c.x + labelWidth / 2) - midX, (c.y + labelHeight / 2) - midY) * 0.045;
-      for (const seg of arrowSegments) {
-        if (segmentIntersectsRect(seg.x1, seg.y1, seg.x2, seg.y2, r, 7)) score += 1800;
-      }
-      for (const prior of placedLabels) {
-        const area = overlapArea(r, prior);
-        if (area > 0) score += 3000 + area * 2;
-      }
-      for (const occupied of occupiedSquares) {
-        const area = overlapArea(r, occupied);
-        if (area > 0) score += 900 + area * 0.7;
-      }
-      if (score < bestScore) { bestScore = score; best = r; }
-    }
-    if (best) return best;
-    // Last-resort clamp for boards close to the wrapper edge.
-    return {
-      x: Math.max(1, Math.min(wrapperWidth - labelWidth - 1, midX - labelWidth / 2)),
-      y: Math.max(1, Math.min(wrapperHeight - labelHeight - 1, ty + 3)),
-      width: labelWidth, height: labelHeight
-    };
-  }
   function renderCandidates(state, moves) {
     if (!ensureUi(state)) return;
     const wrapper = document.getElementById(state.wrapperId);
@@ -319406,109 +319331,88 @@ if (savedEnabled === null) {
     moves.forEach((move, index) => {
       const marker = svgNode("marker", {
         id: "ohp-arrow-" + state.key + "-" + index,
-        markerWidth: 5.5, markerHeight: 5.5, refX: 4.8, refY: 2.75,
-        orient: "auto", markerUnits: "userSpaceOnUse", viewBox: "0 0 5.5 5.5"
+        markerWidth: 4.8, markerHeight: 4.8, refX: 3.9, refY: 2.4,
+        orient: "auto", markerUnits: "strokeWidth",
+        viewBox: "0 0 4.8 4.8"
       });
-      marker.appendChild(svgNode("path", {
-        d: "M0,0 L5.5,2.75 L0,5.5 z",
-        fill: COLORS[index] || COLORS[0],
-        opacity: .9
-      }));
+      marker.appendChild(svgNode("path", { d: "M0,0 L4.8,2.4 L0,4.8 z", fill: COLORS[index] || COLORS[0] }));
       defs.appendChild(marker);
     });
     svg.appendChild(defs);
 
-    const arrowSegments = [];
-    const labelItems = [];
-    const occupiedSquares = [];
-    board.querySelectorAll("[data-square]").forEach(square => {
-      if (square.querySelector("img, .piece, [class*='piece-']")) {
-        const r = square.getBoundingClientRect();
-        occupiedSquares.push({
-          x: r.left - wrapperRect.left, y: r.top - wrapperRect.top,
-          width: r.width, height: r.height
-        });
-      }
-    });
-
-    // Draw every arrow first. Labels are then positioned away from the full
-    // set of arrow paths, so a later arrow cannot cross an earlier label.
+    const labels = [];
     moves.forEach((move, index) => {
       const fromEl = squareElement(board, move.from);
       const toEl = squareElement(board, move.to);
       if (!fromEl || !toEl) return;
+
       const fr = fromEl.getBoundingClientRect();
       const tr = toEl.getBoundingClientRect();
       const x1 = fr.left + fr.width / 2 - wrapperRect.left;
       const y1 = fr.top + fr.height / 2 - wrapperRect.top;
       const x2 = tr.left + tr.width / 2 - wrapperRect.left;
       const y2 = tr.top + tr.height / 2 - wrapperRect.top;
-      const dx = x2 - x1, dy = y2 - y1;
-      const length = Math.hypot(dx, dy) || 1;
-      const inset = Math.min(17, tr.width * .27, tr.height * .27);
-      const tipX = x2 - dx / length * inset;
-      const tipY = y2 - dy / length * inset;
       const color = COLORS[index] || COLORS[0];
-      const segment = { x1, y1, x2: tipX, y2: tipY };
-      arrowSegments.push(segment);
-      labelItems.push({ move, index, targetRect: tr });
 
-      // A subtle under-stroke keeps arrows readable without the old heavy
-      // dark outline. The coloured stroke and arrowhead are intentionally slim.
+      // Aim into the lower half of the destination square so its larger label
+      // can sit clearly at the top without covering the arrowhead.
+      const aimX = x2;
+      const aimY = y2 + tr.height * 0.17;
+      const dx = aimX - x1, dy = aimY - y1;
+      const length = Math.sqrt(dx * dx + dy * dy) || 1;
+      const tipX = aimX - dx / length * Math.min(8, tr.width * .13);
+      const tipY = aimY - dy / length * Math.min(8, tr.height * .13);
+
+      // A soft, narrow outline keeps the arrow visible without the heavy border.
       svg.appendChild(svgNode("line", {
         x1, y1, x2: tipX, y2: tipY,
-        stroke: "rgba(0,0,0,.20)", "stroke-width": 5.8,
+        stroke: "rgba(0,0,0,.34)", "stroke-width": 7,
         "stroke-linecap": "round", opacity: .42
       }));
       svg.appendChild(svgNode("line", {
         x1, y1, x2: tipX, y2: tipY,
-        stroke: color, "stroke-width": 3.7,
+        stroke: color, "stroke-width": 4.6,
         "stroke-linecap": "round",
         "marker-end": "url(#ohp-arrow-" + state.key + "-" + index + ")",
-        opacity: .82
+        opacity: .90
       }));
+
+      const squareTop = tr.top - wrapperRect.top;
+      const badgeWidth = Math.min(86, Math.max(50, tr.width * .92));
+      const badgeHeight = Math.min(38, Math.max(31, tr.height * .48));
+      const lx = Math.max(2, Math.min(wrapper.clientWidth - badgeWidth - 2, x2 - badgeWidth / 2));
+      const ly = Math.max(2, Math.min(wrapper.clientHeight - badgeHeight - 2, squareTop + Math.max(2, tr.height * .035)));
+      labels.push({ move, index, color, x: lx, y: ly, width: badgeWidth, height: badgeHeight });
     });
 
-    const placedLabels = [];
-    labelItems.forEach(({ move, index, targetRect }) => {
-      const san = String(move.san || "");
-      const pct = move.percent.toFixed(1) + "%";
-      const sanWidth = Math.min(43, Math.max(15, san.length * 5.3));
-      const pctWidth = pct.length * 7.0;
-      const labelWidth = Math.max(65, Math.min(94, 12 + sanWidth + 5 + pctWidth));
-      const labelHeight = 21;
-      const box = chooseLabelPosition(
-        targetRect, wrapperRect, wrapper.clientWidth, wrapper.clientHeight,
-        labelWidth, labelHeight, arrowSegments, placedLabels, occupiedSquares
-      );
-      placedLabels.push(box);
-
-      const color = COLORS[index] || COLORS[0];
-      const group = svgNode("g", { "class": "ohp-move-label", "aria-hidden": "true" });
+    // Paint labels after all arrows so arrow strokes never obscure SAN or %.
+    labels.forEach(label => {
+      const { move, color, x, y, width, height } = label;
+      const group = svgNode("g", { "class": "ohp-square-label" });
       group.appendChild(svgNode("rect", {
-        x: box.x, y: box.y, width: box.width, height: box.height, rx: 4.5,
-        fill: "rgba(8,14,26,.86)",
-        stroke: color, "stroke-width": .75, "stroke-opacity": .62
+        x, y, width, height, rx: 5,
+        fill: "rgba(7,12,24,.91)",
+        stroke: color, "stroke-width": 1.05
       }));
+      const sanFont = Math.max(10.5, Math.min(13.2, height * .36));
+      const percentFont = Math.max(11.5, Math.min(14.5, height * .40));
       const sanText = svgNode("text", {
-        x: box.x + 5, y: box.y + 13.8,
-        fill: "#f3f7ff", "font-size": 8.8,
-        "font-family": "system-ui, sans-serif", "font-weight": 700,
-        "text-anchor": "start"
+        x: x + width / 2, y: y + height * .40,
+        fill: "#ffffff", "font-size": sanFont,
+        "font-family": "system-ui, sans-serif", "font-weight": 850,
+        "text-anchor": "middle", "dominant-baseline": "middle"
       });
-      sanText.textContent = san;
-      group.appendChild(sanText);
-      const percentText = svgNode("text", {
-        x: box.x + box.width - 5, y: box.y + 15.4,
-        fill: "#ffffff", "font-size": 12.2,
-        "font-family": "system-ui, sans-serif", "font-weight": 900,
-        "text-anchor": "end", "font-variant-numeric": "tabular-nums"
+      sanText.textContent = move.san;
+      const pctText = svgNode("text", {
+        x: x + width / 2, y: y + height * .77,
+        fill: "#ffffff", "font-size": percentFont,
+        "font-family": "system-ui, sans-serif", "font-weight": 950,
+        "text-anchor": "middle", "dominant-baseline": "middle"
       });
-      percentText.textContent = pct;
-      group.appendChild(percentText);
+      pctText.textContent = move.percent.toFixed(1) + "%";
+      group.append(sanText, pctText);
       svg.appendChild(group);
     });
-    setStatus(state, "Maia-3 · Elo " + DEFAULT_ELO, false);
   }
   function setEnabled(state, enabled, persist) {
     state.enabled = !!enabled;
@@ -319528,7 +319432,7 @@ if (savedEnabled === null) {
       state.currentKey = "";
       state.currentFen = "";
       state.predictions = [];
-      clearOverlay(state, true);
+      clearOverlay(state);
       return;
     }
     if (!ensureUi(state)) return;
@@ -319574,7 +319478,7 @@ if (savedEnabled === null) {
     } catch (error) {
       if (state.sequence !== sequence || !state.enabled || (error && error.name === "AbortError")) return;
       state.predictions = [];
-      clearOverlay(state, false);
+      clearOverlay(state);
       const message = (error && error.message) ? error.message : "Could not reach Maia-3";
       setStatus(state, "Prediction unavailable · " + message, true);
     } finally {
@@ -319603,7 +319507,7 @@ if (savedEnabled === null) {
     state.sequence++;
     const seq = state.sequence;
     state.predictions = [];
-    clearOverlay(state, false);
+    clearOverlay(state);
     setStatus(state, "Predicting current position…", false);
     requestPrediction(state, { fen }, cacheKey, seq);
   }
