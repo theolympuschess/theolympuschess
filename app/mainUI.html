@@ -55542,6 +55542,12 @@ linear-gradient(90deg,
   <span></span>
 </div>
 <div class="sf-set-row sf-chk"
+     title="Enable the special flying-piece, landing-impact and concert-hall reverb effect for Brilliant moves. When off, Brilliant moves use the normal move rendering and annotation bubble.">
+  <label for="studyBrilliantAnimationChk">Brilliant move animation</label>
+  <input id="studyBrilliantAnimationChk" type="checkbox" checked>
+  <span></span>
+</div>
+<div class="sf-set-row sf-chk"
      title="When enabled, Study annotation bubbles fade after the selected time while the position stays unchanged; a new position clears the old bubble immediately">
   <label for="studyAnnoFadeEnabled">Timed bubble removal</label>
   <input id="studyAnnoFadeEnabled" type="checkbox">
@@ -150895,6 +150901,17 @@ let studyVariationPopupOpen = false;
 
 let studyNagBubbleEnabled = false;
 
+// Dedicated Study-only Brilliant Move animation preference. New users default ON;
+// the explicit OFF choice is remembered on this device without changing classifications.
+let studyBrilliantAnimationEnabled = (() => {
+  try {
+    const saved = localStorage.getItem("olympusStudyBrilliantAnimationEnabled");
+    return saved === null ? true : saved === "true";
+  } catch (error) {
+    return true;
+  }
+})();
+
 let studyBoard = null;
 let studyChess = null;
 const studyState = {
@@ -156599,6 +156616,753 @@ function goToStudyTreeNode(node) {
   }
 }
 
+/* =========================================================
+   OLYMPUS STUDY — ISOLATED BRILLIANT MOVE EFFECT
+   Visual flight + landing-only concert-hall reverb.
+   This layer is independent of the Study annotation-bubble toggle.
+========================================================= */
+(function installOlympusStudyBrilliantMoveEffect() {
+  const originalNavigate = goToStudyTreeNode;
+  if (typeof originalNavigate !== "function" || originalNavigate.__olympusBrilliantWrapped) return;
+
+  let effectToken = 0;
+  let startFrame = 0;
+  let cleanupTimer = 0;
+  let activeLayer = null;
+  let activePieceAnimation = null;
+  let activeBoardElement = null;
+  let activeImpactElement = null;
+
+  const hiddenPieces = [];
+  const reverbTimers = [];
+  const activeReverbVoices = [];
+  const decodedSoundPromises = new Map();
+  const nativePlaySound = typeof window.playSound === "function" ? window.playSound : null;
+  let hallAudioContext = null;
+  let hallImpulseBuffer = null;
+
+  const BRILLIANT_SOUND_NAMES = new Set(["move", "capture", "castle", "check"]);
+
+  function getStudySquare(boardElement, square) {
+    if (!boardElement || !square) return null;
+    return boardElement.querySelector(
+      '.square-55d63[data-square="' + square + '"]'
+    ) || boardElement.querySelector('[data-square="' + square + '"]');
+  }
+
+  function getStudyPiece(boardElement, square) {
+    const squareElement = getStudySquare(boardElement, square);
+    let piece = squareElement && squareElement.querySelector(".piece-417db");
+    if (!piece) {
+      piece = boardElement && boardElement.querySelector(
+        '.piece-417db[data-square="' + square + '"]'
+      );
+    }
+    return piece || null;
+  }
+
+  function createPieceSnapshot(node) {
+    if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) return null;
+    const boardElement = document.getElementById("studyBoard");
+    const move = node && node.move;
+    if (!boardElement || !move || !move.from || !move.to) return null;
+
+    const sourcePiece = getStudyPiece(boardElement, move.from);
+    if (!sourcePiece) return null;
+
+    const rect = sourcePiece.getBoundingClientRect();
+    if (!rect.width || !rect.height || rect.width < 4 || rect.height < 4) return null;
+
+    const computed = window.getComputedStyle(sourcePiece);
+    if (computed.display === "none" || computed.visibility === "hidden" || Number(computed.opacity) < 0.05) return null;
+
+    const clone = sourcePiece.cloneNode(true);
+    clone.removeAttribute("data-square");
+    clone.style.setProperty("position", "fixed", "important");
+    clone.style.setProperty("left", rect.left + "px", "important");
+    clone.style.setProperty("top", rect.top + "px", "important");
+    clone.style.setProperty("right", "auto", "important");
+    clone.style.setProperty("bottom", "auto", "important");
+    clone.style.setProperty("width", rect.width + "px", "important");
+    clone.style.setProperty("height", rect.height + "px", "important");
+    clone.style.setProperty("margin", "0", "important");
+    clone.style.setProperty("padding", "0", "important");
+    // Keep transform non-important so Web Animations can drive the flight.
+    clone.style.setProperty("transform", "translate3d(0,0,0)");
+    clone.style.setProperty("transform-origin", "50% 50%", "important");
+    clone.style.setProperty("transition", "none", "important");
+    clone.style.setProperty("opacity", "1", "important");
+    clone.style.setProperty("pointer-events", "none", "important");
+    clone.style.setProperty("cursor", "default", "important");
+    clone.style.setProperty("z-index", "2", "important");
+    clone.style.setProperty("will-change", "transform, opacity", "important");
+    clone.style.setProperty("background-image", computed.backgroundImage, "important");
+    clone.style.setProperty("background-position", computed.backgroundPosition, "important");
+    clone.style.setProperty("background-size", computed.backgroundSize, "important");
+    clone.style.setProperty("background-repeat", computed.backgroundRepeat, "important");
+    clone.style.setProperty("filter", "drop-shadow(0 9px 7px rgba(0,0,0,.46))", "important");
+
+    return {
+      boardElement,
+      sourcePiece,
+      clone,
+      sourceRect: rect,
+      destination: move.to
+    };
+  }
+
+  function rememberAndHidePiece(piece) {
+    if (!piece || !piece.isConnected || hiddenPieces.some(item => item.element === piece)) return;
+    hiddenPieces.push({
+      element: piece,
+      opacity: piece.style.getPropertyValue("opacity"),
+      priority: piece.style.getPropertyPriority("opacity")
+    });
+    piece.style.setProperty("opacity", "0", "important");
+  }
+
+  function restoreHiddenPieces() {
+    while (hiddenPieces.length) {
+      const item = hiddenPieces.pop();
+      if (!item.element || !item.element.isConnected) continue;
+      if (item.opacity) {
+        item.element.style.setProperty("opacity", item.opacity, item.priority || "");
+      } else {
+        item.element.style.removeProperty("opacity");
+      }
+    }
+  }
+
+  function createConcertHallImpulse(context) {
+    const sampleRate = context.sampleRate || 44100;
+    const durationSeconds = 2.15;
+    const frameCount = Math.max(1, Math.floor(sampleRate * durationSeconds));
+    const impulse = context.createBuffer(2, frameCount, sampleRate);
+
+    // A dense, smoothly damped impulse creates a diffuse hall tail rather
+    // than the separated repeats of a delay/echo effect.
+    for (let channel = 0; channel < 2; channel++) {
+      const data = impulse.getChannelData(channel);
+      let seed = channel === 0 ? 17391 : 31991;
+      let smooth = 0;
+      for (let i = 0; i < frameCount; i++) {
+        seed = (seed * 16807) % 2147483647;
+        const noise = (seed / 1073741823.5) - 1;
+        smooth = smooth * 0.72 + noise * 0.28;
+        const progress = i / frameCount;
+        const attack = Math.min(1, i / Math.max(1, sampleRate * 0.012));
+        const decay = Math.pow(1 - progress, 3.15);
+        const stereoDrift = channel === 0 ? 1 : 0.94;
+        data[i] = (smooth * 0.78 + noise * 0.22) * decay * attack * 0.42 * stereoDrift;
+      }
+    }
+    return impulse;
+  }
+
+  function ensureConcertHallAudio() {
+    const AudioContextConstructor = window.AudioContext || window.webkitAudioContext;
+    if (!AudioContextConstructor) return null;
+
+    try {
+      if (!hallAudioContext || hallAudioContext.state === "closed") {
+        hallAudioContext = new AudioContextConstructor();
+        hallImpulseBuffer = createConcertHallImpulse(hallAudioContext);
+        decodedSoundPromises.clear();
+      }
+      if (hallAudioContext.state === "suspended") {
+        const resumePromise = hallAudioContext.resume();
+        if (resumePromise && typeof resumePromise.catch === "function") resumePromise.catch(() => {});
+      }
+      return hallAudioContext;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  function loadConcertHallSound(name, context) {
+    if (decodedSoundPromises.has(name)) return decodedSoundPromises.get(name);
+    const url = new URL("sounds/" + name + ".mp3", document.baseURI).href;
+    const promise = fetch(url, { credentials: "same-origin" })
+      .then(response => {
+        if (!response.ok) throw new Error("Unable to load Study move sound: " + name);
+        return response.arrayBuffer();
+      })
+      .then(arrayBuffer => context.decodeAudioData(arrayBuffer.slice(0)))
+      .catch(error => {
+        decodedSoundPromises.delete(name);
+        throw error;
+      });
+    decodedSoundPromises.set(name, promise);
+    return promise;
+  }
+
+  function disconnectReverbVoice(voice, stopSource) {
+    if (!voice) return;
+    if (voice.cleanupTimer) {
+      clearTimeout(voice.cleanupTimer);
+      voice.cleanupTimer = 0;
+    }
+    if (stopSource) {
+      try { voice.source.stop(); } catch (error) {}
+    }
+    [voice.source, voice.dryGain, voice.convolver, voice.wetGain].forEach(node => {
+      try { node.disconnect(); } catch (error) {}
+    });
+    const index = activeReverbVoices.indexOf(voice);
+    if (index >= 0) activeReverbVoices.splice(index, 1);
+  }
+
+  function clearConcertHallPlayback() {
+    while (reverbTimers.length) clearTimeout(reverbTimers.pop());
+    const context = hallAudioContext;
+    const now = context && context.state !== "closed" ? context.currentTime : 0;
+    activeReverbVoices.slice().forEach(voice => {
+      try {
+        voice.dryGain.gain.cancelScheduledValues(now);
+        voice.wetGain.gain.cancelScheduledValues(now);
+        voice.dryGain.gain.setTargetAtTime(0, now, 0.018);
+        voice.wetGain.gain.setTargetAtTime(0, now, 0.018);
+      } catch (error) {}
+      // Stop the current voice as well as its convolution tail on quick navigation.
+      if (voice.cleanupTimer) clearTimeout(voice.cleanupTimer);
+      const stopTimer = setTimeout(() => disconnectReverbVoice(voice, true), 75);
+      voice.cleanupTimer = stopTimer;
+    });
+  }
+
+  async function playConcertHallSound(name, token) {
+    if (!BRILLIANT_SOUND_NAMES.has(name) || token !== effectToken) return;
+    const context = ensureConcertHallAudio();
+    if (!context || !hallImpulseBuffer) {
+      if (token === effectToken && nativePlaySound) {
+        try { nativePlaySound(name); } catch (error) {}
+      }
+      return;
+    }
+
+    try {
+      const buffer = await loadConcertHallSound(name, context);
+      if (token !== effectToken || context.state === "closed") return;
+      if (context.state === "suspended") await context.resume();
+      if (token !== effectToken || context.state !== "running") return;
+
+      const source = context.createBufferSource();
+      const dryGain = context.createGain();
+      const convolver = context.createConvolver();
+      const wetGain = context.createGain();
+
+      source.buffer = buffer;
+      convolver.buffer = hallImpulseBuffer;
+      convolver.normalize = true;
+      dryGain.gain.value = 0.74;
+      wetGain.gain.value = 0.62;
+
+      source.connect(dryGain);
+      dryGain.connect(context.destination);
+      source.connect(convolver);
+      convolver.connect(wetGain);
+      wetGain.connect(context.destination);
+
+      const voice = { source, dryGain, convolver, wetGain, cleanupTimer: 0 };
+      activeReverbVoices.push(voice);
+      voice.cleanupTimer = setTimeout(
+        () => disconnectReverbVoice(voice, false),
+        Math.ceil((buffer.duration + 2.5) * 1000)
+      );
+      source.start(0);
+    } catch (error) {
+      // Retain the sound if Web Audio decoding is unavailable; still play it
+      // only after the brilliant piece has landed.
+      if (token === effectToken && nativePlaySound) {
+        try { nativePlaySound(name); } catch (fallbackError) {}
+      }
+    }
+  }
+
+  function scheduleLandingReverb(soundTypes, token) {
+    const names = Array.isArray(soundTypes) ? soundTypes.filter(name => BRILLIANT_SOUND_NAMES.has(name)) : [];
+    names.forEach((name, index) => {
+      const timer = setTimeout(() => {
+        const timerIndex = reverbTimers.indexOf(timer);
+        if (timerIndex >= 0) reverbTimers.splice(timerIndex, 1);
+        if (token !== effectToken) return;
+        playConcertHallSound(name, token);
+      }, index * 55);
+      reverbTimers.push(timer);
+    });
+  }
+
+  function getFallbackMoveSounds(node) {
+    const move = node && node.move;
+    if (!move) return [];
+    const flags = String(move.flags || "");
+    const result = [];
+    if (flags.includes("k") || flags.includes("q")) result.push("castle");
+    else if (move.captured) result.push("capture");
+    else result.push("move");
+    try {
+      if (studyChess && typeof studyChess.in_check === "function" && studyChess.in_check()) {
+        result.push("check");
+      }
+    } catch (error) {}
+    return result;
+  }
+
+  function captureBrilliantNavigationSounds(node) {
+    const captured = [];
+    const savedPlaySound = window.playSound;
+    const mediaPrototype = window.HTMLMediaElement && window.HTMLMediaElement.prototype;
+    const savedMediaPlay = mediaPrototype && mediaPrototype.play;
+    let soundWrapper = null;
+    let mediaWrapper = null;
+
+    // The main app script may run as a module, so intercept both its public
+    // sound function and the actual audio-element play call. This catches the
+    // exact sound chosen by the unchanged navigation pipeline.
+    if (typeof savedPlaySound === "function") {
+      soundWrapper = function (name) {
+        const key = String(name || "").toLowerCase();
+        if (BRILLIANT_SOUND_NAMES.has(key)) {
+          captured.push(key);
+          return;
+        }
+        return savedPlaySound.apply(this, arguments);
+      };
+      try { window.playSound = soundWrapper; } catch (error) { soundWrapper = null; }
+    }
+
+    if (mediaPrototype && typeof savedMediaPlay === "function") {
+      mediaWrapper = function () {
+        const src = String(this.currentSrc || this.src || this.getAttribute("src") || "");
+        const match = src.match(/(?:^|\/)sounds\/(move|capture|castle|check)\.mp3(?:[?#].*)?$/i);
+        if (match) {
+          captured.push(match[1].toLowerCase());
+          return Promise.resolve();
+        }
+        return savedMediaPlay.apply(this, arguments);
+      };
+      try { mediaPrototype.play = mediaWrapper; } catch (error) { mediaWrapper = null; }
+    }
+
+    // No duplicates are intentionally removed: a capture/check or castle/check
+    // sequence must retain every sound selected by the original pipeline.
+    return {
+      captured,
+      restore() {
+        if (soundWrapper && window.playSound === soundWrapper) {
+          try { window.playSound = savedPlaySound; } catch (error) {}
+        }
+        if (mediaWrapper && mediaPrototype && mediaPrototype.play === mediaWrapper) {
+          try { mediaPrototype.play = savedMediaPlay; } catch (error) {}
+        }
+      }
+    };
+  }
+
+  function getBrilliantMoveClassificationValues(node) {
+    if (!node) return [];
+    const move = node.move || {};
+    return [
+      node.annotation,
+      node.classification,
+      node.judgement,
+      node.quality,
+      node.autoReviewType,
+      node.autoReviewTitle,
+      move.annotation,
+      move.classification,
+      move.judgement,
+      move.quality
+    ].filter(value => value != null).map(value => String(value).trim().toLowerCase());
+  }
+
+  function isBrilliantMove(node) {
+    // Deliberately does NOT read studyNagBubbleEnabled or any bubble visibility.
+    // The animation follows the move's classification, not whether its badge is shown.
+    return getBrilliantMoveClassificationValues(node).some(value =>
+      value === "brilliant" || value === "brilliant move" || /\bbrilliant\b/.test(value)
+    );
+  }
+
+  function hideDestinationPieceImmediately(boardElement, destination) {
+    if (!boardElement || !destination) return;
+    rememberAndHidePiece(getStudyPiece(boardElement, destination));
+  }
+
+  function addLandingImpact(targetSquare, boardElement, token, effectLayer) {
+    if (token !== effectToken || !targetSquare || !boardElement || !effectLayer || !effectLayer.isConnected) return;
+
+    const targetRect = targetSquare.getBoundingClientRect();
+    if (!(targetRect.width > 0 && targetRect.height > 0)) return;
+
+    const cellWidth = targetRect.width;
+    const cellHeight = targetRect.height;
+    const impactWidth = cellWidth * 3;
+    const impactHeight = cellHeight * 3;
+    const impactLeft = targetRect.left + cellWidth / 2 - impactWidth / 2;
+    const impactTop = targetRect.top + cellHeight / 2 - impactHeight / 2;
+
+    // IMPORTANT: render the impact in the same full-screen stacking context as
+    // the piece overlays below. A square-local child can still be painted over
+    // by the board renderer's piece layer, regardless of a local z-index.
+    const impact = document.createElement("div");
+    impact.className = "olympus-study-brilliant-impact";
+    impact.setAttribute("aria-hidden", "true");
+    impact.style.left = impactLeft + "px";
+    impact.style.top = impactTop + "px";
+    impact.style.width = impactWidth + "px";
+    impact.style.height = impactHeight + "px";
+    impact.style.zIndex = "2";
+    impact.innerHTML =
+      '<span class="olympus-study-brilliant-ring"></span>' +
+      '<svg class="olympus-study-brilliant-cracks" viewBox="0 0 300 300" preserveAspectRatio="none" aria-hidden="true" focusable="false">' +
+        '<path d="M150 150 L128 128 L112 101 L84 84 L60 56 L28 34 M112 101 L119 76 L103 48 L96 20 M84 84 L59 91 L39 76" />' +
+        '<path d="M150 150 L178 128 L202 102 L230 82 L273 48 M202 102 L211 72 L239 58 L260 23 M230 82 L256 89 L281 78" />' +
+        '<path d="M150 150 L124 179 L105 207 L76 226 L45 267 M105 207 L79 201 L59 222 L20 231 M76 226 L68 254 L42 279" />' +
+        '<path d="M150 150 L179 181 L199 211 L221 237 L247 279 M199 211 L225 201 L247 219 L283 231 M221 237 L218 265 L259 289" />' +
+        '<path d="M150 150 L150 119 L140 94 L153 66 L145 32 M150 119 L169 98 L174 69" />' +
+        '<path d="M150 150 L119 151 L93 140 L65 151 L25 144 M119 151 L98 172 L72 170" />' +
+        '<path d="M150 150 L181 151 L209 140 L237 151 L279 141 M181 151 L204 173 L232 169" />' +
+        '<path d="M150 150 L150 181 L139 207 L153 236 L145 278 M150 181 L170 202 L176 232" />' +
+      '</svg>';
+    effectLayer.appendChild(impact);
+    activeImpactElement = impact;
+
+    // Clone each visible chess piece intersecting the 3x3 impact footprint
+    // into this same overlay. These copies are visually identical and sit
+    // above the crack SVG, so no fracture line can ever paint over a piece.
+    // They are decorative and removed together with the effect layer.
+    const impactBounds = {
+      left: impactLeft,
+      top: impactTop,
+      right: impactLeft + impactWidth,
+      bottom: impactTop + impactHeight
+    };
+    const boardPieces = boardElement.querySelectorAll(".piece-417db");
+    boardPieces.forEach(piece => {
+      if (!piece || !piece.isConnected) return;
+      const computed = window.getComputedStyle(piece);
+      if (computed.display === "none" || computed.visibility === "hidden" || Number(computed.opacity) < 0.05) return;
+
+      const rect = piece.getBoundingClientRect();
+      if (!(rect.width > 0 && rect.height > 0)) return;
+      const intersects = rect.right > impactBounds.left && rect.left < impactBounds.right &&
+        rect.bottom > impactBounds.top && rect.top < impactBounds.bottom;
+      if (!intersects) return;
+
+      const pieceCopy = piece.cloneNode(true);
+      pieceCopy.removeAttribute("data-square");
+      pieceCopy.removeAttribute("id");
+      pieceCopy.setAttribute("aria-hidden", "true");
+      pieceCopy.classList.add("olympus-study-brilliant-impact-piece");
+      pieceCopy.style.setProperty("position", "absolute", "important");
+      pieceCopy.style.setProperty("left", rect.left + "px", "important");
+      pieceCopy.style.setProperty("top", rect.top + "px", "important");
+      pieceCopy.style.setProperty("right", "auto", "important");
+      pieceCopy.style.setProperty("bottom", "auto", "important");
+      pieceCopy.style.setProperty("width", rect.width + "px", "important");
+      pieceCopy.style.setProperty("height", rect.height + "px", "important");
+      pieceCopy.style.setProperty("margin", "0", "important");
+      pieceCopy.style.setProperty("padding", "0", "important");
+      pieceCopy.style.setProperty("transform", "none", "important");
+      pieceCopy.style.setProperty("transform-origin", "50% 50%", "important");
+      pieceCopy.style.setProperty("transition", "none", "important");
+      pieceCopy.style.setProperty("opacity", "1", "important");
+      pieceCopy.style.setProperty("visibility", "visible", "important");
+      pieceCopy.style.setProperty("pointer-events", "none", "important");
+      pieceCopy.style.setProperty("cursor", "default", "important");
+      pieceCopy.style.setProperty("z-index", "5", "important");
+      pieceCopy.style.setProperty("will-change", "auto", "important");
+      pieceCopy.style.setProperty("background-image", computed.backgroundImage, "important");
+      pieceCopy.style.setProperty("background-position", computed.backgroundPosition, "important");
+      pieceCopy.style.setProperty("background-size", computed.backgroundSize, "important");
+      pieceCopy.style.setProperty("background-repeat", computed.backgroundRepeat, "important");
+      effectLayer.appendChild(pieceCopy);
+    });
+
+    // Keep the overlay aligned with the small board shake while maintaining
+    // its own stable stacking order above the board and below piece copies.
+    effectLayer.classList.remove("olympus-study-brilliant-impact-shake");
+    void effectLayer.offsetWidth;
+    effectLayer.classList.add("olympus-study-brilliant-impact-shake");
+
+    boardElement.classList.remove("olympus-study-brilliant-shake");
+    void boardElement.offsetWidth;
+    boardElement.classList.add("olympus-study-brilliant-shake");
+    activeBoardElement = boardElement;
+  }
+
+  function removeVisuals() {
+    if (activePieceAnimation) {
+      try { activePieceAnimation.cancel(); } catch (error) {}
+      activePieceAnimation = null;
+    }
+    if (activeLayer) {
+      activeLayer.remove();
+      activeLayer = null;
+    }
+    if (activeImpactElement) {
+      activeImpactElement.remove();
+      activeImpactElement = null;
+    }
+    if (activeBoardElement) {
+      activeBoardElement.classList.remove("olympus-study-brilliant-shake");
+      activeBoardElement.classList.remove("olympus-study-brilliant-impact-active");
+      activeBoardElement = null;
+    }
+    restoreHiddenPieces();
+  }
+
+  function cancelEffect() {
+    effectToken++;
+    if (startFrame) {
+      cancelAnimationFrame(startFrame);
+      startFrame = 0;
+    }
+    if (cleanupTimer) {
+      clearTimeout(cleanupTimer);
+      cleanupTimer = 0;
+    }
+    clearConcertHallPlayback();
+    removeVisuals();
+  }
+
+  function createBrilliantFlightArc(layer, sourceRect, targetRect) {
+    if (!layer || !sourceRect || !targetRect) return;
+    const namespace = "http://www.w3.org/2000/svg";
+    const width = Math.max(1, window.innerWidth || document.documentElement.clientWidth || 1);
+    const height = Math.max(1, window.innerHeight || document.documentElement.clientHeight || 1);
+    const startX = sourceRect.left + sourceRect.width / 2;
+    const startY = sourceRect.top + sourceRect.height / 2;
+    const endX = targetRect.left + targetRect.width / 2;
+    const endY = targetRect.top + targetRect.height / 2;
+    const dx = endX - startX;
+    const dy = endY - startY;
+    const arcLift = Math.max(46, Math.min(78, Math.min(sourceRect.width, sourceRect.height) * 0.92));
+    const control1X = startX + dx * 0.32;
+    const control1Y = startY + dy * 0.32 - arcLift;
+    const control2X = startX + dx * 0.68;
+    const control2Y = startY + dy * 0.68 - arcLift;
+
+    const svg = document.createElementNS(namespace, "svg");
+    svg.setAttribute("class", "olympus-study-brilliant-flight-arc");
+    svg.setAttribute("viewBox", "0 0 " + width + " " + height);
+    svg.setAttribute("preserveAspectRatio", "none");
+    svg.setAttribute("aria-hidden", "true");
+    svg.setAttribute("focusable", "false");
+
+    const path = document.createElementNS(namespace, "path");
+    path.setAttribute("d", "M " + startX + " " + startY + " C " + control1X + " " + control1Y + ", " + control2X + " " + control2Y + ", " + endX + " " + endY);
+    svg.appendChild(path);
+    // The arc lives in the full-screen layer above the board. Its z-index is
+    // below the flying piece clone, so the trail can never cover the sprite.
+    layer.appendChild(svg);
+
+    try {
+      const length = Math.max(1, path.getTotalLength());
+      path.style.strokeDasharray = String(length);
+      path.style.strokeDashoffset = String(length);
+      if (typeof path.animate === "function") {
+        path.animate([
+          { strokeDashoffset: length, opacity: 0.18 },
+          { strokeDashoffset: 0, opacity: 0.82, offset: 0.82 },
+          { strokeDashoffset: 0, opacity: 0 }
+        ], {
+          duration: 1600,
+          easing: "cubic-bezier(.22,.61,.36,1)",
+          fill: "forwards"
+        });
+      } else {
+        path.style.strokeDashoffset = "0";
+      }
+    } catch (error) {
+      path.style.strokeDasharray = "none";
+      path.style.strokeDashoffset = "0";
+    }
+  }
+
+  function startVisualEffect(snapshot, token, soundTypes) {
+    if (!snapshot || token !== effectToken) return;
+
+    const boardElement = snapshot.boardElement;
+    const targetSquare = getStudySquare(boardElement, snapshot.destination);
+    if (!boardElement || !targetSquare) {
+      scheduleLandingReverb(soundTypes, token);
+      return;
+    }
+
+    const targetRect = targetSquare.getBoundingClientRect();
+    if (!targetRect.width || !targetRect.height) {
+      scheduleLandingReverb(soundTypes, token);
+      return;
+    }
+
+    // The native board update is made non-animated during this navigation.
+    // Hide the rendered destination piece until the custom clone has landed.
+    rememberAndHidePiece(snapshot.sourcePiece);
+    hideDestinationPieceImmediately(boardElement, snapshot.destination);
+
+    const layer = document.createElement("div");
+    layer.className = "olympus-study-brilliant-layer";
+    layer.setAttribute("aria-hidden", "true");
+    document.body.appendChild(layer);
+    activeLayer = layer;
+
+    const sourceRect = snapshot.sourceRect;
+    const dx = (targetRect.left + targetRect.width / 2) - (sourceRect.left + sourceRect.width / 2);
+    const dy = (targetRect.top + targetRect.height / 2) - (sourceRect.top + sourceRect.height / 2);
+
+    // Draw the curved trajectory in its own underlay: the overlay is above the
+    // board, while the piece sprite itself is explicitly stacked above this arc.
+    createBrilliantFlightArc(layer, sourceRect, targetRect);
+
+    const clone = snapshot.clone;
+    clone.style.setProperty("z-index", "2", "important");
+    layer.appendChild(clone);
+
+    let flight = null;
+    if (typeof clone.animate === "function") {
+      // A restrained, smooth mid-flight zoom gives the piece lift, then
+      // returns it to its exact natural size before the landing. The zoom
+      // remains uniform on both axes; there is no landing pulse or bounce.
+      flight = clone.animate([
+        { transform: "translate3d(0,0,0) scale(1)", offset: 0 },
+        { transform: "translate3d(" + (dx * 0.28) + "px," + (dy * 0.28 - 40) + "px,0) scale(1.045)", offset: 0.28 },
+        { transform: "translate3d(" + (dx * 0.57) + "px," + (dy * 0.57 - 54) + "px,0) scale(1.12)", offset: 0.57 },
+        { transform: "translate3d(" + (dx * 0.86) + "px," + (dy * 0.86 - 18) + "px,0) scale(1.035)", offset: 0.86 },
+        { transform: "translate3d(" + dx + "px," + dy + "px,0) scale(1)", offset: 1 }
+      ], {
+        duration: 1600,
+        easing: "cubic-bezier(.22,.61,.36,1)",
+        fill: "forwards"
+      });
+      activePieceAnimation = flight;
+    }
+
+    const land = () => {
+      if (token !== effectToken) return;
+      if (activePieceAnimation === flight) activePieceAnimation = null;
+      if (clone && clone.isConnected) clone.remove();
+      // Reveal the actual board pieces first. The impact helper then creates
+      // matching overlays above the cracks in the shared full-screen layer.
+      restoreHiddenPieces();
+      addLandingImpact(targetSquare, boardElement, token, layer);
+      scheduleLandingReverb(soundTypes, token);
+      cleanupTimer = setTimeout(() => {
+        if (token !== effectToken) return;
+        cleanupTimer = 0;
+        removeVisuals();
+      }, 1260);
+    };
+
+    if (flight && flight.finished && typeof flight.finished.then === "function") {
+      flight.finished.then(land).catch(() => {});
+    } else {
+      cleanupTimer = setTimeout(land, 1450);
+    }
+  }
+
+  function runOriginalNavigation(node, brilliant, originalArgs) {
+    const soundCapture = brilliant ? captureBrilliantNavigationSounds(node) : null;
+    const boardElement = brilliant ? document.getElementById("studyBoard") : null;
+    const originalBoardPosition = brilliant && studyBoard && typeof studyBoard.position === "function"
+      ? studyBoard.position
+      : null;
+    let patchedBoardPosition = null;
+
+    if (brilliant) {
+      // Start/resume the audio context while still inside the navigation event.
+      ensureConcertHallAudio();
+
+      if (originalBoardPosition && node && node.move && node.move.to) {
+        patchedBoardPosition = function (position) {
+          const args = Array.prototype.slice.call(arguments);
+          // chessboard.js supports position(fen, useAnimation); false prevents
+          // its own destination piece from appearing/moving before our flight.
+          args[1] = false;
+          const result = originalBoardPosition.apply(this, args);
+          hideDestinationPieceImmediately(boardElement, node.move.to);
+          return result;
+        };
+        try { studyBoard.position = patchedBoardPosition; } catch (error) { patchedBoardPosition = null; }
+      }
+    }
+
+    let result;
+    try {
+      result = originalNavigate.apply(this, originalArgs || [node]);
+    } finally {
+      if (soundCapture) soundCapture.restore();
+      if (patchedBoardPosition && studyBoard && studyBoard.position === patchedBoardPosition) {
+        try { studyBoard.position = originalBoardPosition; } catch (error) {}
+      }
+    }
+
+    let soundTypes = soundCapture ? soundCapture.captured.slice() : [];
+    if (brilliant && !soundTypes.length) soundTypes = getFallbackMoveSounds(node);
+    if (brilliant) {
+      const context = ensureConcertHallAudio();
+      if (context) soundTypes.forEach(name => loadConcertHallSound(name, context).catch(() => {}));
+    }
+    return { result, soundTypes };
+  }
+
+  function isForwardStudyNavigation(targetNode, currentNode) {
+    // Animate only when the destination is ahead of the currently selected
+    // node in the same move-tree line. Ancestors (Previous) and the same node
+    // are rendered normally so the board piece is never left hidden.
+    if (!targetNode || !currentNode || targetNode === currentNode) return false;
+    let cursor = targetNode;
+    while (cursor) {
+      if (cursor === currentNode) return true;
+      cursor = cursor.parent;
+    }
+    return false;
+  }
+
+  function wrappedNavigate(node) {
+    // Capture direction before the original navigation changes studyCurrentNode.
+    const previousNode = studyCurrentNode;
+    const movingForward = isForwardStudyNavigation(node, previousNode);
+    const annotationBubbleEnabled = studyNagBubbleEnabled === true;
+    const brilliantAnimationEnabled = studyBrilliantAnimationEnabled === true;
+
+    // New navigation immediately restores any hidden board pieces and cancels
+    // the previous flight, impact visuals and reverb tail.
+    cancelEffect();
+
+    // The special effect has its own user toggle and still respects the existing
+    // Annotation bubble setting. Turning this feature OFF leaves normal move
+    // classification, notation and annotation-bubble rendering untouched.
+    const brilliant = movingForward && annotationBubbleEnabled && brilliantAnimationEnabled && isBrilliantMove(node);
+    const snapshot = brilliant ? createPieceSnapshot(node) : null;
+    const navigation = runOriginalNavigation.call(this, node, brilliant, arguments);
+    const result = navigation.result;
+
+    if (brilliant) {
+      const token = effectToken;
+      if (snapshot) {
+        startFrame = requestAnimationFrame(() => {
+          startFrame = 0;
+          if (token === effectToken) startVisualEffect(snapshot, token, navigation.soundTypes);
+        });
+      } else {
+        // Reduced-motion or unavailable board-piece fallback: preserve the
+        // move and release its selected sound after the board has updated.
+        startFrame = requestAnimationFrame(() => {
+          startFrame = 0;
+          if (token === effectToken) scheduleLandingReverb(navigation.soundTypes, token);
+        });
+      }
+    }
+
+    return result;
+  }
+
+  wrappedNavigate.__olympusBrilliantWrapped = true;
+  goToStudyTreeNode = wrappedNavigate;
+  window.__olympusCancelStudyBrilliantEffect = cancelEffect;
+})();
 // ============================================
 // ⌫ DELETE CURRENT MOVE (BACKSPACE)
 // ============================================
@@ -158419,11 +159183,42 @@ document.addEventListener("DOMContentLoaded", () => {
 
   const engineBubbleCheckbox =
     document.getElementById("sfNagBubbleChk");
+  const brilliantAnimationCheckbox =
+    document.getElementById("studyBrilliantAnimationChk");
+
+  // The special effect is independently switchable; default ON unless the user
+  // has previously saved an explicit preference on this device.
+  if (brilliantAnimationCheckbox) {
+    brilliantAnimationCheckbox.checked = studyBrilliantAnimationEnabled === true;
+    brilliantAnimationCheckbox.addEventListener("change", () => {
+      studyBrilliantAnimationEnabled = !!brilliantAnimationCheckbox.checked;
+      try {
+        localStorage.setItem(
+          "olympusStudyBrilliantAnimationEnabled",
+          studyBrilliantAnimationEnabled ? "true" : "false"
+        );
+      } catch (error) {}
+
+      // Turning OFF during a flight cancels it immediately and restores the
+      // destination piece. It does not clear the normal Brilliant annotation.
+      if (!studyBrilliantAnimationEnabled &&
+          typeof window.__olympusCancelStudyBrilliantEffect === "function") {
+        try { window.__olympusCancelStudyBrilliantEffect(); } catch (error) {}
+      }
+    });
+  }
 
   // One shared function for BOTH bubble controls
   const applyStudyBubbleSetting = (enabled) => {
 
     studyNagBubbleEnabled = !!enabled;
+
+    // Turning the Study bubble setting off also cancels any brilliant-move
+    // flight and its pending impact/reverb immediately. Turning it on only
+    // enables the effect for subsequent forward brilliant-move navigation.
+    if (!studyNagBubbleEnabled && typeof window.__olympusCancelStudyBrilliantEffect === "function") {
+      try { window.__olympusCancelStudyBrilliantEffect(); } catch (error) {}
+    }
 
     // Synchronize the annotation modal button
     if (btn) {
@@ -318122,6 +318917,158 @@ if (savedEnabled === null) {
 #lpBoardWrapper > .olympus-board-annotation-overlay .olympus-anno-reveal {
   position: absolute !important;
   pointer-events: none !important;
+}
+</style>
+
+
+<style id="olympus-study-brilliant-move-effect-style">
+/* Study-only Brilliant Move visuals. The landing effect uses one overlay
+   stacking context: board < cracks < decorative copies of board pieces. */
+#study-section #studyBoard.olympus-study-brilliant-shake {
+  transform-origin: 50% 50%;
+  animation: olympusStudyBrilliantBoardShake 520ms cubic-bezier(.25,.72,.28,1) both;
+  will-change: transform;
+}
+
+.olympus-study-brilliant-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483000;
+  overflow: visible;
+  pointer-events: none;
+  contain: layout style;
+  isolation: isolate;
+}
+
+.olympus-study-brilliant-layer > .piece-417db {
+  pointer-events: none !important;
+  user-select: none !important;
+  -webkit-user-drag: none !important;
+  z-index: 2 !important;
+}
+
+/* The curved flight path sits above the board but always below the piece. */
+.olympus-study-brilliant-flight-arc {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.olympus-study-brilliant-flight-arc path {
+  fill: none;
+  stroke: rgba(119, 245, 255, .86);
+  stroke-width: 3.2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  filter: drop-shadow(0 0 3px rgba(40, 224, 255, .78)) drop-shadow(0 0 8px rgba(40, 224, 255, .42));
+}
+
+.olympus-study-brilliant-impact {
+  position: absolute;
+  overflow: visible;
+  pointer-events: none;
+  /* Above the board in the effect layer; every overlapping piece copy is
+     assigned a higher z-index in the very same stacking context. */
+  z-index: 2 !important;
+  isolation: isolate;
+}
+
+.olympus-study-brilliant-impact-piece {
+  position: absolute !important;
+  z-index: 5 !important;
+  pointer-events: none !important;
+  user-select: none !important;
+  -webkit-user-drag: none !important;
+}
+
+.olympus-study-brilliant-layer.olympus-study-brilliant-impact-shake {
+  transform-origin: 50% 50%;
+  animation: olympusStudyBrilliantBoardShake 520ms cubic-bezier(.25,.72,.28,1) both;
+  will-change: transform;
+}
+
+.olympus-study-brilliant-ring {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 68%;
+  height: 68%;
+  border: 3px solid rgba(39, 235, 224, .92);
+  border-radius: 50%;
+  box-shadow: 0 0 13px rgba(24, 226, 219, .68), inset 0 0 8px rgba(255,255,255,.28);
+  transform: translate(-50%, -50%) scale(.12);
+  opacity: 0;
+  animation: olympusStudyBrilliantRing 850ms cubic-bezier(.12,.7,.2,1) both;
+}
+
+.olympus-study-brilliant-cracks {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  filter: drop-shadow(0 0 2px rgba(28, 232, 222, .82));
+}
+
+.olympus-study-brilliant-cracks path {
+  fill: none;
+  stroke: rgba(232, 255, 251, .97);
+  stroke-width: 2.15;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-dasharray: 360;
+  stroke-dashoffset: 360;
+  animation: olympusStudyBrilliantCrack 1120ms cubic-bezier(.18,.68,.22,1) both;
+}
+
+.olympus-study-brilliant-cracks path:nth-child(2) { animation-delay: 35ms; }
+.olympus-study-brilliant-cracks path:nth-child(3) { animation-delay: 65ms; }
+.olympus-study-brilliant-cracks path:nth-child(4) { animation-delay: 95ms; }
+.olympus-study-brilliant-cracks path:nth-child(5) { animation-delay: 120ms; }
+.olympus-study-brilliant-cracks path:nth-child(6) { animation-delay: 145ms; }
+.olympus-study-brilliant-cracks path:nth-child(7) { animation-delay: 170ms; }
+.olympus-study-brilliant-cracks path:nth-child(8) { animation-delay: 195ms; }
+
+@keyframes olympusStudyBrilliantBoardShake {
+  0%   { transform: translate3d(0,0,0) rotate(0); }
+  12%  { transform: translate3d(-5px,2px,0) rotate(-.42deg); }
+  24%  { transform: translate3d(4px,-2px,0) rotate(.34deg); }
+  36%  { transform: translate3d(-3px,1px,0) rotate(-.22deg); }
+  48%  { transform: translate3d(2px,-1px,0) rotate(.14deg); }
+  62%  { transform: translate3d(-1px,0,0) rotate(-.07deg); }
+  78%  { transform: translate3d(.6px,0,0) rotate(.03deg); }
+  100% { transform: translate3d(0,0,0) rotate(0); }
+}
+
+@keyframes olympusStudyBrilliantRing {
+  0%   { opacity: 0; transform: translate(-50%, -50%) scale(.12); }
+  18%  { opacity: .95; }
+  72%  { opacity: .58; }
+  100% { opacity: 0; transform: translate(-50%, -50%) scale(1.28); }
+}
+
+@keyframes olympusStudyBrilliantCrack {
+  0%   { stroke-dashoffset: 360; opacity: 0; }
+  16%  { opacity: 1; }
+  74%  { stroke-dashoffset: 0; opacity: .98; }
+  100% { stroke-dashoffset: 0; opacity: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #study-section #studyBoard.olympus-study-brilliant-shake {
+    animation: none !important;
+  }
+  .olympus-study-brilliant-layer,
+  .olympus-study-brilliant-layer *,
+  .olympus-study-brilliant-impact,
+  .olympus-study-brilliant-impact * {
+    animation: none !important;
+    transition: none !important;
+  }
 }
 </style>
 
