@@ -319335,10 +319335,15 @@ if (savedEnabled === null) {
 
     const labels = [];
     const arrowHeads = [];
+    const destinationGroups = new Map();
+    moves.forEach((move, index) => {
+      if (!destinationGroups.has(move.to)) destinationGroups.set(move.to, []);
+      destinationGroups.get(move.to).push(index);
+    });
 
-    // Draw every arrow shaft first. Labels are then painted over the shafts,
-    // while a dedicated small arrowhead is painted last so it can never be
-    // hidden underneath a SAN/percentage badge.
+    // Draw all shafts first. When multiple legal candidates land on the same
+    // square, their arrowheads are given separate landing points in the lower
+    // strip of that square and their labels are stacked in distinct rows.
     moves.forEach((move, index) => {
       const fromEl = squareElement(board, move.from);
       const toEl = squareElement(board, move.to);
@@ -319349,14 +319354,23 @@ if (savedEnabled === null) {
       const x1 = fr.left + fr.width / 2 - wrapperRect.left;
       const y1 = fr.top + fr.height / 2 - wrapperRect.top;
       const x2 = tr.left + tr.width / 2 - wrapperRect.left;
+      const squareLeft = tr.left - wrapperRect.left;
+      const squareRight = squareLeft + tr.width;
       const squareTop = tr.top - wrapperRect.top;
       const squareBottom = squareTop + tr.height;
       const colorSet = PALETTES[index] || PALETTES[0];
+      const destinationIndexes = destinationGroups.get(move.to) || [index];
+      const destinationCount = destinationIndexes.length;
+      const destinationSlot = Math.max(0, destinationIndexes.indexOf(index));
 
-      // End in the lower third of the destination square. The label occupies
-      // its upper half, leaving a dedicated clear landing area for the arrowhead.
-      const aimX = x2;
-      const aimY = squareTop + tr.height * 0.79;
+      // For shared destinations, fan the arrow tips apart horizontally so
+      // every candidate keeps a distinct, visible head instead of stacking
+      // several heads at the exact same pixel.
+      const fanStep = destinationCount > 1 ? tr.width * (destinationCount === 2 ? 0.34 : 0.29) : 0;
+      const fanOffset = (destinationSlot - (destinationCount - 1) / 2) * fanStep;
+      const aimX = Math.max(squareLeft + tr.width * 0.14,
+        Math.min(squareRight - tr.width * 0.14, x2 + fanOffset));
+      const aimY = squareTop + tr.height * (destinationCount > 1 ? 0.955 : 0.79);
       const dx = aimX - x1;
       const dy = aimY - y1;
       const length = Math.sqrt(dx * dx + dy * dy) || 1;
@@ -319364,12 +319378,11 @@ if (savedEnabled === null) {
       const uy = dy / length;
       const headLength = Math.max(7, Math.min(10, tr.width * 0.17));
       const headHalfWidth = headLength * 0.42;
-      const tipX = aimX - ux * 2.5;
-      const tipY = Math.min(squareBottom - 3, aimY - uy * 2.5);
+      const tipX = Math.max(squareLeft + 2, Math.min(squareRight - 2, aimX - ux * 2.2));
+      const tipY = Math.max(squareTop + 2, Math.min(squareBottom - 2, aimY - uy * 2.2));
       const lineEndX = tipX - ux * (headLength * 0.62);
       const lineEndY = tipY - uy * (headLength * 0.62);
 
-      // Very soft narrow under-stroke, followed by a slimmer muted-colour shaft.
       svg.appendChild(svgNode("line", {
         x1, y1, x2: lineEndX, y2: lineEndY,
         stroke: "rgba(5,12,20,.26)", "stroke-width": 5.3,
@@ -319381,7 +319394,6 @@ if (savedEnabled === null) {
         "stroke-linecap": "round", opacity: .94
       }));
 
-      // Save a small clean arrowhead for the final SVG layer.
       const px = -uy;
       const py = ux;
       const baseX = tipX - ux * headLength;
@@ -319397,35 +319409,48 @@ if (savedEnabled === null) {
         color: colorSet.arrow
       });
 
-      const badgeWidth = Math.min(92, Math.max(56, tr.width * .94));
-      const badgeHeight = Math.min(40, Math.max(32, tr.height * .49));
+      const badgeWidth = Math.min(100, Math.max(56, tr.width * .94));
+      const badgeHeight = destinationCount === 1
+        ? Math.min(40, Math.max(32, tr.height * .49))
+        : Math.max(21, Math.min(30, tr.height * (destinationCount === 2 ? .36 : .28)));
       const lx = Math.max(2, Math.min(wrapper.clientWidth - badgeWidth - 2, x2 - badgeWidth / 2));
-      const ly = Math.max(2, Math.min(wrapper.clientHeight - badgeHeight - 2, squareTop + Math.max(2, tr.height * .035)));
-      labels.push({ move, colorSet, x: lx, y: ly, width: badgeWidth, height: badgeHeight });
+      const rowGap = destinationCount > 1 ? Math.max(1.5, tr.height * .025) : 0;
+      const ly = Math.max(2, Math.min(wrapper.clientHeight - badgeHeight - 2,
+        squareTop + (destinationCount === 1 ? Math.max(2, tr.height * .035) : 2 + destinationSlot * (badgeHeight + rowGap))));
+      labels.push({ move, colorSet, x: lx, y: ly, width: badgeWidth, height: badgeHeight, destinationCount });
     });
 
-    // Matching muted blue / yellow / green badges with calm, high-contrast white text.
+    // Semi-transparent colour-matched badges allow the piece beneath each
+    // label to remain visible. SAN and percentage text stay solid, bright white.
     labels.forEach(label => {
-      const { move, colorSet, x, y, width, height } = label;
+      const { move, colorSet, x, y, width, height, destinationCount } = label;
       const group = svgNode("g", { "class": "ohp-square-label" });
       group.appendChild(svgNode("rect", {
         x, y, width, height, rx: 5,
         fill: colorSet.badge,
+        "fill-opacity": destinationCount > 1 ? .76 : .80,
         stroke: colorSet.border,
-        "stroke-width": 1.0
+        "stroke-opacity": .82,
+        "stroke-width": .9
       }));
-      const sanFont = Math.max(10.8, Math.min(13.6, height * .36));
-      const percentFont = Math.max(12.4, Math.min(15.2, height * .41));
+      const sanFont = destinationCount === 1
+        ? Math.max(10.8, Math.min(13.6, height * .36))
+        : Math.max(8.8, Math.min(11.2, height * .33));
+      const percentFont = destinationCount === 1
+        ? Math.max(12.4, Math.min(15.2, height * .41))
+        : Math.max(10.0, Math.min(12.4, height * .40));
       const sanText = svgNode("text", {
         x: x + width / 2, y: y + height * .39,
-        fill: "#F7FAFC", "font-size": sanFont,
+        fill: "#F8FBFF", stroke: "rgba(8,15,24,.56)", "stroke-width": .55,
+        "paint-order": "stroke fill", "font-size": sanFont,
         "font-family": "system-ui, sans-serif", "font-weight": 850,
         "text-anchor": "middle", "dominant-baseline": "middle"
       });
       sanText.textContent = move.san;
       const pctText = svgNode("text", {
         x: x + width / 2, y: y + height * .77,
-        fill: "#FFFFFF", "font-size": percentFont,
+        fill: "#FFFFFF", stroke: "rgba(8,15,24,.58)", "stroke-width": .62,
+        "paint-order": "stroke fill", "font-size": percentFont,
         "font-family": "system-ui, sans-serif", "font-weight": 950,
         "text-anchor": "middle", "dominant-baseline": "middle"
       });
@@ -319434,8 +319459,8 @@ if (savedEnabled === null) {
       svg.appendChild(group);
     });
 
-    // Arrowheads are deliberately the final painted elements: even when a
-    // line approaches from an unusual direction, its head remains visible.
+    // Arrowheads are painted last and fan out for shared destination squares,
+    // so they remain visible without covering either candidate's badge row.
     arrowHeads.forEach(head => {
       svg.appendChild(svgNode("path", {
         d: head.d,
@@ -319448,6 +319473,7 @@ if (savedEnabled === null) {
       }));
     });
   }
+
   function setEnabled(state, enabled, persist) {
     state.enabled = !!enabled;
     const button = document.getElementById(state.buttonId);
