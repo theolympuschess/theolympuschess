@@ -44516,48 +44516,6 @@ body.admin-view #lpDrawHelpWrapper {
     pointer-events: none !important;
     z-index: 18 !important;
   }
-  .olympus-human-prediction-panel {
-    position: absolute !important;
-    right: 8px !important;
-    bottom: 8px !important;
-    z-index: 24 !important;
-    width: min(205px, 42%) !important;
-    max-width: 205px !important;
-    box-sizing: border-box !important;
-    padding: 8px 9px !important;
-    border: 1px solid rgba(125, 190, 235, .34) !important;
-    border-radius: 9px !important;
-    background: rgba(10, 16, 31, .91) !important;
-    color: #edf7ff !important;
-    box-shadow: 0 5px 18px rgba(0,0,0,.32) !important;
-    backdrop-filter: blur(7px);
-    -webkit-backdrop-filter: blur(7px);
-    font: 600 11px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif !important;
-    pointer-events: none !important;
-  }
-  .olympus-human-prediction-panel[hidden] { display: none !important; }
-  .olympus-human-prediction-panel .ohp-title {
-    display: flex; align-items: center; justify-content: space-between;
-    gap: 6px; margin-bottom: 5px; color: #aeeaff; font-size: 11px; font-weight: 800;
-    letter-spacing: .15px;
-  }
-  .olympus-human-prediction-panel .ohp-status {
-    color: #aab7cb; font-size: 10px; font-weight: 500;
-  }
-  .olympus-human-prediction-panel .ohp-row {
-    display: grid; grid-template-columns: 15px minmax(0,1fr) auto;
-    align-items: center; gap: 5px; padding: 3px 0;
-    border-top: 1px solid rgba(255,255,255,.075);
-    font-variant-numeric: tabular-nums;
-  }
-  .olympus-human-prediction-panel .ohp-rank { color: #91a5c2; font-size: 9px; }
-  .olympus-human-prediction-panel .ohp-san { color: #fff; font-weight: 800; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .olympus-human-prediction-panel .ohp-percent { color: #d8efff; font-weight: 900; }
-  .olympus-human-prediction-panel .ohp-error { color: #ffb6a8; }
-  @media (max-width: 700px) {
-    .olympus-human-prediction-panel { width: min(174px, 48%) !important; padding: 6px 7px !important; right: 5px !important; bottom: 5px !important; }
-    .olympus-human-prediction-panel .ohp-title { font-size: 10px; }
-  }
 
   /* Broadcast clocks: under 60s amber; under 10s red. */
   .osp-player .obg-clock.obg-low { background: #a85f16 !important; border-color: #f59e0b !important; color: #fff !important; }
@@ -319254,6 +319212,11 @@ if (savedEnabled === null) {
     const button = document.getElementById(state.buttonId);
     if (!wrapper || !board || !button) return false;
 
+    // Remove the old board-corner prediction card if a previous version left
+    // one in the live DOM. Candidate information now lives only on the arrows.
+    wrapper.querySelectorAll(".olympus-human-prediction-panel").forEach(node => node.remove());
+    state.panel = null;
+
     if (!state.svg || !state.svg.isConnected) {
       state.svg = document.createElementNS(SVG_NS, "svg");
       state.svg.setAttribute("class", "olympus-human-prediction-svg");
@@ -319261,40 +319224,24 @@ if (savedEnabled === null) {
       state.svg.style.display = "none";
       wrapper.appendChild(state.svg);
     }
-    if (!state.panel || !state.panel.isConnected) {
-      const panel = document.createElement("div");
-      panel.className = "olympus-human-prediction-panel";
-      panel.hidden = true;
-      panel.setAttribute("aria-live", "polite");
-      panel.innerHTML = '<div class="ohp-title"><span>♟ Human prediction</span><span class="ohp-status">Ready</span></div><div class="ohp-rows"></div>';
-      wrapper.appendChild(panel);
-      state.panel = panel;
-    }
     return true;
   }
   function setStatus(state, message, isError) {
-    if (!state.panel) return;
-    const status = state.panel.querySelector(".ohp-status");
-    const rows = state.panel.querySelector(".ohp-rows");
-    if (status) status.textContent = message || "";
-    if (rows && isError) {
-      rows.replaceChildren();
-      const line = document.createElement("div");
-      line.className = "ohp-error";
-      line.textContent = message;
-      rows.appendChild(line);
-      if (status) status.textContent = "Unavailable";
+    // Keep status non-visual: no floating dialog is placed over the board.
+    const button = document.getElementById(state.buttonId);
+    if (!button) return;
+    if (message) {
+      button.setAttribute("aria-description", String(message));
+      button.dataset.predictionState = isError ? "error" : "working";
+    } else {
+      button.removeAttribute("aria-description");
+      delete button.dataset.predictionState;
     }
   }
-  function clearOverlay(state, hidePanel) {
+  function clearOverlay(state) {
     if (state.svg) {
       state.svg.replaceChildren();
       state.svg.style.display = "none";
-    }
-    if (hidePanel && state.panel) state.panel.hidden = true;
-    if (hidePanel && state.panel) {
-      const rows = state.panel.querySelector(".ohp-rows");
-      if (rows) rows.replaceChildren();
     }
   }
   function legalMoveList(fen) {
@@ -319371,12 +319318,81 @@ if (savedEnabled === null) {
     Object.keys(attrs || {}).forEach(key => node.setAttribute(key, String(attrs[key])));
     return node;
   }
+  function segmentIntersectsRect(x1, y1, x2, y2, rect, pad) {
+    const left = rect.x - pad;
+    const right = rect.x + rect.width + pad;
+    const top = rect.y - pad;
+    const bottom = rect.y + rect.height + pad;
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    let t0 = 0, t1 = 1;
+    const clip = (p, q) => {
+      if (Math.abs(p) < 0.000001) return q >= 0;
+      const r = q / p;
+      if (p < 0) { if (r > t1) return false; if (r > t0) t0 = r; }
+      else { if (r < t0) return false; if (r < t1) t1 = r; }
+      return true;
+    };
+    return clip(-dx, x1 - left) && clip(dx, right - x1) &&
+      clip(-dy, y1 - top) && clip(dy, bottom - y1) && t0 <= t1;
+  }
+  function overlapArea(a, b) {
+    const w = Math.max(0, Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x));
+    const h = Math.max(0, Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y));
+    return w * h;
+  }
+  function chooseLabelPosition(targetRect, wrapperRect, wrapperWidth, wrapperHeight,
+                                labelWidth, labelHeight, arrowSegments, placedLabels, occupiedSquares) {
+    const tx = targetRect.left - wrapperRect.left;
+    const ty = targetRect.top - wrapperRect.top;
+    const tw = targetRect.width;
+    const th = targetRect.height;
+    const pad = 3;
+    const midX = tx + tw / 2;
+    const midY = ty + th / 2;
+    const candidates = [
+      { x: tx + pad, y: ty + pad },
+      { x: tx + tw - labelWidth - pad, y: ty + pad },
+      { x: tx + pad, y: ty + th - labelHeight - pad },
+      { x: tx + tw - labelWidth - pad, y: ty + th - labelHeight - pad },
+      { x: midX - labelWidth / 2, y: ty - labelHeight - 3 },
+      { x: midX - labelWidth / 2, y: ty + th + 3 },
+      { x: tx - labelWidth - 3, y: midY - labelHeight / 2 },
+      { x: tx + tw + 3, y: midY - labelHeight / 2 }
+    ];
+    let best = null;
+    let bestScore = Infinity;
+    for (const c of candidates) {
+      const r = { x: c.x, y: c.y, width: labelWidth, height: labelHeight };
+      const out = c.x < 1 || c.y < 1 || c.x + labelWidth > wrapperWidth - 1 || c.y + labelHeight > wrapperHeight - 1;
+      if (out) continue;
+      let score = Math.hypot((c.x + labelWidth / 2) - midX, (c.y + labelHeight / 2) - midY) * 0.045;
+      for (const seg of arrowSegments) {
+        if (segmentIntersectsRect(seg.x1, seg.y1, seg.x2, seg.y2, r, 7)) score += 1800;
+      }
+      for (const prior of placedLabels) {
+        const area = overlapArea(r, prior);
+        if (area > 0) score += 3000 + area * 2;
+      }
+      for (const occupied of occupiedSquares) {
+        const area = overlapArea(r, occupied);
+        if (area > 0) score += 900 + area * 0.7;
+      }
+      if (score < bestScore) { bestScore = score; best = r; }
+    }
+    if (best) return best;
+    // Last-resort clamp for boards close to the wrapper edge.
+    return {
+      x: Math.max(1, Math.min(wrapperWidth - labelWidth - 1, midX - labelWidth / 2)),
+      y: Math.max(1, Math.min(wrapperHeight - labelHeight - 1, ty + 3)),
+      width: labelWidth, height: labelHeight
+    };
+  }
   function renderCandidates(state, moves) {
     if (!ensureUi(state)) return;
     const wrapper = document.getElementById(state.wrapperId);
     const board = document.getElementById(state.boardId);
     const svg = state.svg;
-    const panel = state.panel;
     const wrapperRect = wrapper.getBoundingClientRect();
     const boardRect = board.getBoundingClientRect();
     if (!wrapperRect.width || !wrapperRect.height || !boardRect.width || !boardRect.height) return;
@@ -319390,74 +319406,109 @@ if (savedEnabled === null) {
     moves.forEach((move, index) => {
       const marker = svgNode("marker", {
         id: "ohp-arrow-" + state.key + "-" + index,
-        markerWidth: 7, markerHeight: 7, refX: 5.5, refY: 3.5,
-        orient: "auto", markerUnits: "strokeWidth"
+        markerWidth: 5.5, markerHeight: 5.5, refX: 4.8, refY: 2.75,
+        orient: "auto", markerUnits: "userSpaceOnUse", viewBox: "0 0 5.5 5.5"
       });
-      marker.appendChild(svgNode("path", { d: "M0,0 L7,3.5 L0,7 z", fill: COLORS[index] || COLORS[0] }));
+      marker.appendChild(svgNode("path", {
+        d: "M0,0 L5.5,2.75 L0,5.5 z",
+        fill: COLORS[index] || COLORS[0],
+        opacity: .9
+      }));
       defs.appendChild(marker);
     });
     svg.appendChild(defs);
 
-    const rows = panel.querySelector(".ohp-rows");
-    rows.replaceChildren();
-    const status = panel.querySelector(".ohp-status");
-    if (status) status.textContent = "Maia-3 · Elo " + DEFAULT_ELO;
+    const arrowSegments = [];
+    const labelItems = [];
+    const occupiedSquares = [];
+    board.querySelectorAll("[data-square]").forEach(square => {
+      if (square.querySelector("img, .piece, [class*='piece-']")) {
+        const r = square.getBoundingClientRect();
+        occupiedSquares.push({
+          x: r.left - wrapperRect.left, y: r.top - wrapperRect.top,
+          width: r.width, height: r.height
+        });
+      }
+    });
 
+    // Draw every arrow first. Labels are then positioned away from the full
+    // set of arrow paths, so a later arrow cannot cross an earlier label.
     moves.forEach((move, index) => {
       const fromEl = squareElement(board, move.from);
       const toEl = squareElement(board, move.to);
-      if (fromEl && toEl) {
-        const fr = fromEl.getBoundingClientRect();
-        const tr = toEl.getBoundingClientRect();
-        const x1 = fr.left + fr.width / 2 - wrapperRect.left;
-        const y1 = fr.top + fr.height / 2 - wrapperRect.top;
-        const x2 = tr.left + tr.width / 2 - wrapperRect.left;
-        const y2 = tr.top + tr.height / 2 - wrapperRect.top;
-        const dx = x2 - x1, dy = y2 - y1;
-        const length = Math.sqrt(dx * dx + dy * dy) || 1;
-        const tipX = x2 - dx / length * Math.min(13, tr.width * .22);
-        const tipY = y2 - dy / length * Math.min(13, tr.height * .22);
-        const color = COLORS[index] || COLORS[0];
-        svg.appendChild(svgNode("line", {
-          x1, y1, x2: tipX, y2: tipY,
-          stroke: "rgba(0,0,0,.58)", "stroke-width": 11,
-          "stroke-linecap": "round", opacity: .55
-        }));
-        svg.appendChild(svgNode("line", {
-          x1, y1, x2: tipX, y2: tipY,
-          stroke: color, "stroke-width": 7,
-          "stroke-linecap": "round", "marker-end": "url(#ohp-arrow-" + state.key + "-" + index + ")",
-          opacity: .88
-        }));
-        const labelText = move.san + " " + move.percent.toFixed(1) + "%";
-        const labelWidth = Math.max(62, Math.min(100, labelText.length * 6.1 + 16));
-        let lx = x2 + 7;
-        let ly = y2 - 13 + index * 20;
-        lx = Math.max(2, Math.min(wrapper.clientWidth - labelWidth - 2, lx));
-        ly = Math.max(2, Math.min(wrapper.clientHeight - 22, ly));
-        const group = svgNode("g", {});
-        group.appendChild(svgNode("rect", { x: lx, y: ly, width: labelWidth, height: 20, rx: 6, fill: "rgba(8,14,26,.88)", stroke: color, "stroke-width": 1.5 }));
-        const text = svgNode("text", { x: lx + labelWidth / 2, y: ly + 13.5, fill: "#ffffff", "font-size": 10.5, "font-family": "system-ui, sans-serif", "font-weight": 800, "text-anchor": "middle" });
-        text.textContent = labelText;
-        group.appendChild(text);
-        svg.appendChild(group);
-      }
+      if (!fromEl || !toEl) return;
+      const fr = fromEl.getBoundingClientRect();
+      const tr = toEl.getBoundingClientRect();
+      const x1 = fr.left + fr.width / 2 - wrapperRect.left;
+      const y1 = fr.top + fr.height / 2 - wrapperRect.top;
+      const x2 = tr.left + tr.width / 2 - wrapperRect.left;
+      const y2 = tr.top + tr.height / 2 - wrapperRect.top;
+      const dx = x2 - x1, dy = y2 - y1;
+      const length = Math.hypot(dx, dy) || 1;
+      const inset = Math.min(17, tr.width * .27, tr.height * .27);
+      const tipX = x2 - dx / length * inset;
+      const tipY = y2 - dy / length * inset;
+      const color = COLORS[index] || COLORS[0];
+      const segment = { x1, y1, x2: tipX, y2: tipY };
+      arrowSegments.push(segment);
+      labelItems.push({ move, index, targetRect: tr });
 
-      const row = document.createElement("div");
-      row.className = "ohp-row";
-      const rank = document.createElement("span");
-      rank.className = "ohp-rank";
-      rank.textContent = String(index + 1);
-      const san = document.createElement("span");
-      san.className = "ohp-san";
-      san.textContent = move.san;
-      const percent = document.createElement("strong");
-      percent.className = "ohp-percent";
-      percent.textContent = move.percent.toFixed(2) + "%";
-      row.append(rank, san, percent);
-      rows.appendChild(row);
+      // A subtle under-stroke keeps arrows readable without the old heavy
+      // dark outline. The coloured stroke and arrowhead are intentionally slim.
+      svg.appendChild(svgNode("line", {
+        x1, y1, x2: tipX, y2: tipY,
+        stroke: "rgba(0,0,0,.20)", "stroke-width": 5.8,
+        "stroke-linecap": "round", opacity: .42
+      }));
+      svg.appendChild(svgNode("line", {
+        x1, y1, x2: tipX, y2: tipY,
+        stroke: color, "stroke-width": 3.7,
+        "stroke-linecap": "round",
+        "marker-end": "url(#ohp-arrow-" + state.key + "-" + index + ")",
+        opacity: .82
+      }));
     });
-    panel.hidden = !moves.length;
+
+    const placedLabels = [];
+    labelItems.forEach(({ move, index, targetRect }) => {
+      const san = String(move.san || "");
+      const pct = move.percent.toFixed(1) + "%";
+      const sanWidth = Math.min(43, Math.max(15, san.length * 5.3));
+      const pctWidth = pct.length * 7.0;
+      const labelWidth = Math.max(65, Math.min(94, 12 + sanWidth + 5 + pctWidth));
+      const labelHeight = 21;
+      const box = chooseLabelPosition(
+        targetRect, wrapperRect, wrapper.clientWidth, wrapper.clientHeight,
+        labelWidth, labelHeight, arrowSegments, placedLabels, occupiedSquares
+      );
+      placedLabels.push(box);
+
+      const color = COLORS[index] || COLORS[0];
+      const group = svgNode("g", { "class": "ohp-move-label", "aria-hidden": "true" });
+      group.appendChild(svgNode("rect", {
+        x: box.x, y: box.y, width: box.width, height: box.height, rx: 4.5,
+        fill: "rgba(8,14,26,.86)",
+        stroke: color, "stroke-width": .75, "stroke-opacity": .62
+      }));
+      const sanText = svgNode("text", {
+        x: box.x + 5, y: box.y + 13.8,
+        fill: "#f3f7ff", "font-size": 8.8,
+        "font-family": "system-ui, sans-serif", "font-weight": 700,
+        "text-anchor": "start"
+      });
+      sanText.textContent = san;
+      group.appendChild(sanText);
+      const percentText = svgNode("text", {
+        x: box.x + box.width - 5, y: box.y + 15.4,
+        fill: "#ffffff", "font-size": 12.2,
+        "font-family": "system-ui, sans-serif", "font-weight": 900,
+        "text-anchor": "end", "font-variant-numeric": "tabular-nums"
+      });
+      percentText.textContent = pct;
+      group.appendChild(percentText);
+      svg.appendChild(group);
+    });
+    setStatus(state, "Maia-3 · Elo " + DEFAULT_ELO, false);
   }
   function setEnabled(state, enabled, persist) {
     state.enabled = !!enabled;
@@ -319481,7 +319532,6 @@ if (savedEnabled === null) {
       return;
     }
     if (!ensureUi(state)) return;
-    state.panel.hidden = false;
     setStatus(state, "Reading current position…", false);
     refreshPosition(state, true);
     if (!state.pollId) state.pollId = setInterval(() => refreshPosition(state, false), POLL_MS);
@@ -319525,7 +319575,6 @@ if (savedEnabled === null) {
       if (state.sequence !== sequence || !state.enabled || (error && error.name === "AbortError")) return;
       state.predictions = [];
       clearOverlay(state, false);
-      if (state.panel) state.panel.hidden = false;
       const message = (error && error.message) ? error.message : "Could not reach Maia-3";
       setStatus(state, "Prediction unavailable · " + message, true);
     } finally {
@@ -319538,7 +319587,7 @@ if (savedEnabled === null) {
     if (!ensureUi(state)) return;
     const position = currentPosition(state);
     if (!position || !position.fen) {
-      if (force && state.panel) setStatus(state, "Waiting for a valid board position…", false);
+      if (force) setStatus(state, "Waiting for a valid board position…", false);
       return;
     }
     const fen = safeFen(position.fen);
@@ -319555,11 +319604,6 @@ if (savedEnabled === null) {
     const seq = state.sequence;
     state.predictions = [];
     clearOverlay(state, false);
-    if (state.panel) {
-      state.panel.hidden = false;
-      const staleRows = state.panel.querySelector(".ohp-rows");
-      if (staleRows) staleRows.replaceChildren();
-    }
     setStatus(state, "Predicting current position…", false);
     requestPrediction(state, { fen }, cacheKey, seq);
   }
