@@ -44495,6 +44495,76 @@ body.admin-view #lpDrawHelpWrapper {
 })();
 </script>
 
+
+<style id="olympus-human-prediction-styles">
+  #studyHumanPredictionToggle.active,
+  #lpHumanPredictionToggle.active {
+    color: #8ee8ff !important;
+    background: rgba(43, 173, 220, .20) !important;
+    box-shadow: inset 0 0 0 1px rgba(83, 207, 255, .45), 0 0 9px rgba(41, 174, 225, .14) !important;
+  }
+  #studyHumanPredictionToggle:hover,
+  #lpHumanPredictionToggle:hover {
+    color: #b9f1ff !important;
+  }
+  .olympus-human-prediction-svg {
+    position: absolute !important;
+    inset: 0 !important;
+    width: 100% !important;
+    height: 100% !important;
+    overflow: visible !important;
+    pointer-events: none !important;
+    z-index: 18 !important;
+  }
+  .olympus-human-prediction-panel {
+    position: absolute !important;
+    right: 8px !important;
+    bottom: 8px !important;
+    z-index: 24 !important;
+    width: min(205px, 42%) !important;
+    max-width: 205px !important;
+    box-sizing: border-box !important;
+    padding: 8px 9px !important;
+    border: 1px solid rgba(125, 190, 235, .34) !important;
+    border-radius: 9px !important;
+    background: rgba(10, 16, 31, .91) !important;
+    color: #edf7ff !important;
+    box-shadow: 0 5px 18px rgba(0,0,0,.32) !important;
+    backdrop-filter: blur(7px);
+    -webkit-backdrop-filter: blur(7px);
+    font: 600 11px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif !important;
+    pointer-events: none !important;
+  }
+  .olympus-human-prediction-panel[hidden] { display: none !important; }
+  .olympus-human-prediction-panel .ohp-title {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 6px; margin-bottom: 5px; color: #aeeaff; font-size: 11px; font-weight: 800;
+    letter-spacing: .15px;
+  }
+  .olympus-human-prediction-panel .ohp-status {
+    color: #aab7cb; font-size: 10px; font-weight: 500;
+  }
+  .olympus-human-prediction-panel .ohp-row {
+    display: grid; grid-template-columns: 15px minmax(0,1fr) auto;
+    align-items: center; gap: 5px; padding: 3px 0;
+    border-top: 1px solid rgba(255,255,255,.075);
+    font-variant-numeric: tabular-nums;
+  }
+  .olympus-human-prediction-panel .ohp-rank { color: #91a5c2; font-size: 9px; }
+  .olympus-human-prediction-panel .ohp-san { color: #fff; font-weight: 800; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .olympus-human-prediction-panel .ohp-percent { color: #d8efff; font-weight: 900; }
+  .olympus-human-prediction-panel .ohp-error { color: #ffb6a8; }
+  @media (max-width: 700px) {
+    .olympus-human-prediction-panel { width: min(174px, 48%) !important; padding: 6px 7px !important; right: 5px !important; bottom: 5px !important; }
+    .olympus-human-prediction-panel .ohp-title { font-size: 10px; }
+  }
+
+  /* Broadcast clocks: under 60s amber; under 10s red. */
+  .osp-player .obg-clock.obg-low { background: #a85f16 !important; border-color: #f59e0b !important; color: #fff !important; }
+  .osp-player .obg-clock.obg-critical { background: #b71c1c !important; border-color: #e53935 !important; color: #fff !important; }
+  #olympusStudyLiveBoardGrid .obg-mini-clock.is-low { background: #a85f16 !important; border-color: #f59e0b !important; color: #fff !important; }
+  #olympusStudyLiveBoardGrid .obg-mini-clock.is-critical { background: #a8323b !important; border-color: #d94b54 !important; color: #fff !important; }
+</style>
 </head>
 <body>
 
@@ -55450,6 +55520,7 @@ linear-gradient(90deg,
       </div>
     </div>
 
+    <button id="studyHumanPredictionToggle" class="sf-iconbtn olympus-human-prediction-toggle" type="button" title="Show human move predictions" aria-label="Show human move predictions" aria-pressed="false">♟</button>
     <button id="studyThreatToggle" class="sf-iconbtn olympus-threat-toggle" type="button" title="Show threats" aria-label="Show threats" aria-pressed="false">⌖</button>
     <button id="studySfGear" class="sf-iconbtn" title="Engine settings" aria-label="Engine settings">&#9881;</button>
     <button id="studyEngineCollapse" class="engine-collapse-btn" title="Hide Engine">
@@ -56973,6 +57044,7 @@ data-role="admin-only">
         <span id="lpSfSrc" class="lpx-badge"></span>
       </div>
     </div>
+    <button id="lpHumanPredictionToggle" type="button" class="lpx-iconbtn olympus-human-prediction-toggle" title="Show human move predictions" aria-label="Show human move predictions" aria-pressed="false">♟</button>
     <button id="lpSfThreatToggle" type="button" class="lpx-iconbtn olympus-threat-toggle" title="Show threats" aria-label="Show threats" aria-pressed="false">⌖</button>
     <button id="lpSfGear" type="button" class="lpx-iconbtn" title="Engine settings" aria-label="Engine settings">&#9881;</button>
   </div>
@@ -150914,6 +150986,23 @@ let studyBrilliantAnimationEnabled = (() => {
 
 let studyBoard = null;
 let studyChess = null;
+
+// Read-only FEN bridge for the isolated Maia Human Prediction UI module.
+// This exposes a snapshot only; it does not change Study navigation or state.
+window.olympusGetStudyHumanPredictionData = function () {
+  try {
+    if (!studyChess || typeof studyChess.fen !== "function") return { fen: null, history: [] };
+    let history = [];
+    try {
+      history = (studyChess.history({ verbose: true }) || []).map(move => ({
+        from: move.from, to: move.to, promotion: move.promotion || null, san: move.san || ""
+      }));
+    } catch (_) {}
+    return { fen: studyChess.fen(), history: history };
+  } catch (_) {
+    return { fen: null, history: [] };
+  }
+};
 const studyState = {
   currentChapterPgn: "",
   chapters: [],
@@ -153266,7 +153355,7 @@ window.olympusStudyBroadcastBridge = {
       "border:1px solid rgba(255,255,255,.14);transition:background .2s,color .2s}" +
       ".osp-player-black .obg-clock{margin-left:auto}" +
       ".osp-player .obg-clock.obg-run{background:#2e7d32;border-color:#43a047;color:#fff}" +
-      ".osp-player .obg-clock.obg-low{background:#b71c1c;border-color:#e53935;color:#fff}";
+      ".osp-player .obg-clock.obg-low{background:#a85f16;border-color:#f59e0b;color:#fff}" + ".osp-player .obg-clock.obg-critical{background:#b71c1c;border-color:#e53935;color:#fff}";
     document.head.appendChild(st);
   }
 
@@ -153379,6 +153468,7 @@ window.olympusStudyBroadcastBridge = {
         if (el.textContent !== value.label) el.textContent = value.label;
         el.classList.toggle("obg-run", value.running);
         el.classList.toggle("obg-low", value.low);
+        el.classList.toggle("obg-critical", !!value.low && value.seconds != null && Number(value.seconds) < 10);
       });
     } catch (_) {}
     finally {
@@ -317525,7 +317615,8 @@ td.ovw-pl{display:table-cell}
 #${SHELL_ID} .obg-mini-player-rating{flex:0 0 auto;color:#9facc8;font-size:9px;font-weight:800;white-space:nowrap;font-variant-numeric:tabular-nums}
 #${SHELL_ID} .obg-mini-clock{flex:0 0 auto;min-width:62px;padding:3px 6px;border:1px solid rgba(255,255,255,.10);border-radius:5px;background:rgba(255,255,255,.055);color:#9ca9c4;text-align:right;font:800 12px/1.2 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-variant-numeric:tabular-nums;white-space:nowrap}
 #${SHELL_ID} .obg-mini-clock.is-running{background:#25864a;border-color:#39a65f;color:#fff;box-shadow:0 0 8px rgba(46,204,113,.18)}
-#${SHELL_ID} .obg-mini-clock.is-low{background:#a8323b;border-color:#d94b54;color:#fff}
+#${SHELL_ID} .obg-mini-clock.is-low{background:#a85f16;border-color:#f59e0b;color:#fff}
+#${SHELL_ID} .obg-mini-clock.is-critical{background:#a8323b;border-color:#d94b54;color:#fff}
 #${SHELL_ID} .obg-mini-board{width:100%;aspect-ratio:1/1;margin:0 auto}
 #${SHELL_ID} .obg-mini-square.light{background:#f0d9b5}
 #${SHELL_ID} .obg-mini-square.dark{background:#b58863}
@@ -317941,6 +318032,7 @@ td.ovw-pl{display:table-cell}
     if (clockEl.textContent !== value.label) clockEl.textContent = value.label;
     clockEl.classList.toggle("is-running", value.running);
     clockEl.classList.toggle("is-low", value.low);
+    clockEl.classList.toggle("is-critical", !!value.low && value.seconds != null && Number(value.seconds) < 10);
     clockEl.title = value.running ? "Clock currently running · Lichess broadcast clock" : "Last broadcast clock value";
   }
 
@@ -319072,6 +319164,428 @@ if (savedEnabled === null) {
 }
 </style>
 
+
+<script id="olympus-human-prediction-controller">
+(() => {
+  "use strict";
+  if (window.__olympusHumanPredictionInstalled) return;
+  window.__olympusHumanPredictionInstalled = true;
+
+  // This is the app's displayed "API BASE URL (FOR MAINUI)" from the
+  // published Maia interface. The .ai.studio URL is the app UI, not this API.
+  const API_BASE = "https://ais-dev-tboq7r5e5nafvqzwd7nex5-346378101134.asia-southeast1.run.app";
+  const PREDICT_URL = API_BASE + "/v1/predict";
+  const DEFAULT_ELO = 1500;
+  const MULTIPV = 3;
+  const POLL_MS = 180;
+  const REQUEST_TIMEOUT_MS = 18000;
+  const CACHE_TTL_MS = 5 * 60 * 1000;
+  const CACHE_LIMIT = 128;
+  const cache = new Map();
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const COLORS = ["#27d17f", "#42a5ff", "#ffbd4a"];
+
+  const boards = {
+    study: {
+      key: "study",
+      buttonId: "studyHumanPredictionToggle",
+      boardId: "studyBoard",
+      wrapperId: "studyBoardWrapper",
+      storageKey: "olympus.humanPrediction.study.enabled.v1",
+      pollId: 0, controller: null, sequence: 0, currentKey: "",
+      currentFen: "", predictions: [], svg: null, panel: null, enabled: false
+    },
+    classroom: {
+      key: "classroom",
+      buttonId: "lpHumanPredictionToggle",
+      boardId: "lpBoard",
+      wrapperId: "lpBoardWrapper",
+      storageKey: "olympus.humanPrediction.classroom.enabled.v1",
+      pollId: 0, controller: null, sequence: 0, currentKey: "",
+      currentFen: "", predictions: [], svg: null, panel: null, enabled: false
+    }
+  };
+
+  function storageRead(key) {
+    try { return localStorage.getItem(key) === "1"; } catch (_) { return false; }
+  }
+  function storageWrite(key, enabled) {
+    try { localStorage.setItem(key, enabled ? "1" : "0"); } catch (_) {}
+  }
+  function safeFen(value) {
+    const fen = String(value || "").trim();
+    const fields = fen.split(/\s+/);
+    if (fields.length !== 6) return "";
+    if (!/^[prnbqkPRNBQK1-8/]+$/.test(fields[0])) return "";
+    if (!/^[wb]$/.test(fields[1])) return "";
+    return fen;
+  }
+  function moveToUci(move) {
+    if (!move || !move.from || !move.to) return "";
+    return String(move.from) + String(move.to) + (move.promotion ? String(move.promotion).toLowerCase() : "");
+  }
+  function studyPosition() {
+    try {
+      // Study chess state lives inside the existing module. Read its explicit
+      // bridge rather than reaching into or mutating the chess object.
+      const info = typeof window.olympusGetStudyHumanPredictionData === "function"
+        ? window.olympusGetStudyHumanPredictionData() : null;
+      const fen = safeFen(info && info.fen);
+      if (!fen) return null;
+      return { fen, history: [] };
+    } catch (_) { return null; }
+  }
+  function classroomPosition() {
+    try {
+      // The existing Classroom bridge selects game/preview/analysis by matching
+      // the visible board and returns the exact current FEN read-only.
+      const info = typeof window.olympusGetLiveWikiPositionData === "function"
+        ? window.olympusGetLiveWikiPositionData() : null;
+      const fen = safeFen(info && info.fen);
+      return fen ? { fen, history: [] } : null;
+    } catch (_) { return null; }
+  }
+  function currentPosition(state) {
+    return state.key === "study" ? studyPosition() : classroomPosition();
+  }
+  function ensureUi(state) {
+    const wrapper = document.getElementById(state.wrapperId);
+    const board = document.getElementById(state.boardId);
+    const button = document.getElementById(state.buttonId);
+    if (!wrapper || !board || !button) return false;
+
+    if (!state.svg || !state.svg.isConnected) {
+      state.svg = document.createElementNS(SVG_NS, "svg");
+      state.svg.setAttribute("class", "olympus-human-prediction-svg");
+      state.svg.setAttribute("aria-hidden", "true");
+      state.svg.style.display = "none";
+      wrapper.appendChild(state.svg);
+    }
+    if (!state.panel || !state.panel.isConnected) {
+      const panel = document.createElement("div");
+      panel.className = "olympus-human-prediction-panel";
+      panel.hidden = true;
+      panel.setAttribute("aria-live", "polite");
+      panel.innerHTML = '<div class="ohp-title"><span>♟ Human prediction</span><span class="ohp-status">Ready</span></div><div class="ohp-rows"></div>';
+      wrapper.appendChild(panel);
+      state.panel = panel;
+    }
+    return true;
+  }
+  function setStatus(state, message, isError) {
+    if (!state.panel) return;
+    const status = state.panel.querySelector(".ohp-status");
+    const rows = state.panel.querySelector(".ohp-rows");
+    if (status) status.textContent = message || "";
+    if (rows && isError) {
+      rows.replaceChildren();
+      const line = document.createElement("div");
+      line.className = "ohp-error";
+      line.textContent = message;
+      rows.appendChild(line);
+      if (status) status.textContent = "Unavailable";
+    }
+  }
+  function clearOverlay(state, hidePanel) {
+    if (state.svg) {
+      state.svg.replaceChildren();
+      state.svg.style.display = "none";
+    }
+    if (hidePanel && state.panel) state.panel.hidden = true;
+    if (hidePanel && state.panel) {
+      const rows = state.panel.querySelector(".ohp-rows");
+      if (rows) rows.replaceChildren();
+    }
+  }
+  function legalMoveList(fen) {
+    try {
+      if (typeof Chess !== "function") return [];
+      const chess = new Chess(fen);
+      return chess.moves({ verbose: true }) || [];
+    } catch (_) { return []; }
+  }
+  function probabilityPercent(item) {
+    const raw = item && (item.percentage ?? item.percent ?? item.probability_percent ?? item.probability ?? item.prob ?? item.policy_probability);
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return null;
+    const percent = (raw === item.percentage || raw === item.percent || raw === item.probability_percent || n > 1) ? n : n * 100;
+    if (!Number.isFinite(percent) || percent < 0 || percent > 100.0001) return null;
+    return Math.max(0, Math.min(100, percent));
+  }
+  function parseCandidates(payload, fen) {
+    const list = Array.isArray(payload) ? payload : (
+      payload && (Array.isArray(payload.moves) ? payload.moves :
+      Array.isArray(payload.candidates) ? payload.candidates :
+      Array.isArray(payload.predictions) ? payload.predictions :
+      Array.isArray(payload.top_moves) ? payload.top_moves : [])
+    );
+    const legal = legalMoveList(fen);
+    const legalByUci = new Map(legal.map(move => [moveToUci(move), move]));
+    const legalBySan = new Map(legal.map(move => [String(move.san), move]));
+    const result = [];
+    for (const item of list) {
+      if (!item || typeof item !== "object") continue;
+      const pct = probabilityPercent(item);
+      if (pct === null) continue;
+      let uci = String(item.uci || item.move_uci || item.bestmove || "").trim().split(/\s+/)[0];
+      let move = null;
+      if (uci && legalByUci.has(uci)) move = legalByUci.get(uci);
+      if (!move && item.from && item.to) {
+        const fromTo = String(item.from) + String(item.to) + String(item.promotion || "");
+        if (legalByUci.has(fromTo)) { uci = fromTo; move = legalByUci.get(fromTo); }
+      }
+      const san = String(item.san || item.move_san || item.notation || "").trim();
+      if (!move && san && legalBySan.has(san)) { move = legalBySan.get(san); uci = moveToUci(move); }
+      // Some service versions put SAN in `move` and UCI in `uci`.
+      if (!move && typeof item.move === "string") {
+        const candidate = item.move.trim();
+        if (legalByUci.has(candidate)) { uci = candidate; move = legalByUci.get(candidate); }
+        else if (legalBySan.has(candidate)) { move = legalBySan.get(candidate); uci = moveToUci(move); }
+      }
+      if (!move || !uci) continue; // never draw a server-supplied illegal move
+      result.push({ uci, san: move.san || san || uci, from: move.from, to: move.to, percent: pct });
+      if (result.length >= MULTIPV) break;
+    }
+    return result;
+  }
+  function cacheGet(key) {
+    const entry = cache.get(key);
+    if (!entry) return null;
+    if (Date.now() - entry.at > CACHE_TTL_MS) { cache.delete(key); return null; }
+    cache.delete(key);
+    cache.set(key, entry);
+    return entry.moves;
+  }
+  function cacheSet(key, moves) {
+    cache.set(key, { at: Date.now(), moves });
+    while (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value);
+  }
+  function squareElement(board, square) {
+    if (!board || !square) return null;
+    return board.querySelector('.square-55d63[data-square="' + square + '"]') ||
+      board.querySelector('[data-square="' + square + '"]') ||
+      board.querySelector('.square-' + square);
+  }
+  function svgNode(name, attrs) {
+    const node = document.createElementNS(SVG_NS, name);
+    Object.keys(attrs || {}).forEach(key => node.setAttribute(key, String(attrs[key])));
+    return node;
+  }
+  function renderCandidates(state, moves) {
+    if (!ensureUi(state)) return;
+    const wrapper = document.getElementById(state.wrapperId);
+    const board = document.getElementById(state.boardId);
+    const svg = state.svg;
+    const panel = state.panel;
+    const wrapperRect = wrapper.getBoundingClientRect();
+    const boardRect = board.getBoundingClientRect();
+    if (!wrapperRect.width || !wrapperRect.height || !boardRect.width || !boardRect.height) return;
+
+    svg.replaceChildren();
+    svg.setAttribute("viewBox", "0 0 " + wrapper.clientWidth + " " + wrapper.clientHeight);
+    svg.setAttribute("preserveAspectRatio", "none");
+    svg.style.display = moves.length ? "block" : "none";
+
+    const defs = svgNode("defs", {});
+    moves.forEach((move, index) => {
+      const marker = svgNode("marker", {
+        id: "ohp-arrow-" + state.key + "-" + index,
+        markerWidth: 7, markerHeight: 7, refX: 5.5, refY: 3.5,
+        orient: "auto", markerUnits: "strokeWidth"
+      });
+      marker.appendChild(svgNode("path", { d: "M0,0 L7,3.5 L0,7 z", fill: COLORS[index] || COLORS[0] }));
+      defs.appendChild(marker);
+    });
+    svg.appendChild(defs);
+
+    const rows = panel.querySelector(".ohp-rows");
+    rows.replaceChildren();
+    const status = panel.querySelector(".ohp-status");
+    if (status) status.textContent = "Maia-3 · Elo " + DEFAULT_ELO;
+
+    moves.forEach((move, index) => {
+      const fromEl = squareElement(board, move.from);
+      const toEl = squareElement(board, move.to);
+      if (fromEl && toEl) {
+        const fr = fromEl.getBoundingClientRect();
+        const tr = toEl.getBoundingClientRect();
+        const x1 = fr.left + fr.width / 2 - wrapperRect.left;
+        const y1 = fr.top + fr.height / 2 - wrapperRect.top;
+        const x2 = tr.left + tr.width / 2 - wrapperRect.left;
+        const y2 = tr.top + tr.height / 2 - wrapperRect.top;
+        const dx = x2 - x1, dy = y2 - y1;
+        const length = Math.sqrt(dx * dx + dy * dy) || 1;
+        const tipX = x2 - dx / length * Math.min(13, tr.width * .22);
+        const tipY = y2 - dy / length * Math.min(13, tr.height * .22);
+        const color = COLORS[index] || COLORS[0];
+        svg.appendChild(svgNode("line", {
+          x1, y1, x2: tipX, y2: tipY,
+          stroke: "rgba(0,0,0,.58)", "stroke-width": 11,
+          "stroke-linecap": "round", opacity: .55
+        }));
+        svg.appendChild(svgNode("line", {
+          x1, y1, x2: tipX, y2: tipY,
+          stroke: color, "stroke-width": 7,
+          "stroke-linecap": "round", "marker-end": "url(#ohp-arrow-" + state.key + "-" + index + ")",
+          opacity: .88
+        }));
+        const labelText = move.san + " " + move.percent.toFixed(1) + "%";
+        const labelWidth = Math.max(62, Math.min(100, labelText.length * 6.1 + 16));
+        let lx = x2 + 7;
+        let ly = y2 - 13 + index * 20;
+        lx = Math.max(2, Math.min(wrapper.clientWidth - labelWidth - 2, lx));
+        ly = Math.max(2, Math.min(wrapper.clientHeight - 22, ly));
+        const group = svgNode("g", {});
+        group.appendChild(svgNode("rect", { x: lx, y: ly, width: labelWidth, height: 20, rx: 6, fill: "rgba(8,14,26,.88)", stroke: color, "stroke-width": 1.5 }));
+        const text = svgNode("text", { x: lx + labelWidth / 2, y: ly + 13.5, fill: "#ffffff", "font-size": 10.5, "font-family": "system-ui, sans-serif", "font-weight": 800, "text-anchor": "middle" });
+        text.textContent = labelText;
+        group.appendChild(text);
+        svg.appendChild(group);
+      }
+
+      const row = document.createElement("div");
+      row.className = "ohp-row";
+      const rank = document.createElement("span");
+      rank.className = "ohp-rank";
+      rank.textContent = String(index + 1);
+      const san = document.createElement("span");
+      san.className = "ohp-san";
+      san.textContent = move.san;
+      const percent = document.createElement("strong");
+      percent.className = "ohp-percent";
+      percent.textContent = move.percent.toFixed(2) + "%";
+      row.append(rank, san, percent);
+      rows.appendChild(row);
+    });
+    panel.hidden = !moves.length;
+  }
+  function setEnabled(state, enabled, persist) {
+    state.enabled = !!enabled;
+    const button = document.getElementById(state.buttonId);
+    if (button) {
+      button.classList.toggle("active", state.enabled);
+      button.setAttribute("aria-pressed", state.enabled ? "true" : "false");
+      button.title = state.enabled ? "Hide human move predictions" : "Show human move predictions";
+    }
+    if (persist) storageWrite(state.storageKey, state.enabled);
+    if (!state.enabled) {
+      if (state.pollId) clearInterval(state.pollId);
+      state.pollId = 0;
+      state.sequence++;
+      if (state.controller) { try { state.controller.abort(); } catch (_) {} }
+      state.controller = null;
+      state.currentKey = "";
+      state.currentFen = "";
+      state.predictions = [];
+      clearOverlay(state, true);
+      return;
+    }
+    if (!ensureUi(state)) return;
+    state.panel.hidden = false;
+    setStatus(state, "Reading current position…", false);
+    refreshPosition(state, true);
+    if (!state.pollId) state.pollId = setInterval(() => refreshPosition(state, false), POLL_MS);
+  }
+  async function requestPrediction(state, position, cacheKey, sequence) {
+    const cached = cacheGet(cacheKey);
+    if (cached) {
+      if (state.sequence !== sequence || !state.enabled) return;
+      state.predictions = cached;
+      renderCandidates(state, cached);
+      return;
+    }
+    if (state.controller) { try { state.controller.abort(); } catch (_) {} }
+    const controller = new AbortController();
+    state.controller = controller;
+    const timeout = setTimeout(() => { try { controller.abort(); } catch (_) {} }, REQUEST_TIMEOUT_MS);
+    try {
+      const response = await fetch(PREDICT_URL, {
+        method: "POST",
+        mode: "cors",
+        credentials: "omit",
+        cache: "no-store",
+        signal: controller.signal,
+        headers: { "Content-Type": "application/json", "Accept": "application/json" },
+        body: JSON.stringify({ fen: position.fen, elo: DEFAULT_ELO, multipv: MULTIPV })
+      });
+      if (!response.ok) {
+        let detail = "HTTP " + response.status;
+        try { const body = await response.json(); if (body && (body.detail || body.error)) detail += " · " + (body.detail || body.error); } catch (_) {}
+        throw new Error(detail);
+      }
+      const payload = await response.json();
+      if (payload && payload.ok === false) throw new Error(payload.error || payload.message || "Prediction service returned an error");
+      const candidates = parseCandidates(payload, position.fen);
+      if (!candidates.length) throw new Error("Maia returned no legal move probabilities for this position");
+      cacheSet(cacheKey, candidates);
+      if (state.sequence !== sequence || !state.enabled || state.currentKey !== cacheKey) return;
+      state.predictions = candidates;
+      renderCandidates(state, candidates);
+    } catch (error) {
+      if (state.sequence !== sequence || !state.enabled || (error && error.name === "AbortError")) return;
+      state.predictions = [];
+      clearOverlay(state, false);
+      if (state.panel) state.panel.hidden = false;
+      const message = (error && error.message) ? error.message : "Could not reach Maia-3";
+      setStatus(state, "Prediction unavailable · " + message, true);
+    } finally {
+      clearTimeout(timeout);
+      if (state.controller === controller) state.controller = null;
+    }
+  }
+  function refreshPosition(state, force) {
+    if (!state.enabled) return;
+    if (!ensureUi(state)) return;
+    const position = currentPosition(state);
+    if (!position || !position.fen) {
+      if (force && state.panel) setStatus(state, "Waiting for a valid board position…", false);
+      return;
+    }
+    const fen = safeFen(position.fen);
+    if (!fen) return;
+    // FEN is sufficient for Maia-3's position-policy endpoint. Full FEN keeps
+    // en-passant, castling rights, side-to-move and move counters unambiguous.
+    const cacheKey = fen;
+    if (!force && cacheKey === state.currentKey) return;
+    state.currentKey = cacheKey;
+    state.currentFen = fen;
+    if (state.controller) { try { state.controller.abort(); } catch (_) {} }
+    state.controller = null;
+    state.sequence++;
+    const seq = state.sequence;
+    state.predictions = [];
+    clearOverlay(state, false);
+    if (state.panel) {
+      state.panel.hidden = false;
+      const staleRows = state.panel.querySelector(".ohp-rows");
+      if (staleRows) staleRows.replaceChildren();
+    }
+    setStatus(state, "Predicting current position…", false);
+    requestPrediction(state, { fen }, cacheKey, seq);
+  }
+  function bindBoard(state) {
+    const button = document.getElementById(state.buttonId);
+    if (!button || button.dataset.ohpBound === "1") return;
+    button.dataset.ohpBound = "1";
+    button.addEventListener("click", () => setEnabled(state, !state.enabled, true));
+    if (storageRead(state.storageKey)) setEnabled(state, true, false);
+  }
+  function redrawActive() {
+    Object.values(boards).forEach(state => {
+      if (state.enabled && state.predictions.length) renderCandidates(state, state.predictions);
+    });
+  }
+  function init() {
+    bindBoard(boards.study);
+    bindBoard(boards.classroom);
+    window.addEventListener("resize", redrawActive, { passive: true });
+    // Redraw when board flip/orientation updates its square DOM without changing FEN.
+    document.addEventListener("transitionend", redrawActive, true);
+  }
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init, { once: true });
+  else init();
+})();
+</script>
 </body>
 <img id="academyLogo" src="favicons.png" style="display:none;" />
 
