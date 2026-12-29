@@ -319402,45 +319402,60 @@ if (savedEnabled === null) {
       const leftY = baseY + py * headHalfWidth;
       const rightX = baseX - px * headHalfWidth;
       const rightY = baseY - py * headHalfWidth;
-      arrowHeads.push({
-        d: "M" + tipX.toFixed(2) + "," + tipY.toFixed(2) +
-          " L" + leftX.toFixed(2) + "," + leftY.toFixed(2) +
-          " L" + rightX.toFixed(2) + "," + rightY.toFixed(2) + " Z",
-        color: colorSet.arrow
-      });
+      // Shared destinations use the square itself as a two/three-band label
+      // area. Arrowheads are intentionally omitted for these groups so they
+      // cannot cover either move label; shafts remain behind the translucent
+      // bands as a visual guide.
+      if (destinationCount === 1) {
+        arrowHeads.push({
+          d: "M" + tipX.toFixed(2) + "," + tipY.toFixed(2) +
+            " L" + leftX.toFixed(2) + "," + leftY.toFixed(2) +
+            " L" + rightX.toFixed(2) + "," + rightY.toFixed(2) + " Z",
+          color: colorSet.arrow
+        });
+      }
 
-      const badgeWidth = Math.min(100, Math.max(56, tr.width * .94));
-      const badgeHeight = destinationCount === 1
-        ? Math.min(40, Math.max(32, tr.height * .49))
-        : Math.max(21, Math.min(30, tr.height * (destinationCount === 2 ? .36 : .28)));
-      const lx = Math.max(2, Math.min(wrapper.clientWidth - badgeWidth - 2, x2 - badgeWidth / 2));
-      const rowGap = destinationCount > 1 ? Math.max(1.5, tr.height * .025) : 0;
-      const ly = Math.max(2, Math.min(wrapper.clientHeight - badgeHeight - 2,
-        squareTop + (destinationCount === 1 ? Math.max(2, tr.height * .035) : 2 + destinationSlot * (badgeHeight + rowGap))));
-      labels.push({ move, colorSet, x: lx, y: ly, width: badgeWidth, height: badgeHeight, destinationCount });
+      const sharedDestination = destinationCount > 1;
+      const badgeWidth = sharedDestination
+        ? Math.max(24, tr.width - 2)
+        : Math.min(100, Math.max(56, tr.width * .94));
+      // When candidates share a destination, their badges divide the entire
+      // square height evenly (two candidates = two exact half-square bands).
+      const badgeHeight = sharedDestination
+        ? tr.height / destinationCount
+        : Math.min(40, Math.max(32, tr.height * .49));
+      const lx = sharedDestination
+        ? squareLeft + 1
+        : Math.max(2, Math.min(wrapper.clientWidth - badgeWidth - 2, x2 - badgeWidth / 2));
+      const ly = sharedDestination
+        ? squareTop + destinationSlot * badgeHeight
+        : Math.max(2, Math.min(wrapper.clientHeight - badgeHeight - 2, squareTop + Math.max(2, tr.height * .035)));
+      labels.push({ move, colorSet, x: lx, y: ly, width: badgeWidth, height: badgeHeight, destinationCount, sharedDestination });
     });
 
     // Semi-transparent colour-matched badges allow the piece beneath each
     // label to remain visible. SAN and percentage text stay solid, bright white.
     labels.forEach(label => {
-      const { move, colorSet, x, y, width, height, destinationCount } = label;
+      const { move, colorSet, x, y, width, height, destinationCount, sharedDestination } = label;
       const group = svgNode("g", { "class": "ohp-square-label" });
       group.appendChild(svgNode("rect", {
-        x, y, width, height, rx: 5,
+        x, y, width, height, rx: sharedDestination ? 2 : 5,
         fill: colorSet.badge,
-        "fill-opacity": destinationCount > 1 ? .76 : .80,
+        // More transparent fills let the underlying piece remain visible,
+        // while solid white lettering and a restrained dark keyline preserve contrast.
+        "fill-opacity": sharedDestination ? .52 : .66,
         stroke: colorSet.border,
-        "stroke-opacity": .82,
-        "stroke-width": .9
+        "stroke-opacity": sharedDestination ? .66 : .76,
+        "stroke-width": sharedDestination ? .65 : .9
       }));
-      const sanFont = destinationCount === 1
-        ? Math.max(10.8, Math.min(13.6, height * .36))
-        : Math.max(8.8, Math.min(11.2, height * .33));
-      const percentFont = destinationCount === 1
-        ? Math.max(12.4, Math.min(15.2, height * .41))
-        : Math.max(10.0, Math.min(12.4, height * .40));
+      const sanFont = sharedDestination
+        ? Math.max(8.8, Math.min(13.2, height * .31))
+        : Math.max(10.8, Math.min(13.6, height * .36));
+      const percentFont = sharedDestination
+        ? Math.max(10.0, Math.min(15.0, height * .37))
+        : Math.max(12.4, Math.min(15.2, height * .41));
       const sanText = svgNode("text", {
-        x: x + width / 2, y: y + height * .39,
+        x: x + width / 2, y: y + height * (sharedDestination ? .34 : .39),
         fill: "#F8FBFF", stroke: "rgba(8,15,24,.56)", "stroke-width": .55,
         "paint-order": "stroke fill", "font-size": sanFont,
         "font-family": "system-ui, sans-serif", "font-weight": 850,
@@ -319448,7 +319463,7 @@ if (savedEnabled === null) {
       });
       sanText.textContent = move.san;
       const pctText = svgNode("text", {
-        x: x + width / 2, y: y + height * .77,
+        x: x + width / 2, y: y + height * (sharedDestination ? .73 : .77),
         fill: "#FFFFFF", stroke: "rgba(8,15,24,.58)", "stroke-width": .62,
         "paint-order": "stroke fill", "font-size": percentFont,
         "font-family": "system-ui, sans-serif", "font-weight": 950,
