@@ -44497,6 +44497,18 @@ body.admin-view #lpDrawHelpWrapper {
 
 
 <style id="olympus-human-prediction-styles">
+  /* Human Prediction is an administrator-only UI feature. Keep it hidden until
+     the existing authentication flow confirms the admin role. */
+  body:not(.admin-view) #studyHumanPredictionToggle,
+  body:not(.admin-view) #lpHumanPredictionToggle {
+    display: none !important;
+    visibility: hidden !important;
+    pointer-events: none !important;
+  }
+  body.admin-view #studyHumanPredictionToggle,
+  body.admin-view #lpHumanPredictionToggle {
+    visibility: visible;
+  }
   #studyHumanPredictionToggle.active,
   #lpHumanPredictionToggle.active {
     color: #8ee8ff !important;
@@ -55481,7 +55493,7 @@ linear-gradient(90deg,
       </div>
     </div>
 
-    <button id="studyHumanPredictionToggle" class="sf-iconbtn olympus-human-prediction-toggle" type="button" title="Show human move predictions" aria-label="Show human move predictions" aria-pressed="false">♟</button>
+    <button id="studyHumanPredictionToggle" class="sf-iconbtn olympus-human-prediction-toggle" type="button" data-role="admin-only" title="Show human move predictions (admin only)" aria-label="Show human move predictions" aria-pressed="false">🤔</button>
     <button id="studyThreatToggle" class="sf-iconbtn olympus-threat-toggle" type="button" title="Show threats" aria-label="Show threats" aria-pressed="false">⌖</button>
     <button id="studySfGear" class="sf-iconbtn" title="Engine settings" aria-label="Engine settings">&#9881;</button>
     <button id="studyEngineCollapse" class="engine-collapse-btn" title="Hide Engine">
@@ -57005,7 +57017,7 @@ data-role="admin-only">
         <span id="lpSfSrc" class="lpx-badge"></span>
       </div>
     </div>
-    <button id="lpHumanPredictionToggle" type="button" class="lpx-iconbtn olympus-human-prediction-toggle" title="Show human move predictions" aria-label="Show human move predictions" aria-pressed="false">♟</button>
+    <button id="lpHumanPredictionToggle" type="button" class="lpx-iconbtn olympus-human-prediction-toggle" data-role="admin-only" title="Show human move predictions (admin only)" aria-label="Show human move predictions" aria-pressed="false">🤔</button>
     <button id="lpSfThreatToggle" type="button" class="lpx-iconbtn olympus-threat-toggle" title="Show threats" aria-label="Show threats" aria-pressed="false">⌖</button>
     <button id="lpSfGear" type="button" class="lpx-iconbtn" title="Engine settings" aria-label="Engine settings">&#9881;</button>
   </div>
@@ -319144,12 +319156,12 @@ if (savedEnabled === null) {
   const CACHE_LIMIT = 128;
   const cache = new Map();
   const SVG_NS = "http://www.w3.org/2000/svg";
-  // Muted variation colours shared by the arrow shaft and its matching SAN/% badge.
-  // Order remains the same as the original candidate ordering: green, blue, yellow.
+  // More saturated variation colours shared by each arrow and its SAN/% badge.
+  // Candidate ordering remains green, blue, yellow.
   const PALETTES = [
-    { arrow: "#76B58F", badge: "#315C49", border: "#83BE9B" },
-    { arrow: "#79B4DC", badge: "#315B78", border: "#8BC2E4" },
-    { arrow: "#D0AD61", badge: "#705B32", border: "#D8B96F" }
+    { arrow: "#39B979", badge: "#236A48", border: "#75D5A0" },
+    { arrow: "#3298E6", badge: "#205B8B", border: "#79BDF0" },
+    { arrow: "#E6B23E", badge: "#80601B", border: "#F1CE74" }
   ];
 
   const boards = {
@@ -319160,7 +319172,7 @@ if (savedEnabled === null) {
       wrapperId: "studyBoardWrapper",
       storageKey: "olympus.humanPrediction.study.enabled.v1",
       pollId: 0, controller: null, sequence: 0, currentKey: "",
-      currentFen: "", predictions: [], svg: null, enabled: false
+      currentFen: "", predictions: [], svg: null, enabled: false, preferenceRestored: false
     },
     classroom: {
       key: "classroom",
@@ -319169,10 +319181,14 @@ if (savedEnabled === null) {
       wrapperId: "lpBoardWrapper",
       storageKey: "olympus.humanPrediction.classroom.enabled.v1",
       pollId: 0, controller: null, sequence: 0, currentKey: "",
-      currentFen: "", predictions: [], svg: null, enabled: false
+      currentFen: "", predictions: [], svg: null, enabled: false, preferenceRestored: false
     }
   };
 
+  function isAdminAccount() {
+    // The main application sets this class only after validating the signed-in profile.
+    return !!(document.body && document.body.classList.contains("admin-view"));
+  }
   function storageRead(key) {
     try { return localStorage.getItem(key) === "1"; } catch (_) { return false; }
   }
@@ -319376,8 +319392,8 @@ if (savedEnabled === null) {
       const length = Math.sqrt(dx * dx + dy * dy) || 1;
       const ux = dx / length;
       const uy = dy / length;
-      const headLength = Math.max(8, Math.min(12, tr.width * 0.20));
-      const headHalfWidth = headLength * 0.49;
+      const headLength = Math.max(9, Math.min(13, tr.width * 0.215));
+      const headHalfWidth = headLength * 0.53;
       const tipX = Math.max(squareLeft + 2, Math.min(squareRight - 2, aimX - ux * 2.2));
       const tipY = Math.max(squareTop + 2, Math.min(squareBottom - 2, aimY - uy * 2.2));
       const lineEndX = tipX - ux * (headLength * 0.62);
@@ -319385,13 +319401,13 @@ if (savedEnabled === null) {
 
       svg.appendChild(svgNode("line", {
         x1, y1, x2: lineEndX, y2: lineEndY,
-        stroke: "rgba(5,12,20,.28)", "stroke-width": 6.4,
-        "stroke-linecap": "round", opacity: .46
+        stroke: "rgba(5,12,20,.34)", "stroke-width": 8.0,
+        "stroke-linecap": "round", opacity: .50
       }));
       svg.appendChild(svgNode("line", {
         x1, y1, x2: lineEndX, y2: lineEndY,
-        stroke: colorSet.arrow, "stroke-width": 4.6,
-        "stroke-linecap": "round", opacity: .94
+        stroke: colorSet.arrow, "stroke-width": 5.8,
+        "stroke-linecap": "round", opacity: .98
       }));
 
       const px = -uy;
@@ -319419,8 +319435,9 @@ if (savedEnabled === null) {
       const badgeWidth = sharedDestination
         ? Math.max(24, tr.width - 2)
         : Math.min(100, Math.max(56, tr.width * .94));
-      // When candidates share a destination, their badges divide the entire
-      // square height evenly (two candidates = two exact half-square bands).
+      // When two or three candidates share a destination, divide the full
+      // square height into equal-width bands: 2 = halves, 3 = thirds.
+      // Each band's x/width also spans the full destination square.
       const badgeHeight = sharedDestination
         ? tr.height / destinationCount
         : Math.min(40, Math.max(32, tr.height * .49));
@@ -319443,9 +319460,9 @@ if (savedEnabled === null) {
         fill: colorSet.badge,
         // More transparent fills let the underlying piece remain visible,
         // while solid white lettering and a restrained dark keyline preserve contrast.
-        "fill-opacity": sharedDestination ? .68 : .76,
+        "fill-opacity": sharedDestination ? .78 : .85,
         stroke: colorSet.border,
-        "stroke-opacity": sharedDestination ? .66 : .76,
+        "stroke-opacity": sharedDestination ? .86 : .92,
         "stroke-width": sharedDestination ? .65 : .9
       }));
       const sanFont = sharedDestination
@@ -319481,15 +319498,16 @@ if (savedEnabled === null) {
         d: head.d,
         fill: head.color,
         stroke: "rgba(17,27,36,.42)",
-        "stroke-width": .55,
+        "stroke-width": .72,
         "stroke-linejoin": "round",
         "paint-order": "stroke fill",
-        opacity: .98
+        opacity: 1
       }));
     });
   }
 
   function setEnabled(state, enabled, persist) {
+    if (enabled && !isAdminAccount()) return;
     state.enabled = !!enabled;
     const button = document.getElementById(state.buttonId);
     if (button) {
@@ -319588,10 +319606,36 @@ if (savedEnabled === null) {
   }
   function bindBoard(state) {
     const button = document.getElementById(state.buttonId);
-    if (!button || button.dataset.ohpBound === "1") return;
-    button.dataset.ohpBound = "1";
-    button.addEventListener("click", () => setEnabled(state, !state.enabled, true));
-    if (storageRead(state.storageKey)) setEnabled(state, true, false);
+    if (!button) return;
+
+    if (!isAdminAccount()) {
+      // Hide and disable the feature for students and every non-admin account.
+      if (state.enabled) setEnabled(state, false, false);
+      button.hidden = true;
+      button.disabled = true;
+      button.style.display = "none";
+      button.setAttribute("aria-hidden", "true");
+      state.preferenceRestored = false;
+      return;
+    }
+
+    button.hidden = false;
+    button.disabled = false;
+    button.style.removeProperty("display");
+    button.removeAttribute("aria-hidden");
+    if (button.dataset.ohpBound !== "1") {
+      button.dataset.ohpBound = "1";
+      button.addEventListener("click", () => {
+        if (!isAdminAccount()) return;
+        setEnabled(state, !state.enabled, true);
+      });
+    }
+    // Authentication can finish after DOMContentLoaded; restore the saved admin
+    // preference the first time the validated admin role becomes available.
+    if (!state.preferenceRestored) {
+      state.preferenceRestored = true;
+      if (storageRead(state.storageKey)) setEnabled(state, true, false);
+    }
   }
   function redrawActive() {
     Object.values(boards).forEach(state => {
@@ -319601,6 +319645,16 @@ if (savedEnabled === null) {
   function init() {
     bindBoard(boards.study);
     bindBoard(boards.classroom);
+    // Re-check visibility after the existing authentication flow applies its
+    // validated admin-view/student-view body class. No new auth system is added.
+    if (document.body && !window.__olympusHumanPredictionRoleObserver) {
+      const roleObserver = new MutationObserver(() => {
+        bindBoard(boards.study);
+        bindBoard(boards.classroom);
+      });
+      roleObserver.observe(document.body, { attributes: true, attributeFilter: ["class"] });
+      window.__olympusHumanPredictionRoleObserver = roleObserver;
+    }
     window.addEventListener("resize", redrawActive, { passive: true });
     // Redraw when board flip/orientation updates its square DOM without changing FEN.
     document.addEventListener("transitionend", redrawActive, true);
