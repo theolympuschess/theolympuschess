@@ -55571,7 +55571,7 @@ linear-gradient(90deg,
       <input id="sfCache" type="checkbox">
       <button id="sfCacheClear" type="button" class="sf-clear" title="Clear saved evaluations">&#128465;</button>
     </div>
-    <div class="sf-set-row sf-chk" title="Automatically mark selected Study moves with Good, Brilliant, Inaccuracy, Mistake or Blunder signs, plus a best-move comment and short engine variation when available.">
+    <div class="sf-set-row sf-chk" title="Automatically mark selected Study moves with Only Move (the sole legal response to check), Good, Brilliant, Inaccuracy, Mistake or Blunder signs, plus a best-move comment and short engine variation when available.">
       <label for="sfaStudyChk">Auto annotation</label>
       <input id="sfaStudyChk" type="checkbox">
       <span></span>
@@ -57041,7 +57041,7 @@ data-role="admin-only">
     </div>
     <div class="lpx-set-row lpx-chk" title="Exact results for positions with 7 pieces or fewer (Lichess tablebase)"><label for="lpSfTablebase">Cloud endgame tablebase</label><input id="lpSfTablebase" type="checkbox"><span></span></div>
     <div class="lpx-set-row lpx-chk" title="Remember evaluations on this device so revisited positions load instantly"><label for="lpSfCache">Remember evaluations on this device</label><input id="lpSfCache" type="checkbox"><button id="lpSfCacheClear" type="button" class="lpx-clear" title="Clear saved evaluations">&#128465;</button></div>
-    <div class="lpx-set-row lpx-chk" title="Automatically mark every move with a good / Inaccuracy / mistake / blunder sign from the live engine evaluation (you can still change or remove any sign by hand)"><label for="sfaLpChk">Auto annotation</label><input id="sfaLpChk" type="checkbox"><span></span></div>
+    <div class="lpx-set-row lpx-chk" title="Automatically mark the sole legal response to check as Only Move, and classify other moves as Good, Brilliant, Inaccuracy, Mistake or Blunder from the live engine evaluation (you can still change or remove any sign by hand)"><label for="sfaLpChk">Auto annotation</label><input id="sfaLpChk" type="checkbox"><span></span></div>
     <div class="lpx-set-row lpx-chk" title="When enabled, Live Classroom annotation bubbles fade after the selected time while the position stays unchanged; a new position clears the old bubble immediately"><label for="lpAnnoFadeEnabled">Timed bubble removal</label><input id="lpAnnoFadeEnabled" type="checkbox"><span></span></div>
     <div class="lpx-set-row"><label for="lpAnnoFadeSeconds">Fade after</label><input id="lpAnnoFadeSeconds" type="range" min="3" max="20" step="1" value="5"><span id="lpAnnoFadeSecondsVal" class="lpx-val">5s</span></div>
     <div class="lpx-set-row lpx-chk" title="Show Lichess-style Chess Opening Theory WikiBook information for the current Live Classroom move sequence"><label for="lpSfWiki">Wikipedia opening</label><input id="lpSfWiki" type="checkbox"><span></span></div>
@@ -163800,6 +163800,34 @@ if (localStorage.getItem(DEFAULT_VERSION_KEY) !== "1") {
   const isNum = (v) => typeof v === "number" && isFinite(v);
   const clampCp = (cp) => Math.max(-1000, Math.min(1000, cp));
 
+  // "Only Move" is reserved for a forced legal response to check: the side
+  // to move is in check, exactly one legal move exists, and the played UCI
+  // move is that sole response. It is deliberately independent of eval depth.
+  function isOnlyCheckEvasion(beforeFen, playedUci) {
+    const uci = String(playedUci || "").trim().split(/\s+/)[0].toLowerCase();
+    if (!beforeFen || !/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(uci)) return false;
+    if (typeof Chess !== "function") return false;
+
+    try {
+      const game = new Chess(beforeFen);
+      const inCheck = typeof game.in_check === "function"
+        ? game.in_check()
+        : (typeof game.isCheck === "function" ? game.isCheck() : false);
+      if (!inCheck) return false;
+
+      const legalMoves = game.moves({ verbose: true });
+      if (!Array.isArray(legalMoves) || legalMoves.length !== 1) return false;
+
+      const onlyMove = legalMoves[0];
+      return !!onlyMove &&
+        String(onlyMove.from || "").toLowerCase() === uci.slice(0, 2) &&
+        String(onlyMove.to || "").toLowerCase() === uci.slice(2, 4) &&
+        String(onlyMove.promotion || "").toLowerCase() === String(uci[4] || "");
+    } catch (error) {
+      return false;
+    }
+  }
+
   // ---------- Game Review scoring (white POV) ----------
   function evalCp(ev) {
     if (isNum(ev.mate)) return (ev.mate > 0 ? 1 : -1) * (21 - Math.min(10, Math.abs(ev.mate))) * 100;
@@ -163965,6 +163993,10 @@ if (localStorage.getItem(DEFAULT_VERSION_KEY) !== "1") {
   // ---------- classify one played move ----------
   // before / after = { depth, rows:[{uci,cp,mate}] } (white POV). Returns annotation key, null (normal) or undefined (not enough data).
   function classify(before, after, beforeFen, afterFen, uci) {
+    // A sole legal check evasion takes precedence over eval-based judgements.
+    // The actual played move must match the only legal response.
+    if (isOnlyCheckEvasion(beforeFen, uci)) return "only";
+
     if (!before || !after || !before.rows.length || !after.rows.length) return undefined;
     if (before.depth < MIN_DEPTH || after.depth < MIN_DEPTH) return undefined;
 
@@ -164607,7 +164639,7 @@ function classifyStudy(before, after, beforeFen, afterFen, uci) {
   }
 
   return {
-    cfg, fenKey, classify, remember, lookup, fetchSaved, recFromStore, pick,
+    cfg, fenKey, isOnlyCheckEvasion, classify, remember, lookup, fetchSaved, recFromStore, pick,
     rememberStudy, lookupStudy, fetchSavedStudy, selectStudyPair, classifyStudy,
     getDisplayStudyEval, prefetchStudyTree,
     studyMoveAccuracy, getGameAccuracySnapshot,
@@ -165093,20 +165125,37 @@ function classifyStudy(before, after, beforeFen, afterFen, uci) {
 
     const parentFen = node.parent.fen;
     if (!parentFen) return;
-    const beforeSet = OlyAutoAnno.lookupStudy(parentFen);
-    const afterSet = OlyAutoAnno.lookupStudy(fen);
-    const pair = OlyAutoAnno.selectStudyPair(beforeSet, afterSet);
-    if (!pair) {
-      OlyAutoAnno.fetchSavedStudy(parentFen);
-      return;
-    }
 
     const m = node.move;
     const uci = (m.from || "") + (m.to || "") + (m.promotion || "");
     if (!m.from || !m.to) return;
 
-    const judgement = OlyAutoAnno.classifyStudy(pair.before, pair.after, parentFen, fen, uci);
-    if (judgement === undefined) return;
+    let judgement;
+    if (OlyAutoAnno.isOnlyCheckEvasion(parentFen, uci)) {
+      // This is a rules-based classification, so it must not wait for a
+      // minimum-depth engine evaluation when there is only one legal check
+      // evasion. The same annotation map renders it in notation and on-board.
+      judgement = {
+        key: "only",
+        loss: null,
+        beforeScore: null,
+        afterScore: null,
+        source: "sole legal check evasion",
+        beforeDepth: 0,
+        afterDepth: 0
+      };
+    } else {
+      const beforeSet = OlyAutoAnno.lookupStudy(parentFen);
+      const afterSet = OlyAutoAnno.lookupStudy(fen);
+      const pair = OlyAutoAnno.selectStudyPair(beforeSet, afterSet);
+      if (!pair) {
+        OlyAutoAnno.fetchSavedStudy(parentFen);
+        return;
+      }
+
+      judgement = OlyAutoAnno.classifyStudy(pair.before, pair.after, parentFen, fen, uci);
+      if (judgement === undefined) return;
+    }
 
     // Good and Brilliant are now first-class Study auto-annotations. The
     // classifier applies their thresholds; do not suppress either key here.
@@ -319148,7 +319197,7 @@ if (savedEnabled === null) {
   // Keep this as the service base; /v1/predict is appended below.
   const API_BASE = "https://olympus-maia3-5m-5952.ai.studio";
   const PREDICT_URL = API_BASE + "/v1/predict";
-  const DEFAULT_ELO = 2000;
+  const DEFAULT_ELO = 1500;
   const MULTIPV = 3;
   const POLL_MS = 180;
   const REQUEST_TIMEOUT_MS = 18000;
