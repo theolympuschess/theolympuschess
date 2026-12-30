@@ -55538,7 +55538,7 @@ linear-gradient(90deg,
     </div>
     <div class="sf-set-row sf-chk" title="Show the read-only evaluation bar beside the Study board while the Study engine is running">
       <label for="studyShowEvalBar">Show evaluation bar</label>
-      <input id="studyShowEvalBar" type="checkbox">
+      <input id="studyShowEvalBar" type="checkbox" checked>
       <span></span>
     </div>
     <!-- 🧑‍🤝‍🧑 SHOW / HIDE STUDY PLAYER AVATAR BAR -->
@@ -55574,7 +55574,7 @@ linear-gradient(90deg,
     </div>
     <div class="sf-set-row sf-chk" title="Automatically mark selected Study moves with Only Move, Tricky tactical setup threats, Good, Brilliant, Inaccuracy, Mistake or Blunder signs, plus a best-move comment and short engine variation when available.">
       <label for="sfaStudyChk">Auto annotation</label>
-      <input id="sfaStudyChk" type="checkbox">
+      <input id="sfaStudyChk" type="checkbox" checked>
       <span></span>
     </div>
     <div class="sf-set-row sf-chk"
@@ -55582,7 +55582,7 @@ linear-gradient(90deg,
 
   <label for="sfNagBubbleChk">Annotation bubble</label>
 
-  <input id="sfNagBubbleChk" type="checkbox">
+  <input id="sfNagBubbleChk" type="checkbox" checked>
 
   <span></span>
 </div>
@@ -57038,11 +57038,12 @@ data-role="admin-only">
     <div class="lpx-set-row"><label for="lpSfThreads">Threads</label><input id="lpSfThreads" type="range" min="1" max="1" step="1"><span id="lpSfThreadsVal" class="lpx-val"></span></div>
     <div class="lpx-set-row"><label for="lpSfHash">Memory</label><input id="lpSfHash" type="range" min="0" max="5" step="1"><span id="lpSfHashVal" class="lpx-val"></span></div>
     <div id="lpEvalBarSettingRow" class="lpx-set-row lpx-chk" data-role="admin-only" title="Show the read-only evaluation bar beside the Live Classroom board on the admin screen only">
-      <label for="lpSfShowEvalBar">Show evaluation bar</label><input id="lpSfShowEvalBar" type="checkbox"><span></span>
+      <label for="lpSfShowEvalBar">Show evaluation bar</label><input id="lpSfShowEvalBar" type="checkbox" checked><span></span>
     </div>
     <div class="lpx-set-row lpx-chk" title="Exact results for positions with 7 pieces or fewer (Lichess tablebase)"><label for="lpSfTablebase">Cloud endgame tablebase</label><input id="lpSfTablebase" type="checkbox"><span></span></div>
     <div class="lpx-set-row lpx-chk" title="Remember evaluations on this device so revisited positions load instantly"><label for="lpSfCache">Remember evaluations on this device</label><input id="lpSfCache" type="checkbox"><button id="lpSfCacheClear" type="button" class="lpx-clear" title="Clear saved evaluations">&#128465;</button></div>
-    <div class="lpx-set-row lpx-chk" title="Automatically mark the sole legal response to check as Only Move and detect Tricky tactical setup moves one move before their fork, pin, skewer, discovered attack, double check or mate threat (you can still change or remove any sign by hand)"><label for="sfaLpChk">Auto annotation</label><input id="sfaLpChk" type="checkbox"><span></span></div>
+    <div class="lpx-set-row lpx-chk" title="Automatically mark the sole legal response to check as Only Move and detect Tricky tactical setup moves one move before their fork, pin, skewer, discovered attack, double check or mate threat (you can still change or remove any sign by hand)"><label for="sfaLpChk">Auto annotation</label><input id="sfaLpChk" type="checkbox" checked><span></span></div>
+    <div class="lpx-set-row lpx-chk" title="Show or hide move-annotation bubbles on the Live Classroom board. This does not change the annotation or its classification."><label for="lpSfAnnoBubbleChk">Annotation bubble</label><input id="lpSfAnnoBubbleChk" type="checkbox" checked><span></span></div>
     <div class="lpx-set-row lpx-chk" title="When enabled, Live Classroom annotation bubbles fade after the selected time while the position stays unchanged; a new position clears the old bubble immediately"><label for="lpAnnoFadeEnabled">Timed bubble removal</label><input id="lpAnnoFadeEnabled" type="checkbox"><span></span></div>
     <div class="lpx-set-row"><label for="lpAnnoFadeSeconds">Fade after</label><input id="lpAnnoFadeSeconds" type="range" min="3" max="20" step="1" value="5"><span id="lpAnnoFadeSecondsVal" class="lpx-val">5s</span></div>
     <div class="lpx-set-row lpx-chk" title="Show Lichess-style Chess Opening Theory WikiBook information for the current Live Classroom move sequence"><label for="lpSfWiki">Wikipedia opening</label><input id="lpSfWiki" type="checkbox"><span></span></div>
@@ -150945,7 +150946,14 @@ let importedStudyTitle = "";
 let studyVariationPopupOpen = false;
 
 
-let studyNagBubbleEnabled = false;
+let studyNagBubbleEnabled = (() => {
+  try {
+    const saved = localStorage.getItem("olympusStudyNagBubbleEnabled");
+    return saved === null ? true : saved === "true";
+  } catch (error) {
+    return true;
+  }
+})();
 
 // Dedicated Study-only Brilliant Move animation preference. New users default ON;
 // the explicit OFF choice is remembered on this device without changing classifications.
@@ -159144,8 +159152,21 @@ function showStudyMoveMarker(node) {
   // annotation that belongs to the currently displayed node.
   if (node && studyCurrentNode && node !== studyCurrentNode) return;
 
-  // Always cancel/remove the previous visual first, including when
-  // bubbles are disabled or the new move has no annotation.
+  // If the exact same marker is already attached to the displayed board,
+  // leave it in place. This avoids a remove/reveal cycle during harmless
+  // repeated refreshes while the engine finishes deeper analysis.
+  const currentStudyBoard = document.getElementById("studyBoard");
+  if (
+    studyNagBubbleEnabled && node && node.move && node.annotation &&
+    studyMoveMarkerEl && studyMoveMarkerEl.isConnected &&
+    studyMoveMarkerEl.dataset.annotation === String(node.annotation) &&
+    studyMoveMarkerEl.dataset.positionFen === String(node.fen || "") &&
+    studyMoveMarkerEl.dataset.targetSquare === String(node.move.to || "") &&
+    currentStudyBoard && currentStudyBoard.contains(studyMoveMarkerEl)
+  ) return;
+
+  // Remove the previous visual only when its move/annotation actually changed,
+  // the bubble was disabled, or the current target no longer has a marker.
   clearStudyMoveMarker();
 
   if (
@@ -159185,6 +159206,9 @@ function showStudyMoveMarker(node) {
     // Create the original annotation marker.
     const marker = document.createElement("div");
     marker.className = "study-move-marker " + cssClass;
+    marker.dataset.annotation = String(node.annotation || "");
+    marker.dataset.positionFen = String(node.fen || "");
+    marker.dataset.targetSquare = String(node.move.to || "");
     marker.textContent = anno.symbol;
 
     // Use the existing NAG colour definition.
@@ -159277,6 +159301,9 @@ document.addEventListener("DOMContentLoaded", () => {
   const applyStudyBubbleSetting = (enabled) => {
 
     studyNagBubbleEnabled = !!enabled;
+    try {
+      localStorage.setItem("olympusStudyNagBubbleEnabled", studyNagBubbleEnabled ? "true" : "false");
+    } catch (error) {}
 
     // Turning the Study bubble setting off also cancels any brilliant-move
     // flight and its pending impact/reverb immediately. Turning it on only
@@ -161987,7 +162014,7 @@ const studyMaxThreads = studyCanThread
 let studyThreadedOK = studyCanThread;     // flips to false if the threaded worker fails to start
 let studyEngineThreaded = false;
 let studyAppliedOpts = {};
-const studyCfg = { lines: 5, timeSec: 30, threads: studyMaxThreads, serverThreads: 4, hashMb: 128, tablebase: true, cache: true, wiki: false, openingEco: false, showEvalBar: false, variationHiding: false, showBestMoveArrows: false, showVariationArrows: false };
+const studyCfg = { lines: 5, timeSec: 30, threads: studyMaxThreads, serverThreads: 4, hashMb: 128, tablebase: true, cache: true, wiki: false, openingEco: false, showEvalBar: true, variationHiding: false, showBestMoveArrows: false, showVariationArrows: false };
 let studyThreatMode = false;
 let studyThreatFen = null;
 let studyThreatBaseFen = null;
@@ -162015,6 +162042,16 @@ if (window.__olympusStudyVariationHidingEnabled && typeof renderStudyNotationTre
   try { renderStudyNotationTree(); } catch (e) {}
 }
 function studySaveCfg() { try { localStorage.setItem("studySfSettings", JSON.stringify(studyCfg)); } catch (e) {} }
+// One-time upgrade default: enable the Study evaluation bar even when an older
+// version previously stored it as OFF. Later user changes remain respected.
+try {
+  const key = "olympusStudyEvalBarDefaultV1";
+  if (localStorage.getItem(key) !== "1") {
+    studyCfg.showEvalBar = true;
+    studySaveCfg();
+    localStorage.setItem(key, "1");
+  }
+} catch (e) {}
 
 // Full strength + analysis mode; only sends options that changed.
 function studyApplyEngineOptions() {
@@ -163067,6 +163104,54 @@ async function sfxCacheGetByKey(k) {
   });
 }
 
+
+// Tricky-move probes and their final verdicts share the SAME IndexedDB object
+// store as Study/Classroom engine evaluations. Dedicated keys keep these
+// records separate from normal FEN evaluation entries while allowing the
+// existing cache-clear and quota-pruning paths to manage them together.
+const SFX_TRICKY_CACHE_PREFIX = "__olympus_tricky_v1__:";
+async function sfxTrickyCacheGet(kind, identity) {
+  const key = SFX_TRICKY_CACHE_PREFIX + String(kind || "result") + ":" + String(identity || "");
+  const record = await sfxCacheGetByKey(key);
+  if (!record || record.src !== "tricky" || record.trickyVersion !== 1 || record.trickyKind !== kind) return null;
+  return record.value === undefined ? null : record.value;
+}
+function sfxTrickyCachePut(kind, identity, value) {
+  const key = SFX_TRICKY_CACHE_PREFIX + String(kind || "result") + ":" + String(identity || "");
+  const previous = sfxPutQueues.get(key) || Promise.resolve();
+  const job = previous.catch(() => {}).then(async () => {
+    try {
+      const record = {
+        k: key,
+        src: "tricky",
+        trickyVersion: 1,
+        trickyKind: String(kind || "result"),
+        value,
+        t: Date.now()
+      };
+      sfxMem.set(key, record);
+      if (sfxMem.size > 5000) sfxMem.delete(sfxMem.keys().next().value);
+      const db = await sfxOpen();
+      if (!db) return;
+      await new Promise(resolve => {
+        try {
+          const tx = db.transaction(SFX_STORE, "readwrite");
+          tx.objectStore(SFX_STORE).put(record);
+          tx.oncomplete = tx.onerror = tx.onabort = () => resolve();
+        } catch (error) { resolve(); }
+      });
+      if (++sfxPuts % 200 === 0) sfxPrune(db);
+    } catch (error) {
+      // A failed tactical-cache write must never interrupt either live engine.
+    }
+  });
+  sfxPutQueues.set(key, job);
+  job.finally(() => {
+    if (sfxPutQueues.get(key) === job) sfxPutQueues.delete(key);
+  }).catch(() => {});
+  return job;
+}
+
 async function sfxCacheGet(fen, kind) {
   const k = kind === "tb" ? sfxTbKey(fen) : sfxKey(fen);
   const rec = await sfxCacheGetByKey(k);
@@ -163229,6 +163314,9 @@ async function sfxCacheCount() {
 
 async function sfxCacheClear() {
   sfxMem.clear(); sfxSession.clear(); sfxTbSession.clear(); sfxMissMemo.clear();
+  try {
+    if (typeof window.__olympusClearTrickyMemory === "function") window.__olympusClearTrickyMemory();
+  } catch (error) {}
   const db = await sfxOpen();
   if (!db) return;
   await new Promise((resolve) => {
@@ -163776,21 +163864,77 @@ function studySaveLocalToCache() {
 // Study uses Lichess-style win-chance judgements; Live Classroom keeps its
 // existing shared classifier and cache path unchanged.
 // =====================================================
+function olympusStabilizeTrickyAnnotation(state, candidate) {
+  if (!state) return candidate;
+  const rank = {
+    inaccuracy: 1,
+    interesting: 2,
+    good: 3,
+    mistake: 3,
+    blunder: 4,
+    brilliant: 5,
+    only: 6
+  };
+  const value = String(candidate || "").toLowerCase();
+
+  // The first confirmed Tricky result is committed immediately. From then on,
+  // only a stronger classification confirmed on two consecutive engine ticks
+  // may replace it. Weaker/intermediate PV changes cannot make the bubble blink.
+  if (!state.trickyLatched) {
+    if (value !== "interesting") return candidate;
+    state.trickyLatched = true;
+    state.trickyStableKey = "interesting";
+    state.trickyUpgradeCandidate = null;
+    state.trickyUpgradeCount = 0;
+    return "interesting";
+  }
+
+  const current = state.trickyStableKey || "interesting";
+  const currentRank = rank[String(current).toLowerCase()] || 0;
+  const candidateRank = rank[value] || 0;
+  if (value === String(current).toLowerCase()) {
+    state.trickyUpgradeCandidate = null;
+    state.trickyUpgradeCount = 0;
+    return current;
+  }
+
+  if (candidateRank > currentRank) {
+    if (state.trickyUpgradeCandidate === value) {
+      state.trickyUpgradeCount = (state.trickyUpgradeCount || 0) + 1;
+    } else {
+      state.trickyUpgradeCandidate = value;
+      state.trickyUpgradeCount = 1;
+    }
+    if (state.trickyUpgradeCount >= 2) {
+      state.trickyStableKey = value;
+      state.trickyUpgradeCandidate = null;
+      state.trickyUpgradeCount = 0;
+      return value;
+    }
+  } else {
+    state.trickyUpgradeCandidate = null;
+    state.trickyUpgradeCount = 0;
+  }
+
+  return current;
+}
+
 const OlyAutoAnno = (function () {
 
   const STORE_KEY = "olyAutoAnnoV1";
-const DEFAULT_VERSION_KEY = "olyAutoAnnoDefaultsV3";
-const cfg = { study: false, lp: false };
+const DEFAULT_VERSION_KEY = "olyAutoAnnoDefaultsV4";
+const cfg = { study: true, lp: true };
   try {
     const s = JSON.parse(localStorage.getItem(STORE_KEY) || "{}");
     if (typeof s.study === "boolean") cfg.study = s.study;
     if (typeof s.lp === "boolean") cfg.lp = s.lp;
 
-    // One-time default migration: enable Study Auto Annotation on the first
-    // load of this version, even for browsers carrying the older OFF default.
+    // One-time default migration: enable Auto Annotation in BOTH engines on
+    // the first load of this version, including browsers with older OFF values.
     // Subsequent manual choices are remembered normally.
-if (localStorage.getItem(DEFAULT_VERSION_KEY) !== "1") {
-  cfg.study = false;
+    if (localStorage.getItem(DEFAULT_VERSION_KEY) !== "1") {
+      cfg.study = true;
+      cfg.lp = true;
       localStorage.setItem(STORE_KEY, JSON.stringify(cfg));
       localStorage.setItem(DEFAULT_VERSION_KEY, "1");
     }
@@ -164004,28 +164148,78 @@ if (localStorage.getItem(DEFAULT_VERSION_KEY) !== "1") {
   // Threats are verified by Stockfish on the Show Threats null-move position,
   // so Study and Classroom share one verdict.
   const trickyResultCache = new Map();
+  // A confirmed Tricky verdict is sticky for this exact before/after/move
+  // identity even while deeper engine snapshots arrive. Higher-priority
+  // classifications (Brilliant, Mistake, Blunder, Good) are still checked first.
+  const trickyStableResultCache = new Map();
+  const trickyStableLoading = new Set();
+  const trickyStableChecked = new Set();
   const TRICKY_CACHE_LIMIT = 350;
-  const TRICKY_MIN_TACTICAL_LOSS = 0.04;   // below this the move is "Excellent" (-1..+1 scale)
-  const TRICKY_MATE_IGNORES_FLOOR = true;  // a mate threat counts even on an Excellent non-best move
+  const TRICKY_MIN_TACTICAL_LOSS = 0.04;   // below this move is "Excellent" (-1..+1 scale)
+  const TRICKY_MATE_IGNORES_FLOOR = true;  // mate threat counts even on an Excellent non-best move
   const TRICKY_MAX_MATE = 8;               // longest mate threat that counts
   const TRICKY_MIN_GAIN = 200;             // material a threat or sacrifice must involve
   const TRICKY_MIN_EVAL_JUMP = 150;        // how much ignoring the threat must hurt (cp)
 
-  function cacheTricky(map, key, value) {
+  const trickyProbeCache = new Map();       // exact null-move FEN -> {mate,cp,pv} | false
+  const trickyProbeQueue = [];              // newest requested position first
+  const trickyProbeFails = new Map();
+  const trickyProbeLoading = new Set();     // persistent IndexedDB reads in progress
+  const trickyProbeChecked = new Set();     // positions already checked in IndexedDB this session
+  const trickyProbeWaiters = new Map();     // probe FEN -> classification signatures awaiting it
+  const trickyResultLoading = new Set();
+  const trickyResultReady = new Set();
+  const trickyResultPending = new Set();    // avoids repeating CPU work until a probe completes
+  const trickyResultUncertain = new Set();  // probe failures are not durable negative chess verdicts
+  let trickyActiveResultKey = null;
+  let trickyProbeWorker = null, trickyProbeJob = null, trickyProbeTimer = null;
+
+  function cacheTricky(map, key, value, persist = true) {
     map.delete(key);
     map.set(key, value);
-    if (map.size > TRICKY_CACHE_LIMIT) map.delete(map.keys().next().value);
+    if (map.size > TRICKY_CACHE_LIMIT) {
+      const oldest = map.keys().next().value;
+      map.delete(oldest);
+      // When a memory entry falls out of the LRU, allow its persistent record
+      // to be consulted again rather than forcing an unnecessary new search.
+      if (map === trickyProbeCache) trickyProbeChecked.delete(oldest);
+      else if (map === trickyResultCache) trickyResultReady.delete(oldest);
+      else if (map === trickyStableResultCache) trickyStableChecked.delete(oldest);
+    }
+    if (persist) {
+      try {
+        if (map === trickyProbeCache) sfxTrickyCachePut("probe", key, value);
+        else if (map === trickyResultCache) sfxTrickyCachePut("result", key, value);
+        else if (map === trickyStableResultCache) sfxTrickyCachePut("stable", key, value);
+      } catch (e) {}
+    }
     return value;
   }
 
-  // ----- background threat search (own worker: never disturbs the live engines) -----
+  function trickyTrackProbeWaiter(fen) {
+    if (!trickyActiveResultKey) return;
+    let waiters = trickyProbeWaiters.get(fen);
+    if (!waiters) {
+      waiters = new Set();
+      trickyProbeWaiters.set(fen, waiters);
+    }
+    waiters.add(trickyActiveResultKey);
+  }
+
+  function trickyWakeProbeWaiters(fen) {
+    const waiters = trickyProbeWaiters.get(fen);
+    if (!waiters || !waiters.size) return;
+    waiters.forEach(key => trickyResultPending.delete(key));
+    trickyProbeWaiters.delete(fen);
+    runTicks();
+  }
+
+  // ----- background threat search (own worker: never disturbs either live engine) -----
+  // Depth and search allowance intentionally remain identical to the original
+  // classifier: this optimization changes only reuse/scheduling, never strength.
   const TRICKY_PROBE_SRC = "stockfish/stockfish-19-lite-single.js";
   const TRICKY_PROBE_DEPTH = 15;
   const TRICKY_PROBE_MOVETIME = 2500;
-  const trickyProbeCache = new Map();      // fen -> { mate, cp, pv } (side to move POV) | false
-  const trickyProbeQueue = [];             // newest first
-  const trickyProbeFails = new Map();
-  let trickyProbeWorker = null, trickyProbeJob = null, trickyProbeTimer = null;
 
   function trickyProbeReset() {
     clearTimeout(trickyProbeTimer);
@@ -164036,7 +164230,16 @@ if (localStorage.getItem(DEFAULT_VERSION_KEY) !== "1") {
     if (job) {
       const fails = (trickyProbeFails.get(job.fen) || 0) + 1;
       trickyProbeFails.set(job.fen, fails);
-      if (fails >= 2) cacheTricky(trickyProbeCache, job.fen, false);
+      if (fails >= 2) {
+        const affected = trickyProbeWaiters.get(job.fen);
+        if (affected) affected.forEach(key => trickyResultUncertain.add(key));
+        // Keep the existing in-session fail guard, but do not persist a timeout
+        // as if Stockfish had proved that the position contains no threat.
+        cacheTricky(trickyProbeCache, job.fen, false, false);
+      }
+      // Wake only the classifications waiting on this exact probe. They will
+      // either retry once or consume the in-session failure guard after failure 2.
+      trickyWakeProbeWaiters(job.fen);
     }
     trickyProbeNext();
   }
@@ -164060,10 +164263,24 @@ if (localStorage.getItem(DEFAULT_VERSION_KEY) !== "1") {
       };
     } else if (job.started && text.startsWith("bestmove")) {
       clearTimeout(trickyProbeTimer);
-      cacheTricky(trickyProbeCache, job.fen, job.best || false);
+      const completedFen = job.fen;
+      cacheTricky(trickyProbeCache, completedFen, job.best || false);
       trickyProbeJob = null;
+      // Re-run the dependent classifier immediately rather than waiting for
+      // the shared 350ms polling interval to notice the completed probe.
+      trickyWakeProbeWaiters(completedFen);
       trickyProbeNext();
     }
+  }
+
+  function trickyProbeEnqueue(fen) {
+    if (!fen || (trickyProbeJob && trickyProbeJob.fen === fen) || trickyProbeQueue.includes(fen)) return;
+    trickyProbeQueue.unshift(fen);
+    if (trickyProbeQueue.length > 24) {
+      const dropped = trickyProbeQueue.pop();
+      if (dropped) trickyWakeProbeWaiters(dropped);
+    }
+    trickyProbeNext();
   }
 
   function trickyProbeNext() {
@@ -164087,15 +164304,37 @@ if (localStorage.getItem(DEFAULT_VERSION_KEY) !== "1") {
     }
   }
 
-  // undefined = still searching (asked again on the next tick); false = no result.
+  // undefined = pending; false = no threat. The full FEN is retained so the
+  // cached verdict cannot cross castling/en-passant/clock states accidentally.
   function trickyProbe(fen) {
-    if (!fen || typeof Worker !== "function") return false;
-    if (trickyProbeCache.has(fen)) return trickyProbeCache.get(fen);
-    if (!(trickyProbeJob && trickyProbeJob.fen === fen) && !trickyProbeQueue.includes(fen)) {
-      trickyProbeQueue.unshift(fen);
-      if (trickyProbeQueue.length > 24) trickyProbeQueue.pop();
-      trickyProbeNext();
+    const key = String(fen || "").trim().replace(/\s+/g, " ");
+    if (!key || typeof Worker !== "function") return false;
+    if (trickyProbeCache.has(key)) return trickyProbeCache.get(key);
+    trickyTrackProbeWaiter(key);
+    if (trickyProbeLoading.has(key)) return undefined;
+    if (!trickyProbeChecked.has(key)) {
+      trickyProbeLoading.add(key);
+      sfxTrickyCacheGet("probe", key).then(saved => {
+        trickyProbeLoading.delete(key);
+        trickyProbeChecked.add(key);
+        const valid = saved === false || (saved && typeof saved === "object" &&
+          Array.isArray(saved.pv) && (isNum(saved.cp) || isNum(saved.mate)));
+        if (valid) {
+          cacheTricky(trickyProbeCache, key, saved, false);
+          trickyWakeProbeWaiters(key);
+        } else {
+          trickyProbeEnqueue(key);
+        }
+        runTicks();
+      }).catch(() => {
+        trickyProbeLoading.delete(key);
+        trickyProbeChecked.add(key);
+        trickyProbeEnqueue(key);
+        runTicks();
+      });
+      return undefined;
     }
+    trickyProbeEnqueue(key);
     return undefined;
   }
 
@@ -164357,19 +164596,89 @@ if (localStorage.getItem(DEFAULT_VERSION_KEY) !== "1") {
         Number(before.depth) < MIN_DEPTH || Number(after.depth) < MIN_DEPTH) return false;
 
     const prev = before.rows[0], next = after.rows[0];
-    const key = [fenKey(beforeFen), move, isNum(loss) ? loss.toFixed(4) : "na",
-      String(prev.uci || "").split(" ")[0], prev.mate, next.mate, next.cp, next.uci,
-      previousMove ? [previousMove.to, previousMove.captured, previousMove.flags].join(":") : ""].join("|");
-    if (trickyResultCache.has(key)) return trickyResultCache.get(key);
+    // Include both complete positions, source/depth and all score/PV fields
+    // consumed by the detector. A stronger or different engine snapshot can
+    // therefore never inherit a verdict from a shallower/different analysis.
+    const previousMoveKey = previousMove
+      ? [previousMove.from, previousMove.to, previousMove.captured, previousMove.flags].join(":")
+      : "";
+    const stableKey = [String(beforeFen || "").trim(), String(afterFen || "").trim(), move, previousMoveKey].join("|");
+    const key = [String(beforeFen || "").trim(), String(afterFen || "").trim(), move,
+      Number(before.depth) || 0, Number(after.depth) || 0, before.src || "", after.src || "",
+      isNum(loss) ? loss.toFixed(4) : "na", String(prev.uci || "").trim(), prev.cp, prev.mate,
+      String(next.uci || "").trim(), next.cp, next.mate, previousMoveKey].join("|");
+
+    // Once this move has been confirmed Tricky, keep it stable for the whole
+    // exact position/move identity. Stronger judgement categories are handled
+    // earlier by classify()/classifyStudy() and can still replace it.
+    if (trickyStableResultCache.has(stableKey)) return true;
+    if (!trickyStableChecked.has(stableKey)) {
+      if (!trickyStableLoading.has(stableKey)) {
+        trickyStableLoading.add(stableKey);
+        sfxTrickyCacheGet("stable", stableKey).then(saved => {
+          trickyStableLoading.delete(stableKey);
+          trickyStableChecked.add(stableKey);
+          if (saved === true) cacheTricky(trickyStableResultCache, stableKey, true, false);
+          if (trickyStableChecked.size > 2000) trickyStableChecked.delete(trickyStableChecked.values().next().value);
+          runTicks();
+        }).catch(() => {
+          trickyStableLoading.delete(stableKey);
+          trickyStableChecked.add(stableKey);
+          runTicks();
+        });
+      }
+      return null;
+    }
+
+    if (trickyResultCache.has(key)) {
+      const cached = trickyResultCache.get(key);
+      if (cached === true) cacheTricky(trickyStableResultCache, stableKey, true);
+      return cached;
+    }
+    if (trickyResultPending.has(key) || trickyResultLoading.has(key)) return null;
+
+    // Read a completed verdict from the same persistent IndexedDB store used
+    // for engine evaluations. The first miss is asynchronous; the tick is
+    // resumed immediately after the read so normal classification is not held.
+    if (!trickyResultReady.has(key)) {
+      trickyResultLoading.add(key);
+      sfxTrickyCacheGet("result", key).then(saved => {
+        trickyResultLoading.delete(key);
+        trickyResultReady.add(key);
+        if (typeof saved === "boolean") cacheTricky(trickyResultCache, key, saved, false);
+        if (trickyResultReady.size > 2000) trickyResultReady.delete(trickyResultReady.values().next().value);
+        runTicks();
+      }).catch(() => {
+        trickyResultLoading.delete(key);
+        trickyResultReady.add(key);
+        runTicks();
+      });
+      return null;
+    }
 
     let result = false;
+    trickyActiveResultKey = key;
     try {
       result = trickyEvaluate(before, after, beforeFen, afterFen, move, loss, previousMove);
     } catch (e) {
       result = false;
+    } finally {
+      trickyActiveResultKey = null;
     }
-    if (result === null) return false;   // not cached: the next tick asks again
-    return cacheTricky(trickyResultCache, key, result);
+    if (result === null) {
+      // Do not repeat board parsing/motif scans every 350ms while the exact
+      // null-move search is pending. Probe completion wakes this signature.
+      trickyResultPending.add(key);
+      return null;
+    }
+    trickyResultPending.delete(key);
+    if (trickyResultReady.size > 2000) trickyResultReady.delete(trickyResultReady.values().next().value);
+    const reliable = !trickyResultUncertain.has(key);
+    trickyResultUncertain.delete(key);
+    // Persist only completed, reliable tactical decisions. Worker failures
+    // remain session-local and can be tested again after a reload/recovery.
+    if (result === true) cacheTricky(trickyStableResultCache, stableKey, true);
+    return cacheTricky(trickyResultCache, key, result, reliable);
   }
 
   // ---------- classify one played move ----------
@@ -164415,9 +164724,10 @@ if (localStorage.getItem(DEFAULT_VERSION_KEY) !== "1") {
       } catch (e) {}
     }
 
-    if (!isBest && (jj.j === null || jj.j === "inaccuracy") &&
-        isTrickyMove(before, after, beforeFen, afterFen, uci, loss, previousMove)) {
-      return "interesting";
+    if (!isBest && (jj.j === null || jj.j === "inaccuracy")) {
+      const tricky = isTrickyMove(before, after, beforeFen, afterFen, uci, loss, previousMove);
+      if (tricky === null) return undefined; // keep the current annotation while the probe finishes
+      if (tricky) return "interesting";
     }
     if (!isBest && jj.j) return jj.j === "inaccuracy" ? "Inaccuracy" : jj.j;
 
@@ -164645,10 +164955,11 @@ function classifyStudy(before, after, beforeFen, afterFen, uci, previousMove) {
   if (
     (!key || key === "Inaccuracy") &&
     !isBest &&
-    (advice.cpBased || (loss === null && (isNum(prev.mate) || isNum(next.mate)))) &&
-    isTrickyMove(before, after, beforeFen, afterFen, playedUci, loss, previousMove)
+    (advice.cpBased || (loss === null && (isNum(prev.mate) || isNum(next.mate))))
   ) {
-    key = "interesting";
+    const tricky = isTrickyMove(before, after, beforeFen, afterFen, playedUci, loss, previousMove);
+    if (tricky === null) return undefined; // do not flash a provisional label
+    if (tricky) key = "interesting";
   }
 
   // =====================================================
@@ -165041,16 +165352,39 @@ function classifyStudy(before, after, beforeFen, afterFen, uci, previousMove) {
     };
   }
 
+  function clearTrickyMemory() {
+    trickyResultCache.clear();
+    trickyProbeCache.clear();
+    trickyProbeQueue.length = 0;
+    trickyProbeFails.clear();
+    trickyProbeLoading.clear();
+    trickyProbeChecked.clear();
+    trickyProbeWaiters.clear();
+    trickyResultLoading.clear();
+    trickyResultReady.clear();
+    trickyResultPending.clear();
+    trickyResultUncertain.clear();
+    trickyActiveResultKey = null;
+    clearTimeout(trickyProbeTimer);
+    try { if (trickyProbeWorker) trickyProbeWorker.terminate(); } catch (e) {}
+    trickyProbeWorker = null;
+    trickyProbeJob = null;
+  }
+
   return {
     cfg, fenKey, isOnlyCheckEvasion, isTrickyMove, classify, remember, lookup, fetchSaved, recFromStore, pick,
     rememberStudy, lookupStudy, fetchSavedStudy, selectStudyPair, classifyStudy,
     getDisplayStudyEval, prefetchStudyTree,
-    studyMoveAccuracy, getGameAccuracySnapshot,
+    studyMoveAccuracy, getGameAccuracySnapshot, clearTrickyMemory,
     onTick: (fn) => ticks.push(fn),
     _keys: () => seen.keys(),
     _fenOf: (k) => (seen.get(k) || {}).fen || null
   };
 })();
+
+// The existing engine-cache clear action can also invalidate this module's
+// in-memory tactical snapshots without exposing its internal maps.
+window.__olympusClearTrickyMemory = OlyAutoAnno.clearTrickyMemory;
 
 // ---------------- STUDY: live annotation + read-only engine review ----------------
 (function () {
@@ -165566,12 +165900,14 @@ function classifyStudy(before, after, beforeFen, afterFen, uci, previousMove) {
 
     // Good and Brilliant are now first-class Study auto-annotations. The
     // classifier applies their thresholds; do not suppress either key here.
-    const key = judgement.key;
-
     if (!st) {
       st = { auto: null, locked: false, reviewVariationRoot: null, reviewVariationSignature: "" };
       own.set(node, st);
     }
+    // Commit Tricky immediately; require a consistent stronger verdict before
+    // replacing it, so interim depth/PV updates cannot flash another bubble.
+    const key = olympusStabilizeTrickyAnnotation(st, judgement.key);
+    judgement.key = key;
 
     const reviewChanged = syncReviewDetails(node, judgement, uci, st);
 
@@ -256819,7 +257155,15 @@ let lpSfThreaded = false;
 let lpSfAppliedOpts = {};
 let lpSfUiWired = false;
 
-const lpSfCfg = { lines: 5, timeSec: 30, threads: studyMaxThreads, serverThreads: 4, hashMb: 128, tablebase: true, cache: true, wiki: false, showEvalBar: false };
+const lpSfCfg = { lines: 5, timeSec: 30, threads: studyMaxThreads, serverThreads: 4, hashMb: 128, tablebase: true, cache: true, wiki: false, showEvalBar: true };
+let lpSfAnnotationBubbleEnabled = (() => {
+  try {
+    const saved = localStorage.getItem("olympusLiveAnnotationBubbleEnabled");
+    return saved === null ? true : saved === "true";
+  } catch (error) {
+    return true;
+  }
+})();
 let lpSfThreatMode = false;
 let lpSfThreatFen = null;
 let lpSfThreatBaseFen = null;
@@ -256839,6 +257183,16 @@ try {
   if (typeof saved.showEvalBar === "boolean") lpSfCfg.showEvalBar = saved.showEvalBar;
 } catch (e) {}
 function lpSfSaveCfg() { try { localStorage.setItem("lpSfSettings", JSON.stringify(lpSfCfg)); } catch (e) {} }
+// One-time upgrade default: enable the Classroom evaluation bar on admin
+// screens even when an older version previously stored it as OFF.
+try {
+  const key = "olympusLiveEvalBarDefaultV1";
+  if (localStorage.getItem(key) !== "1") {
+    lpSfCfg.showEvalBar = true;
+    lpSfSaveCfg();
+    localStorage.setItem(key, "1");
+  }
+} catch (e) {}
 
 // Narrow preference bridge for the isolated WikiBook panel module.
 // lpSfCfg intentionally remains private to the Live Classroom engine scope.
@@ -257748,6 +258102,17 @@ function initLivePuzzleStockfish() {
   const tbChk = lpSfEl("lpSfTablebase"), cacheChk = lpSfEl("lpSfCache"), clearBtn = lpSfEl("lpSfCacheClear");
   if (tbChk) { tbChk.checked = lpSfCfg.tablebase; tbChk.onchange = () => { lpSfCfg.tablebase = tbChk.checked; restart(); }; }
   if (cacheChk) { cacheChk.checked = lpSfCfg.cache; cacheChk.onchange = () => { lpSfCfg.cache = cacheChk.checked; restart(); }; }
+  const bubbleChk = lpSfEl("lpSfAnnoBubbleChk");
+  if (bubbleChk) {
+    bubbleChk.checked = lpSfAnnotationBubbleEnabled;
+    bubbleChk.onchange = () => {
+      lpSfAnnotationBubbleEnabled = !!bubbleChk.checked;
+      try { localStorage.setItem("olympusLiveAnnotationBubbleEnabled", lpSfAnnotationBubbleEnabled ? "true" : "false"); } catch (error) {}
+      // Rebuild only the current bubble. The annotation map, manual edits and
+      // broadcast classification remain untouched when visibility is toggled.
+      try { reapplyAllLiveAnnotations(); } catch (error) {}
+    };
+  }
   if (clearBtn) {
     const refreshTitle = () => sfxCacheCount().then((n) => { clearBtn.title = "Clear saved evaluations (" + n.toLocaleString() + " positions saved)"; });
     clearBtn.onclick = async () => { await sfxCacheClear(); refreshTitle(); restart(); };
@@ -257764,6 +258129,7 @@ function initLivePuzzleStockfish() {
 // =====================================================
 const lpAutoOwn = {};            // targetId -> { auto, locked }
 let lpAutoLastTarget = null;
+
 const lpAutoBefore = {};         // targetId|afterKey -> { fen, uci }
 
 function lpAutoCurrentRec(fen) {
@@ -257884,13 +258250,16 @@ OlyAutoAnno.onTick(function () {
   if (!bf) return;
   const before = OlyAutoAnno.lookup(bf.fen);
   const after = OlyAutoAnno.lookup(fen);
-  const key = OlyAutoAnno.classify(
+  let key = OlyAutoAnno.classify(
     before, after, bf.fen, fen, bf.uci,
     lpAutoPreviousMove(target)
   );
   if (key === undefined) return;
 
+  // Commit Tricky immediately; require a consistent stronger verdict before
+  // replacing it, so interim depth/PV updates cannot flash another bubble.
   if (!st) { st = { auto: null, locked: false }; lpAutoOwn[id] = st; }
+  key = olympusStabilizeTrickyAnnotation(st, key);
   if (key === cur) { st.auto = key; return; }
 
   if (key) window.lpLiveAnnotations[id] = key;
@@ -262032,6 +262401,16 @@ window.renderLiveMoveAnnotation = function(target) {
       targetId
     ];
 
+  // Idempotent fast path: keep an already visible bubble in place when the
+  // target, exact classification and destination square have not changed.
+  if (annotation && lpSfAnnotationBubbleEnabled !== false) {
+    const sameSquare = lpFindLiveAnnoSquareEl(target.to);
+    const sameMarker = Array.from(document.querySelectorAll(".lp-live-anno-marker"))
+      .find(marker => marker.dataset.targetId === targetId &&
+        marker.dataset.annotation === String(annotation));
+    if (sameMarker && sameSquare && sameSquare.contains(sameMarker)) return;
+  }
+
   // A removed annotation must disappear immediately, even when timed fade
   // is enabled. The timer applies only while the annotation remains current.
 
@@ -262062,6 +262441,11 @@ window.renderLiveMoveAnnotation = function(target) {
     return;
   }
 
+  // Visibility is independent of the stored annotation/classification.
+  // Reaching this point has already removed any stale bubble for this target.
+  if (typeof lpSfAnnotationBubbleEnabled !== "undefined" && !lpSfAnnotationBubbleEnabled) {
+    return;
+  }
 
   // ==========================================
   // GET SAME ANNOTATION DATA USED BY STUDY
@@ -274309,11 +274693,80 @@ function olympusEvalBarHold(mem, fen, row, threatMode) {
   return row;
 }
 
+// Chapter navigation can jump directly to a position whose evaluation is
+// already saved. Read only this exact FEN's existing engine-cache records so
+// the evaluation bar can switch with the board instead of waiting for a new
+// Stockfish PV. This is a presentation-only read; it starts no engine search.
+const olympusEvalBarCachePrimeState = {
+  study: { key: "", generation: 0 },
+  live: { key: "", generation: 0 }
+};
+function olympusEvalBarCachedRow(fen, scope) {
+  if (!fen || typeof sfxMem === "undefined" || typeof sfxBuildPv !== "function") return null;
+  const isStudy = scope === "study";
+  const cfg = isStudy ? studyCfg : lpSfCfg;
+  const moduleName = isStudy ? "study" : "classroom";
+  const candidates = [];
+  try {
+    if (cfg && cfg.tablebase && sfxCanTablebase(fen)) {
+      candidates.push({ key: sfxTbKey(fen), src: "tb" });
+    }
+    if (window.OlympusEngineModes && window.OlympusEngineModes.isServer(moduleName)) {
+      candidates.push({
+        key: sfxServerCacheKey(fen, isStudy ? undefined : "classroom"),
+        src: "server"
+      });
+    }
+    candidates.push({ key: sfxKey(fen), src: null });
+  } catch (error) {}
+
+  for (const candidate of candidates) {
+    const record = sfxMem.get(candidate.key);
+    if (!record || !Array.isArray(record.rows) ||
+        (candidate.src && record.src !== candidate.src)) continue;
+    try {
+      const pv = sfxBuildPv(fen, record.rows);
+      const row = pv && pv["1"];
+      if (row && (typeof row.cp === "number" || typeof row.mate === "number")) {
+        return Object.assign({ _depth: Number(record.depth) || 0 }, row);
+      }
+    } catch (error) {}
+  }
+  return null;
+}
+
+function olympusEvalBarPrimeCache(fen, scope) {
+  if (!fen) return;
+  const isStudy = scope === "study";
+  const cfg = isStudy ? studyCfg : lpSfCfg;
+  if (!cfg || !cfg.cache) return;
+  const state = olympusEvalBarCachePrimeState[scope];
+  const positionKey = sfxKey(fen);
+  if (state.key === positionKey) return;
+  state.key = positionKey;
+  const generation = ++state.generation;
+  const reads = [sfxCacheGet(fen)];
+  if (cfg.tablebase && sfxCanTablebase(fen)) reads.push(sfxCacheGet(fen, "tb"));
+  if (window.OlympusEngineModes && window.OlympusEngineModes.isServer(isStudy ? "study" : "classroom")) {
+    reads.push(sfxServerCacheGet(fen, isStudy ? undefined : "classroom"));
+  }
+  Promise.allSettled(reads).then(() => {
+    if (state.generation !== generation || state.key !== positionKey) return;
+    let currentFen = null;
+    try {
+      currentFen = isStudy ? (studyChess && studyChess.fen()) : lpSfGetCurrentPositionFen();
+    } catch (error) {}
+    if (!currentFen || sfxKey(currentFen) !== positionKey) return;
+    if (typeof window.olympusRefreshEvalBars === "function") window.olympusRefreshEvalBars();
+  }).catch(() => {});
+}
+
 window.olympusGetStudyEvalBarSnapshot = function () {
   const snapshot = {
     enabled: !!studyEngineEnabled,
     show: !!studyCfg.showEvalBar,
     flipped: false,
+    positionKey: null,
     row: null
   };
 
@@ -274334,6 +274787,7 @@ window.olympusGetStudyEvalBarSnapshot = function () {
       : null;
   } catch (e) {}
   if (!currentFen) return snapshot;
+  snapshot.positionKey = sfxKey(currentFen);
 
   let row = null;
   if (studyThreatMode) {
@@ -274353,6 +274807,10 @@ window.olympusGetStudyEvalBarSnapshot = function () {
     row = studyPV && studyPV["1"];
   }
 
+  if (!row && !studyThreatMode && studyCfg.cache) {
+    olympusEvalBarPrimeCache(currentFen, "study");
+    row = olympusEvalBarCachedRow(currentFen, "study");
+  }
   row = olympusEvalBarHold(olympusEvalBarMemory.study, currentFen, row, studyThreatMode);
 
   if (row) {
@@ -274386,6 +274844,7 @@ window.olympusGetLiveEvalBarSnapshot = function () {
     show: !!lpSfCfg.showEvalBar,
     admin: !!isAdmin,
     flipped: !!lpBoardFlipped,
+    positionKey: null,
     row: null
   };
 
@@ -274400,6 +274859,7 @@ window.olympusGetLiveEvalBarSnapshot = function () {
   let currentFen = null;
   try { currentFen = lpSfGetCurrentPositionFen(); } catch (e) {}
   if (!currentFen) return snapshot;
+  snapshot.positionKey = sfxKey(currentFen);
 
   let row = null;
   if (lpSfThreatMode) {
@@ -274417,6 +274877,10 @@ window.olympusGetLiveEvalBarSnapshot = function () {
     }
   }
 
+  if (!row && !lpSfThreatMode && lpSfCfg.cache) {
+    olympusEvalBarPrimeCache(currentFen, "live");
+    row = olympusEvalBarCachedRow(currentFen, "live");
+  }
   row = olympusEvalBarHold(olympusEvalBarMemory.live, currentFen, row, lpSfThreatMode);
 
   if (row) {
@@ -307378,8 +307842,11 @@ function pgnText() {
   position:absolute;
   left:0;
   right:0;
-  /* Ease each PV1 update instead of snapping the gauge like a spike. */
-  transition:height 680ms cubic-bezier(.22,.61,.36,1), top 680ms cubic-bezier(.22,.61,.36,1), bottom 680ms cubic-bezier(.22,.61,.36,1);
+  /* Keep the bar at its current share and ease continuously toward each new
+     PV1 target. Re-targeting during an in-flight transition remains smooth. */
+transition: height 1500ms cubic-bezier(.22,.61,.36,1),
+            top 1000ms cubic-bezier(.22,.61,.36,1),
+            bottom 1000ms cubic-bezier(.22,.61,.36,1);
   will-change:height;
 }
 .olympus-evalbar-black {
@@ -307551,9 +308018,20 @@ function pgnText() {
     return false;
   }
 
-  function updateRail(railId, trackId, whiteId, valueId, show, row, flipped, label) {
+  function updateRail(railId, trackId, whiteId, valueId, show, row, flipped, label, positionKey) {
     const rail = $(railId), track = $(trackId), white = $(whiteId), value = $(valueId);
     if (!rail || !track || !white || !value) return false;
+    const nextPositionKey = String(positionKey || "");
+    const positionChanged = !!nextPositionKey && track.dataset.olympusPositionKey !== nextPositionKey;
+    if (positionChanged) {
+      track.dataset.olympusPositionKey = nextPositionKey;
+      // A move or chapter jump changes the target, not the current gauge fill.
+      // Keep the last rendered share in place while the new position's exact
+      // cache/PV1 is matched; when it arrives, the CSS transition eases from
+      // that current share to the new target instead of snapping through 50%.
+      value.textContent = "…";
+      value.classList.remove("on-white", "at-bottom");
+    }
     const isVisible = !!show;
     rail.hidden = !isVisible;
     rail.style.display = isVisible ? "block" : "none";
@@ -307566,11 +308044,10 @@ function pgnText() {
       return false;
     }
 
-    // A move changes the board FEN before Stockfish has produced PV1 for the
-    // new position. During that short gap, the snapshot intentionally has no
-    // row. Keep the last displayed score/share instead of snapping to 50%.
-    // The next real PV1 result replaces it and the existing CSS transition
-    // smoothly animates only the genuine evaluation change.
+    // Within the SAME position, keep the last displayed PV1 score during a
+    // short gap between fresh engine updates. A chapter/position change is
+    // handled above by clearing the old score and using only a matching cache
+    // row or a PV1 result belonging to the newly selected position.
     const hasFreshEvaluation = hasUsableEvaluation(row);
     let share = Number.parseFloat(track.style.getPropertyValue("--oly-white-share"));
     if (!Number.isFinite(share)) share = 50;
@@ -307617,7 +308094,8 @@ function pgnText() {
     const studyRowData = studyActive ? studySnapshot.row : null;
     const studyRailVisible = updateRail(
       "studyEvalBarRail", "studyEvalBarTrack", "studyEvalBarWhite", "studyEvalBarValue",
-      studyActive, studyRowData, !!(studySnapshot && studySnapshot.flipped), "Study"
+      studyActive, studyRowData, !!(studySnapshot && studySnapshot.flipped), "Study",
+      studySnapshot && studySnapshot.positionKey
     );
     const studySection = $("study-section");
     if (studySection) studySection.classList.toggle("olympus-study-evalbar-visible", studyRailVisible);
@@ -307640,7 +308118,8 @@ function pgnText() {
     const liveRowData = liveActive ? liveSnapshot.row : null;
     const liveRailVisible = updateRail(
       "lpEvalBarRail", "lpEvalBarTrack", "lpEvalBarWhite", "lpEvalBarValue",
-      liveActive, liveRowData, !!(liveSnapshot && liveSnapshot.flipped), "Live Classroom"
+      liveActive, liveRowData, !!(liveSnapshot && liveSnapshot.flipped), "Live Classroom",
+      liveSnapshot && liveSnapshot.positionKey
     );
     const liveColumn = $("lpBoardColumn");
     if (liveColumn) liveColumn.classList.toggle("olympus-live-evalbar-visible", liveRailVisible);
