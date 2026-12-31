@@ -295339,6 +295339,50 @@ state.dom.notationWrap.classList.toggle(
 
   const FILTER_ID = "olympusStudyFilter";
   const BATCH_SIZE = 60;
+
+  // Opening filters use the actual main-line SAN sequence, not PGN ECO/Opening
+  // headers. Each checked preset is an OR choice; the selected preset group is
+  // then combined with the other active filters using the existing AND logic.
+  const OPENING_PRESETS = Object.freeze({
+    kingPawn: [["e4"]],
+    queenPawn: [["d4"]],
+    english: [["c4"]],
+    sicilian: [["e4", "c5"]],
+    french: [["e4", "e6"]],
+    caroKann: [["e4", "c6"]],
+    italian: [
+      ["e4", "e5", "Nf3", "Nc6", "Bc4"],
+      ["e4", "e5", "Bc4", "Nc6", "Nf3"]
+    ],
+    ruyLopez: [["e4", "e5", "Nf3", "Nc6", "Bb5"]],
+    scotch: [["e4", "e5", "Nf3", "Nc6", "d4"]],
+    queensGambit: [["d4", "d5", "c4"]],
+    london: [
+      ["d4", "d5", "Bf4"],
+      ["d4", "Nf6", "Bf4"],
+      ["d4", "d5", "Nf3", "Nf6", "Bf4"],
+      ["d4", "Nf6", "Nf3", "d5", "Bf4"],
+      ["d4", "Nf6", "Nf3", "e6", "Bf4"],
+      ["d4", "Nf6", "Nf3", "g6", "Bf4"]
+    ],
+    kingsIndian: [
+      ["d4", "Nf6", "c4", "g6", "Nc3", "Bg7"],
+      ["d4", "Nf6", "c4", "g6", "Nc3", "d6"],
+      ["d4", "Nf6", "c4", "g6", "Nf3", "Bg7"],
+      ["d4", "Nf6", "c4", "g6", "Nf3", "d6"],
+      ["d4", "Nf6", "c4", "g6", "g3", "Bg7"],
+      ["d4", "Nf6", "c4", "g6", "e4", "d6"]
+    ],
+    queensIndian: [["d4", "Nf6", "c4", "e6", "Nf3", "b6"]],
+    nimzoIndian: [["d4", "Nf6", "c4", "e6", "Nc3", "Bb4"]],
+    grunfeld: [["d4", "Nf6", "c4", "g6", "Nc3", "d5"]],
+    slav: [["d4", "d5", "c4", "c6"]],
+    scandinavian: [["e4", "d5"]],
+    pirc: [["e4", "d6", "d4", "Nf6", "Nc3", "g6"]],
+    alekhine: [["e4", "Nf6"]],
+    dutch: [["d4", "f5"]]
+  });
+
   const state = {
     button: null,
     overlay: null,
@@ -295575,6 +295619,43 @@ state.dom.notationWrap.classList.toggle(
         flex-wrap: wrap;
         gap: 8px 13px;
       }
+      #${FILTER_ID}Dialog .osf-result-options {
+        gap: 3px 10px;
+      }
+      #${FILTER_ID}Dialog .osf-result-options .osf-check {
+        min-height: 19px;
+        font-size: 10px;
+      }
+      #${FILTER_ID}Dialog .osf-opening-filter {
+        margin-top: 7px;
+        padding-top: 7px;
+        border-top: 1px solid rgba(164,180,235,.12);
+      }
+      #${FILTER_ID}Dialog .osf-opening-title {
+        margin: 0 0 5px;
+        color: #d9dfb6;
+        font-size: 10px;
+        font-weight: 800;
+        letter-spacing: .035em;
+        text-transform: uppercase;
+      }
+      #${FILTER_ID}Dialog .osf-opening-options {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 2px 7px;
+      }
+      #${FILTER_ID}Dialog .osf-opening-options .osf-check {
+        min-width: 0;
+        min-height: 18px;
+        gap: 4px;
+        font-size: 10px;
+        line-height: 1.15;
+      }
+      #${FILTER_ID}Dialog .osf-opening-options .osf-check input {
+        flex: 0 0 12px;
+        width: 12px;
+        height: 12px;
+      }
       #${FILTER_ID}Dialog .osf-check {
         display: inline-flex;
         align-items: center;
@@ -295677,6 +295758,7 @@ state.dom.notationWrap.classList.toggle(
         #${FILTER_ID}Body { padding: 10px; }
         #${FILTER_ID}Dialog .osf-grid { grid-template-columns: 1fr; }
         #${FILTER_ID}Dialog .osf-card { padding: 10px; }
+        #${FILTER_ID}Dialog .osf-opening-options { grid-template-columns: repeat(2, minmax(0, 1fr)); }
         #${FILTER_ID}Actions { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); }
         #${FILTER_ID}Restore { margin-right: 0; }
       }
@@ -295695,7 +295777,7 @@ state.dom.notationWrap.classList.toggle(
         <header id="${FILTER_ID}Header">
           <div>
             <h2 id="${FILTER_ID}Title">♟ Filter Study Games</h2>
-            <div id="${FILTER_ID}Subtitle">Search players, results, time controls, ratings, round, board and game length.</div>
+            <div id="${FILTER_ID}Subtitle">Search players, opening moves, results, time controls, ratings, round, board and game length.</div>
           </div>
           <button type="button" id="${FILTER_ID}Close" aria-label="Close filter">×</button>
         </header>
@@ -295735,13 +295817,40 @@ state.dom.notationWrap.classList.toggle(
 
                 <div class="osf-card">
                   <h3 class="osf-card-title">Game result</h3>
-                  <div class="osf-options">
+                  <div class="osf-options osf-result-options">
                     <label class="osf-check"><input type="checkbox" name="result" value="1-0"> White wins · 1-0</label>
                     <label class="osf-check"><input type="checkbox" name="result" value="0-1"> Black wins · 0-1</label>
                     <label class="osf-check"><input type="checkbox" name="result" value="1/2-1/2"> Draw · ½-½</label>
                     <label class="osf-check"><input type="checkbox" name="result" value="*"> Unfinished · *</label>
                   </div>
-                  <div class="osf-note">Choose one or more outcomes. Leave all unchecked to include every result.</div>
+                  <div class="osf-note">Leave all unchecked to include every result.</div>
+
+                  <div class="osf-opening-filter">
+                    <h4 class="osf-opening-title">♟ Opening moves</h4>
+                    <div class="osf-opening-options">
+                      <label class="osf-check"><input type="checkbox" name="openingPreset" value="kingPawn"> King's Pawn (e4)</label>
+                      <label class="osf-check"><input type="checkbox" name="openingPreset" value="queenPawn"> Queen's Pawn (d4)</label>
+                      <label class="osf-check"><input type="checkbox" name="openingPreset" value="english"> English (c4)</label>
+                      <label class="osf-check"><input type="checkbox" name="openingPreset" value="sicilian"> Sicilian</label>
+                      <label class="osf-check"><input type="checkbox" name="openingPreset" value="french"> French</label>
+                      <label class="osf-check"><input type="checkbox" name="openingPreset" value="caroKann"> Caro-Kann</label>
+                      <label class="osf-check"><input type="checkbox" name="openingPreset" value="italian"> Italian Game</label>
+                      <label class="osf-check"><input type="checkbox" name="openingPreset" value="ruyLopez"> Ruy Lopez</label>
+                      <label class="osf-check"><input type="checkbox" name="openingPreset" value="scotch"> Scotch Game</label>
+                      <label class="osf-check"><input type="checkbox" name="openingPreset" value="queensGambit"> Queen's Gambit</label>
+                      <label class="osf-check"><input type="checkbox" name="openingPreset" value="london"> London System</label>
+                      <label class="osf-check"><input type="checkbox" name="openingPreset" value="kingsIndian"> King's Indian</label>
+                      <label class="osf-check"><input type="checkbox" name="openingPreset" value="queensIndian"> Queen's Indian</label>
+                      <label class="osf-check"><input type="checkbox" name="openingPreset" value="nimzoIndian"> Nimzo-Indian</label>
+                      <label class="osf-check"><input type="checkbox" name="openingPreset" value="grunfeld"> Grünfeld</label>
+                      <label class="osf-check"><input type="checkbox" name="openingPreset" value="slav"> Slav Defense</label>
+                      <label class="osf-check"><input type="checkbox" name="openingPreset" value="scandinavian"> Scandinavian</label>
+                      <label class="osf-check"><input type="checkbox" name="openingPreset" value="pirc"> Pirc Defense</label>
+                      <label class="osf-check"><input type="checkbox" name="openingPreset" value="alekhine"> Alekhine's</label>
+                      <label class="osf-check"><input type="checkbox" name="openingPreset" value="dutch"> Dutch Defense</label>
+                    </div>
+                    <div class="osf-note">Matches the actual opening moves. Multiple selections include games matching any checked opening.</div>
+                  </div>
                 </div>
 
     
@@ -296187,6 +296296,7 @@ state.dom.notationWrap.classList.toggle(
       anyPlayer: value("anyPlayer").toLowerCase(),
       ignoreColours: !!form.elements.namedItem("ignoreColours")?.checked,
       results: checked("result"),
+      openingPresets: checked("openingPreset"),
       timeControls: checked("timeControl"),
       roundMin: number("roundMin"),
       roundMax: number("roundMax"),
@@ -296230,7 +296340,7 @@ state.dom.notationWrap.classList.toggle(
 
   function hasCriteria(c) {
     return !!(
-      c.white || c.black || c.anyPlayer || c.results.length || c.timeControls.length ||
+      c.white || c.black || c.anyPlayer || c.results.length || c.openingPresets.length || c.timeControls.length ||
       c.roundMin !== null || c.roundMax !== null ||
       c.boardMin !== null || c.boardMax !== null ||
       c.eloMin !== null || c.eloMax !== null ||
@@ -296287,6 +296397,93 @@ state.dom.notationWrap.classList.toggle(
       plies++;
     }
     return Math.ceil(plies / 2);
+  }
+
+  function extractOpeningMoves(pgn, maxPlies = 12) {
+    // Strip standard PGN header rows first. Stop after the first few actual
+    // main-line plies so the opening filter does not scan the full game again.
+    const source = String(pgn || "").replace(/^\s*\[[^\r\n]*\]\s*$/gm, " ");
+    const moves = [];
+    let token = "";
+    let variationDepth = 0;
+    let braceDepth = 0;
+    let inLineComment = false;
+
+    const flushToken = () => {
+      let san = token.trim();
+      token = "";
+      if (!san) return;
+
+      san = san.replace(/^\d+\.(?:\.\.)?/, "");
+      if (!san || /^\.{1,3}$/.test(san) || /^\$\d+$/.test(san)) return;
+      if (/^(1-0|0-1|1\/2-1\/2|\*)$/.test(san)) return;
+      if (/^(?:e\.p\.|ep)$/i.test(san) || /^[!?]+$/.test(san)) return;
+
+      san = san.replace(/[,;]+$/g, "").replace(/[!?+#]+$/g, "");
+      if (/^0-0-0$/i.test(san)) san = "O-O-O";
+      else if (/^0-0$/i.test(san)) san = "O-O";
+      if (san) moves.push(san);
+    };
+
+    for (let i = 0; i < source.length && moves.length < maxPlies; i++) {
+      const ch = source[i];
+
+      if (inLineComment) {
+        if (ch === "\n" || ch === "\r") inLineComment = false;
+        continue;
+      }
+      if (braceDepth > 0) {
+        if (ch === "{") braceDepth++;
+        else if (ch === "}") braceDepth--;
+        continue;
+      }
+      if (ch === "{") {
+        flushToken();
+        braceDepth = 1;
+        continue;
+      }
+      if (ch === ";") {
+        flushToken();
+        inLineComment = true;
+        continue;
+      }
+      if (variationDepth > 0) {
+        if (ch === "(") variationDepth++;
+        else if (ch === ")") variationDepth--;
+        continue;
+      }
+      if (ch === "(") {
+        flushToken();
+        variationDepth = 1;
+        continue;
+      }
+      if (ch === ")") {
+        flushToken();
+        continue;
+      }
+      if (/\s/.test(ch)) {
+        flushToken();
+        continue;
+      }
+      token += ch;
+    }
+
+    if (moves.length < maxPlies) flushToken();
+    return moves;
+  }
+
+  function matchesOpeningPresets(openingMoves, selectedPresets) {
+    if (!Array.isArray(selectedPresets) || !selectedPresets.length) return true;
+    if (!Array.isArray(openingMoves) || !openingMoves.length) return false;
+
+    return selectedPresets.some(presetId => {
+      const patterns = OPENING_PRESETS[presetId];
+      if (!Array.isArray(patterns)) return false;
+      return patterns.some(pattern =>
+        pattern.length <= openingMoves.length &&
+        pattern.every((move, index) => openingMoves[index] === move)
+      );
+    });
   }
 
   function classifyTimeControl(raw) {
@@ -296396,6 +296593,7 @@ state.dom.notationWrap.classList.toggle(
       utcDate: get("UTCDate"),
       utcTime: get("UTCTime"),
       moves: countMainlineMoves(pgn),
+      openingMoves: extractOpeningMoves(pgn),
       haystack: `${title} ${allHeaders}`.toLowerCase()
     };
 
@@ -296468,6 +296666,7 @@ state.dom.notationWrap.classList.toggle(
         !contains(blackName, c.anyPlayer)) return false;
 
     if (c.results.length && !c.results.includes(meta.result)) return false;
+    if (c.openingPresets.length && !matchesOpeningPresets(meta.openingMoves, c.openingPresets)) return false;
     if (c.timeControls.length && !c.timeControls.includes(meta.timeClass)) return false;
 
     // Player titles and FIDE identifiers.
