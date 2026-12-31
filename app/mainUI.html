@@ -164141,9 +164141,9 @@ const cfg = { study: true, lp: true };
 
   // ---------- Tricky move detection ----------
   // Follows Chess.com's published rule: a Good move or Inaccuracy that makes a
-  // NEW sacrifice or tactical threat (mate, fork, ...), where the best move does
-  // not make the same kind of threat. Retreats and simple recaptures don't
-  // count. Chess.com's "most players at your rating wouldn't play it" test is
+  // NEW sacrifice or tactical threat (mate, fork, trapped piece, ...), where the
+  // best move does not make the same kind of threat. Retreats and simple
+  // recaptures don't count. Chess.com's "most players at your rating wouldn't play it" test is
   // not published, so it is not imitated here.
   // Threats are verified by Stockfish on the Show Threats null-move position,
   // so Study and Classroom share one verdict.
@@ -164154,12 +164154,16 @@ const cfg = { study: true, lp: true };
   const trickyStableResultCache = new Map();
   const trickyStableLoading = new Set();
   const trickyStableChecked = new Set();
+  const TRICKY_STABLE_MIN_DEPTH = 12;      // shallower verdicts are never saved as permanent
   const TRICKY_CACHE_LIMIT = 350;
-  const TRICKY_MIN_TACTICAL_LOSS = 0.04;   // below this move is "Excellent" (-1..+1 scale)
+  const TRICKY_MIN_TACTICAL_LOSS = 0.03;   // "Good" starts at 0.04 (-1..+1); small allowance for engine noise
   const TRICKY_MATE_IGNORES_FLOOR = true;  // mate threat counts even on an Excellent non-best move
   const TRICKY_MAX_MATE = 8;               // longest mate threat that counts
   const TRICKY_MIN_GAIN = 200;             // material a threat or sacrifice must involve
-  const TRICKY_MIN_EVAL_JUMP = 150;        // how much ignoring the threat must hurt (cp)
+  const TRICKY_MIN_EVAL_JUMP = 100;        // how much ignoring the threat must hurt (cp)
+  const TRICKY_NARROW_GAP = 0.28;          // only one good reply: 14 winning-chance points
+  // Most specific first: the first one present names the "kind" of a threat.
+  const TRICKY_KINDS = ["mate", "double-check", "fork", "trap", "skewer", "discovered", "pin", "combo", "multi-move", "attack"];
 
   const trickyProbeCache = new Map();       // exact null-move FEN -> {mate,cp,pv} | false
   const trickyProbeQueue = [];              // newest requested position first
@@ -164167,8 +164171,6 @@ const cfg = { study: true, lp: true };
   const trickyProbeLoading = new Set();     // persistent IndexedDB reads in progress
   const trickyProbeChecked = new Set();     // positions already checked in IndexedDB this session
   const trickyProbeWaiters = new Map();     // probe FEN -> classification signatures awaiting it
-  const trickyResultLoading = new Set();
-  const trickyResultReady = new Set();
   const trickyResultPending = new Set();    // avoids repeating CPU work until a probe completes
   const trickyResultUncertain = new Set();  // probe failures are not durable negative chess verdicts
   let trickyActiveResultKey = null;
@@ -164183,13 +164185,11 @@ const cfg = { study: true, lp: true };
       // When a memory entry falls out of the LRU, allow its persistent record
       // to be consulted again rather than forcing an unnecessary new search.
       if (map === trickyProbeCache) trickyProbeChecked.delete(oldest);
-      else if (map === trickyResultCache) trickyResultReady.delete(oldest);
       else if (map === trickyStableResultCache) trickyStableChecked.delete(oldest);
     }
     if (persist) {
       try {
         if (map === trickyProbeCache) sfxTrickyCachePut("probe", key, value);
-        else if (map === trickyResultCache) sfxTrickyCachePut("result", key, value);
         else if (map === trickyStableResultCache) sfxTrickyCachePut("stable", key, value);
       } catch (e) {}
     }
@@ -164261,6 +164261,12 @@ const cfg = { study: true, lp: true };
         cp: score[1] === "cp" ? +score[2] : null,
         pv: pv[1].trim().split(/\s+/)
       };
+      // A short mate threat at this depth settles the question: stop searching.
+      const depth = text.match(/ depth (\d+)/);
+      if (!job.stopped && depth && +depth[1] >= 10 && job.best.mate > 0 && job.best.mate <= TRICKY_MAX_MATE) {
+        job.stopped = true;
+        trickyProbeWorker.postMessage("stop");
+      }
     } else if (job.started && text.startsWith("bestmove")) {
       clearTimeout(trickyProbeTimer);
       const completedFen = job.fen;
@@ -164452,7 +164458,7 @@ const cfg = { study: true, lp: true };
     const game = new Chess(startFen);
     const start = trickyBalance(startFen, color);
     const motifs = new Set();
-    let gain = 0, quietFirst = false;
+    let gain = 0, quietFirst = false, captureSquare = null;
     const tokens = (line || []).slice(0, 8);
     for (let i = 0; i <= tokens.length; i++) {
       const fen = game.fen();
@@ -164460,16 +164466,62 @@ const cfg = { study: true, lp: true };
       const move = i < tokens.length ? trickyMove(game, tokens[i]) : null;
       // Count material only when the opponent has had the chance to recapture.
       if (own && !(move && move.captured)) gain = trickyBalance(fen, color) - start;
-      if (!move) break;
+      if (!move) {
+        // A short line can end on our own capture: count it, less any recapture.
+        if (!own && captureSquare !== null) {
+          gain = trickyBalance(fen, color) - start - materialAtRisk(parseBoard(fen), captureSquare, color);
+        }
+        break;
+      }
+      captureSquare = own && move.captured ? sqIdx(move.to) : null;
       if (i === 0 && own && !move.captured) quietFirst = true;
       if (own && i < 6) trickyMotifs(fen, game.fen(), tokens[i], color).forEach(m => motifs.add(m));
     }
     return { gain, motifs, multiMove: quietFirst };
   }
 
+  // Does the piece on `square` have no safe square to run to? (afterFen: its side to move)
+  function trickyIsTrapped(afterFen, square) {
+    const board = parseBoard(afterFen);
+    const from = sqIdx(square), piece = board[from];
+    if (!piece || piece.t === "k" || PV[piece.t] < 300) return false;
+    return !new Chess(afterFen).moves({ verbose: true }).some(m => {
+      if (m.from !== square) return false;
+      const copy = board.slice(), to = sqIdx(m.to);
+      const taken = copy[to] ? PV[copy[to].t] : 0;
+      copy[to] = piece;
+      copy[from] = null;
+      return materialAtRisk(copy, to, piece.c) - taken < TRICKY_MIN_GAIN;
+    });
+  }
+
+  // The threat is a plain capture next turn. It counts only if this move created
+  // it and it is not trivial to meet. Returns a motif name or null.
+  function trickyCaptureThreat(beforeFen, afterFen, uci, first, mover, narrowDefence) {
+    const enemy = mover === "w" ? "b" : "w";
+    const square = String(first || "").slice(2, 4);
+    if (square.length !== 2) return null;
+    const target = sqIdx(square);
+    const before = parseBoard(beforeFen), after = parseBoard(afterFen);
+    if (!after[target] || after[target].c !== enemy) return null;
+    const now = materialAtRisk(after, target, enemy);
+    // The immediate capture wins little, yet the line wins material: a
+    // combination, provided this move added pressure on that square.
+    if (now < TRICKY_MIN_GAIN) {
+      const pressure = b => attackerValues(b, target, mover).length - attackerValues(b, target, enemy).length;
+      return pressure(after) > pressure(before) ? "combo" : null;
+    }
+    if (now <= materialAtRisk(before, target, enemy)) return null;   // already hanging
+    if (trickyIsTrapped(afterFen, square)) return "trap";
+    // A simple attack is "tricky" only if the attacker is offered, or if the
+    // opponent has exactly one good answer.
+    const offered = materialAtRisk(after, sqIdx(uci.slice(2, 4)), mover) > 0;
+    return offered || narrowDefence ? "attack" : null;
+  }
+
   // What does the move leading to `fen` threaten if the opponent does nothing?
   // undefined = still searching; null = no threat.
-  function trickyThreatOf(fenBefore, fen, uci, mover, actualCp) {
+  function trickyThreatOf(fenBefore, fen, uci, mover, actualCp, narrowDefence) {
     const made = trickyMotifs(fenBefore, fen, uci, mover);
     const game = new Chess(fen);
     if (trickyInCheck(game)) return null;          // no null move while in check
@@ -164477,8 +164529,9 @@ const cfg = { study: true, lp: true };
     const probe = trickyProbe(nullFen);
     if (probe === undefined) return undefined;
     if (!probe) return null;
+    const first = probe.pv[0];
     if (isNum(probe.mate) && probe.mate > 0 && probe.mate <= TRICKY_MAX_MATE) {
-      return { mate: probe.mate, motifs: new Set(["mate"]), first: probe.pv[0] };
+      return { mate: probe.mate, motifs: new Set(["mate"]), first };
     }
     const threatCp = isNum(probe.mate) ? (probe.mate > 0 ? 2000 : -2000) : probe.cp;
     if (isNum(actualCp) && threatCp - actualCp < TRICKY_MIN_EVAL_JUMP) return null;
@@ -164486,13 +164539,28 @@ const cfg = { study: true, lp: true };
     made.forEach(m => line.motifs.add(m));
     if (line.gain < TRICKY_MIN_GAIN) return null;
     if (!line.motifs.size && line.multiMove) line.motifs.add("multi-move");
-    // Simply taking an attacked piece next turn is not a tactic.
+    if (!line.motifs.size) {
+      const kind = trickyCaptureThreat(fenBefore, fen, uci, first, mover, narrowDefence);
+      if (kind) line.motifs.add(kind);
+    }
     let forkNow = made.has("fork");
     const next = new Chess(nullFen);
-    if (!forkNow && trickyMove(next, probe.pv[0])) {
-      forkNow = trickyMotifs(nullFen, next.fen(), probe.pv[0], mover).has("fork");
+    if (!forkNow && trickyMove(next, first)) {
+      forkNow = trickyMotifs(nullFen, next.fen(), first, mover).has("fork");
     }
-    return line.motifs.size ? { mate: null, motifs: line.motifs, first: probe.pv[0], forkNow } : null;
+    return line.motifs.size ? { mate: null, motifs: line.motifs, first, forkNow } : null;
+  }
+
+  // Is the best move's threat the same kind as this one?
+  function trickySameThreat(tactic, bestThreat) {
+    if (!bestThreat) return false;
+    const kind = TRICKY_KINDS.find(k => tactic.motifs.has(k));
+    if (!kind || !bestThreat.motifs.has(kind)) return false;
+    // Loose kinds are the same threat only when aimed at the same square.
+    if (kind === "attack" || kind === "trap" || kind === "combo" || kind === "multi-move") {
+      return String(tactic.first || "").slice(2, 4) === String(bestThreat.first || "").slice(2, 4);
+    }
+    return true;
   }
 
   // Was the very same threat already playable before the move?
@@ -164507,11 +164575,26 @@ const cfg = { study: true, lp: true };
     const before = parseBoard(beforeFen), after = parseBoard(afterFen);
     const from = sqIdx(uci.slice(0, 2)), to = sqIdx(uci.slice(2, 4));
     const moving = before[from];
-    if (!moving || moving.t === "k" || !after[to]) return 0;
+    if (!moving || !after[to]) return 0;
     const taken = before[to] ? PV[before[to].t] : 0;
-    const offered = materialAtRisk(after, to, mover) - taken;
-    // Moving a piece that was already lost is not a sacrifice.
-    return offered >= TRICKY_MIN_GAIN && materialAtRisk(before, from, mover) < offered ? offered : 0;
+    let replies = null;
+    const canTake = (sq) => {   // a pinned attacker does not make an offer real
+      if (!replies) replies = new Chess(afterFen).moves({ verbose: true });
+      return replies.some(m => sqIdx(m.to) === sq);
+    };
+    let best = 0;
+    for (let sq = 0; sq < 64; sq++) {
+      const piece = after[sq];
+      if (!piece || piece.c !== mover || piece.t === "k" || piece.t === "p") continue;
+      const risk = materialAtRisk(after, sq, mover);
+      const offered = risk - taken;
+      if (offered < TRICKY_MIN_GAIN || offered <= best) continue;
+      // Moving (or leaving) a piece that was already lost is not a sacrifice.
+      if (sq === to ? materialAtRisk(before, from, mover) >= offered
+                    : materialAtRisk(before, sq, mover) > 0) continue;
+      if (canTake(sq)) best = offered;
+    }
+    return best;
   }
 
   function trickyIsSimpleRecapture(previousMove, destination) {
@@ -164527,7 +164610,11 @@ const cfg = { study: true, lp: true };
     const moving = board[from];
     if (!moving || board[to] || moving.t === "p") return false;
     if (trickyInCheck(new Chess(afterFen))) return false;
-    return mover === "w" ? (to >> 3) > (from >> 3) : (to >> 3) < (from >> 3);
+    if (!(mover === "w" ? (to >> 3) > (from >> 3) : (to >> 3) < (from >> 3))) return false;
+    // A retreat saves a piece that was under attack. Stepping back from safety,
+    // or uncovering a discovered attack, is an active move.
+    if (materialAtRisk(board, from, mover) <= 0) return false;
+    return !trickyMotifs(beforeFen, afterFen, uci, mover).has("discovered");
   }
 
   // true / false, or null while a threat search is still running.
@@ -164554,7 +164641,11 @@ const cfg = { study: true, lp: true };
     const forcesMate = isNum(next.mate) && next.mate * sign > 0 && Math.abs(next.mate) <= TRICKY_MAX_MATE;
     const actualCp = isNum(next.cp) ? next.cp * sign : null;
 
-    const threat = trickyThreatOf(beforeFen, afterFen, uci, mover, actualCp);
+    const reply = after.rows[1];
+    const narrowDefence = !!reply && (isNum(reply.cp) || isNum(reply.mate)) &&
+      wc(evalCp(next) * -sign) - wc(evalCp(reply) * -sign) >= TRICKY_NARROW_GAP;
+
+    const threat = trickyThreatOf(beforeFen, afterFen, uci, mover, actualCp, narrowDefence);
     if (threat === undefined) return null;
 
     const mateThreat = forcesMate || !!(threat && threat.mate);
@@ -164565,27 +164656,31 @@ const cfg = { study: true, lp: true };
     }
     // An immediate fork threat counts like a mate threat: no minimum loss.
     const forkNow = !!(threat && threat.forkNow);
-    if ((!inBand && !forkNow) || recapture) return false;
+    if (!inBand && !forkNow) return false;
+    // A recapture that also forks or uncovers an attack is not a "simple" one.
+    if (recapture && !forkNow && !trickyMotifs(beforeFen, afterFen, uci, mover).has("discovered")) return false;
 
     let tactic = threat && !threat.mate && !trickyAlreadyThreatened(beforeFen, threat, mover) ? threat : null;
 
     // A checking move cannot be null-searched: follow the engine's reply line.
     if (!tactic && trickyInCheck(new Chess(afterFen))) {
       const made = trickyMotifs(beforeFen, afterFen, uci, mover);
-      if ((made.has("fork") || made.has("discovered") || made.has("double-check") || made.has("skewer")) &&
-          trickyWalkLine(afterFen, String(next.uci || "").trim().split(/\s+/), mover).gain >= TRICKY_MIN_GAIN) {
-        tactic = { mate: null, motifs: made, first: null };
+      const pv = String(next.uci || "").trim().split(/\s+/);
+      const line = trickyWalkLine(afterFen, pv, mover);
+      if (line.gain >= TRICKY_MIN_GAIN) {
+        line.motifs.forEach(m => made.add(m));
+        if (!made.size && pv.length >= 3) made.add("combo");
+        if (made.size) tactic = { mate: null, motifs: made, first: pv[1] || null };
       }
     }
 
     if (tactic) {
-      const bestThreat = trickyThreatOf(beforeFen, bestFen, bestUci, mover, null);
+      const bestThreat = trickyThreatOf(beforeFen, bestFen, bestUci, mover, null, true);
       if (bestThreat === undefined) return null;
-      const same = bestThreat && Array.from(tactic.motifs).some(m => bestThreat.motifs.has(m));
-      if (!same) return true;
+      if (!trickySameThreat(tactic, bestThreat)) return true;
     }
 
-    return inBand && trickySacrificeValue(beforeFen, afterFen, uci, mover) > 0 &&
+    return inBand && !recapture && trickySacrificeValue(beforeFen, afterFen, uci, mover) > 0 &&
       trickySacrificeValue(beforeFen, bestFen, bestUci, mover) === 0;
   }
 
@@ -164606,7 +164701,9 @@ const cfg = { study: true, lp: true };
     const key = [String(beforeFen || "").trim(), String(afterFen || "").trim(), move,
       Number(before.depth) || 0, Number(after.depth) || 0, before.src || "", after.src || "",
       isNum(loss) ? loss.toFixed(4) : "na", String(prev.uci || "").trim(), prev.cp, prev.mate,
-      String(next.uci || "").trim(), next.cp, next.mate, previousMoveKey].join("|");
+      String(next.uci || "").trim(), next.cp, next.mate,
+      after.rows[1] ? after.rows[1].cp + "," + after.rows[1].mate : "", previousMoveKey].join("|");
+    const lasting = Number(before.depth) >= TRICKY_STABLE_MIN_DEPTH && Number(after.depth) >= TRICKY_STABLE_MIN_DEPTH;
 
     // Once this move has been confirmed Tricky, keep it stable for the whole
     // exact position/move identity. Stronger judgement categories are handled
@@ -164632,30 +164729,13 @@ const cfg = { study: true, lp: true };
 
     if (trickyResultCache.has(key)) {
       const cached = trickyResultCache.get(key);
-      if (cached === true) cacheTricky(trickyStableResultCache, stableKey, true);
+      if (cached === true && lasting) cacheTricky(trickyStableResultCache, stableKey, true);
       return cached;
     }
-    if (trickyResultPending.has(key) || trickyResultLoading.has(key)) return null;
+    if (trickyResultPending.has(key)) return null;
 
-    // Read a completed verdict from the same persistent IndexedDB store used
-    // for engine evaluations. The first miss is asynchronous; the tick is
-    // resumed immediately after the read so normal classification is not held.
-    if (!trickyResultReady.has(key)) {
-      trickyResultLoading.add(key);
-      sfxTrickyCacheGet("result", key).then(saved => {
-        trickyResultLoading.delete(key);
-        trickyResultReady.add(key);
-        if (typeof saved === "boolean") cacheTricky(trickyResultCache, key, saved, false);
-        if (trickyResultReady.size > 2000) trickyResultReady.delete(trickyResultReady.values().next().value);
-        runTicks();
-      }).catch(() => {
-        trickyResultLoading.delete(key);
-        trickyResultReady.add(key);
-        runTicks();
-      });
-      return null;
-    }
-
+    // The verdict is cheap board work once the threat probes are known (those
+    // are saved in IndexedDB), so compute it at once on the same tick.
     let result = false;
     trickyActiveResultKey = key;
     try {
@@ -164672,13 +164752,12 @@ const cfg = { study: true, lp: true };
       return null;
     }
     trickyResultPending.delete(key);
-    if (trickyResultReady.size > 2000) trickyResultReady.delete(trickyResultReady.values().next().value);
     const reliable = !trickyResultUncertain.has(key);
     trickyResultUncertain.delete(key);
-    // Persist only completed, reliable tactical decisions. Worker failures
-    // remain session-local and can be tested again after a reload/recovery.
-    if (result === true) cacheTricky(trickyStableResultCache, stableKey, true);
-    return cacheTricky(trickyResultCache, key, result, reliable);
+    // Keep only completed, reliable decisions. Worker failures remain
+    // session-local and can be tested again after a reload/recovery.
+    if (result === true && reliable && lasting) cacheTricky(trickyStableResultCache, stableKey, true);
+    return cacheTricky(trickyResultCache, key, result, false);
   }
 
   // ---------- classify one played move ----------
@@ -165360,8 +165439,6 @@ function classifyStudy(before, after, beforeFen, afterFen, uci, previousMove) {
     trickyProbeLoading.clear();
     trickyProbeChecked.clear();
     trickyProbeWaiters.clear();
-    trickyResultLoading.clear();
-    trickyResultReady.clear();
     trickyResultPending.clear();
     trickyResultUncertain.clear();
     trickyActiveResultKey = null;
