@@ -55511,14 +55511,6 @@ linear-gradient(90deg,
       </select>
       <span id="studyEngineModeNote" class="olympus-engine-mode-note">Local Stockfish runs on this device. Server mode uses the authenticated Olympus remote engine.</span>
     </div>
-    <div class="olympus-engine-mode-row olympus-annotation-mode-row">
-      <label for="studyAnnotationModeSelect">Annotation environment</label>
-      <select id="studyAnnotationModeSelect" aria-label="Study annotation environment">
-        <option value="local">🖥 Local Annotation</option>
-        <option value="server">☁️ Server Annotation</option>
-      </select>
-      <span id="studyAnnotationModeStatus" class="olympus-engine-mode-note">Local classification runs in this browser.</span>
-    </div>
     <div class="sf-set-row">
       <label for="sfLines">Multiple lines</label>
       <input id="sfLines" type="range" min="1" max="10" step="1">
@@ -57039,14 +57031,6 @@ data-role="admin-only">
         <option value="server">☁️ Server Analysis</option>
       </select>
       <span id="lpSfEngineModeNote" class="olympus-engine-mode-note">Local Stockfish runs on this device. Server mode uses the authenticated Olympus remote engine.</span>
-    </div>
-    <div class="olympus-engine-mode-row lpx-engine-mode-row olympus-annotation-mode-row" data-role="admin-only">
-      <label for="lpSfAnnotationModeSelect">Annotation environment</label>
-      <select id="lpSfAnnotationModeSelect" aria-label="Classroom annotation environment">
-        <option value="local">🖥 Local Annotation</option>
-        <option value="server">☁️ Server Annotation</option>
-      </select>
-      <span id="lpSfAnnotationModeStatus" class="olympus-engine-mode-note">Local classification runs in this browser.</span>
     </div>
     <div class="lpx-set-row"><label for="lpSfLines">Multiple lines</label><input id="lpSfLines" type="range" min="1" max="10" step="1"><span id="lpSfLinesVal" class="lpx-val"></span></div>
     <div class="lpx-set-row"><label for="lpSfTime">Search time</label><input id="lpSfTime" type="range" min="5" max="65" step="5" title="Above 60s the search runs until you move (infinite)"><span id="lpSfTimeVal" class="lpx-val"></span></div>
@@ -163299,265 +163283,6 @@ async function sfxServerCachePut(fen, e, scope) {
   finally { if (sfxPutQueues.get(k) === job) sfxPutQueues.delete(k); }
 }
 
-// =====================================================
-// ☁️ OLYMPUS SERVER MOVE CLASSIFICATION
-// Independent from the existing Local/Server Stockfish
-// analysis selectors. Local classification remains the
-// default. Completed verdicts use a dedicated IndexedDB
-// namespace in the existing olympus_engine_cache store.
-// =====================================================
-(function installOlympusMoveClassification() {
-  "use strict";
-  const API_BASE = "https://olympus-move-classification-server.ai.studio";
-  const CACHE_PREFIX = "__olympus_server_annotation_v1__:";
-  const DEFAULT_RULE_VERSION = "olympus-classification-v1";
-  const DEFAULT_ENGINE_PROFILE = "stockfish19-single-depth15-mpv3";
-  const ALLOWED_KEYS = new Set(["brilliant", "good", "only", "interesting", "Inaccuracy", "mistake", "blunder"]);
-  const memory = new Map();
-  const inFlight = new Map();
-  const retryAfter = new Map();
-  let seq = 0;
-  let metadataPromise = null;
-  let ruleVersion = DEFAULT_RULE_VERSION;
-  let engineProfile = DEFAULT_ENGINE_PROFILE;
-  let clientSessionId = "";
-
-  function makeId(prefix) {
-    try { if (window.crypto && typeof window.crypto.randomUUID === "function") return prefix + window.crypto.randomUUID(); } catch (e) {}
-    return prefix + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 12);
-  }
-  try {
-    clientSessionId = sessionStorage.getItem("olympusServerAnnotationSession") || "";
-    if (!clientSessionId) {
-      clientSessionId = makeId("oa-");
-      sessionStorage.setItem("olympusServerAnnotationSession", clientSessionId);
-    }
-  } catch (e) { clientSessionId = makeId("oa-"); }
-
-  function hashIdentity(value) {
-    // Two independent 32-bit FNV-style hashes keep IndexedDB keys compact.
-    let h1 = 2166136261, h2 = 2246822519;
-    for (let i = 0; i < value.length; i++) {
-      const c = value.charCodeAt(i);
-      h1 = Math.imul(h1 ^ c, 16777619);
-      h2 = Math.imul(h2 ^ c, 3266489917);
-    }
-    return (h1 >>> 0).toString(36) + (h2 >>> 0).toString(36);
-  }
-
-  function getMode(moduleName) {
-    const key = moduleName === "classroom" ? "olympusClassroomAnnotationModeV1" : "olympusStudyAnnotationModeV1";
-    try { return localStorage.getItem(key) === "server" ? "server" : "local"; }
-    catch (e) { return "local"; }
-  }
-  function setMode(moduleName, mode) {
-    const key = moduleName === "classroom" ? "olympusClassroomAnnotationModeV1" : "olympusStudyAnnotationModeV1";
-    const value = mode === "server" ? "server" : "local";
-    try { localStorage.setItem(key, value); } catch (e) {}
-    return value;
-  }
-  function setStatus(moduleName, message, isError) {
-    const id = moduleName === "classroom" ? "lpSfAnnotationModeStatus" : "studyAnnotationModeStatus";
-    const el = document.getElementById(id);
-    if (!el) return;
-    el.textContent = String(message || "");
-    el.style.color = isError ? "#ff9b91" : "";
-    el.title = String(message || "");
-  }
-  function cleanPreviousMove(move) {
-    if (!move || typeof move !== "object") return null;
-    const out = {};
-    ["color", "from", "to", "piece", "captured", "promotion", "flags", "san"].forEach(k => {
-      if (move[k] !== undefined && move[k] !== null) out[k] = move[k];
-    });
-    return Object.keys(out).length ? out : null;
-  }
-
-  async function loadMetadata() {
-    if (metadataPromise) return metadataPromise;
-    metadataPromise = (async () => {
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 3500);
-      try {
-        const res = await fetch(API_BASE + "/v1/version", {
-          method: "GET", mode: "cors", credentials: "omit", cache: "no-store", signal: ctrl.signal
-        });
-        if (res.ok) {
-          const data = await res.json();
-          if (data && typeof data.ruleVersion === "string" && data.ruleVersion) ruleVersion = data.ruleVersion;
-          const variant = data && (data.stockfishVariant || data.variant || (data.engine && data.engine.variant));
-          const name = data && (data.stockfishVersion || data.engineVersion || (data.engine && data.engine.name));
-          engineProfile = [name || "Stockfish 19", variant || "single", "depth15-mpv3"].join("-");
-        }
-      } catch (e) {
-        // The classify endpoint remains authoritative; the documented rule
-        // version is a safe cache namespace fallback if /v1/version is absent.
-      } finally { clearTimeout(timer); }
-      return { ruleVersion, engineProfile };
-    })();
-    return metadataPromise;
-  }
-
-  function makeCacheIdentity(args, meta) {
-    return JSON.stringify({
-      module: args.module,
-      beforeFen: args.beforeFen,
-      afterFen: args.afterFen,
-      uci: args.uci,
-      previousMove: cleanPreviousMove(args.previousMove),
-      engineProfile: meta.engineProfile,
-      ruleVersion: meta.ruleVersion
-    });
-  }
-  async function cacheGet(key) {
-    if (memory.has(key)) return memory.get(key);
-    try {
-      const record = await sfxCacheGetByKey(key);
-      if (record && record.src === "server-annotation" && record.annotationCacheVersion === 1 && record.value) {
-        memory.set(key, record.value);
-        if (memory.size > 2500) memory.delete(memory.keys().next().value);
-        return record.value;
-      }
-    } catch (e) {}
-    return null;
-  }
-  async function cachePut(key, value) {
-    memory.set(key, value);
-    if (memory.size > 2500) memory.delete(memory.keys().next().value);
-    const previous = sfxPutQueues.get(key) || Promise.resolve();
-    const job = previous.catch(() => {}).then(async () => {
-      try {
-        const record = {
-          k: key,
-          src: "server-annotation",
-          annotationCacheVersion: 1,
-          module: value.module,
-          ruleVersion: value.ruleVersion,
-          engineProfile: value.engineProfile,
-          value,
-          t: Date.now()
-        };
-        sfxMem.set(key, record);
-        const db = await sfxOpen();
-        if (!db) return;
-        await new Promise(resolve => {
-          try {
-            const tx = db.transaction(SFX_STORE, "readwrite");
-            tx.objectStore(SFX_STORE).put(record);
-            tx.oncomplete = tx.onerror = tx.onabort = () => resolve();
-          } catch (e) { resolve(); }
-        });
-        if (++sfxPuts % 200 === 0) sfxPrune(db);
-      } catch (e) {}
-    });
-    sfxPutQueues.set(key, job);
-    try { await job; } finally { if (sfxPutQueues.get(key) === job) sfxPutQueues.delete(key); }
-  }
-
-  async function classifyMove(args) {
-    if (!args || (args.module !== "study" && args.module !== "classroom")) throw new Error("Invalid classification module.");
-    if (!args.beforeFen || !args.afterFen || !/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(String(args.uci || ""))) throw new Error("A valid before-FEN, after-FEN and UCI move are required.");
-
-    const meta = await loadMetadata();
-    const identity = makeCacheIdentity(args, meta);
-    const cacheKey = CACHE_PREFIX + hashIdentity(identity);
-    const cached = await cacheGet(cacheKey);
-    if (cached) return { cached: true, classificationKey: cached.classificationKey, response: cached.response || {}, cacheKey };
-    if (inFlight.has(cacheKey)) return inFlight.get(cacheKey);
-
-    const now = Date.now();
-    if ((retryAfter.get(cacheKey) || 0) > now) throw new Error("Server classification is temporarily retrying. The previous annotation has been preserved.");
-
-    const task = (async () => {
-      const requestId = makeId("olympus-");
-      const sequence = ++seq;
-      const payload = {
-        requestId,
-        clientSessionId,
-        sequence,
-        module: args.module,
-        beforeFen: String(args.beforeFen),
-        afterFen: String(args.afterFen),
-        uci: String(args.uci),
-        previousMove: cleanPreviousMove(args.previousMove),
-        contextId: String(args.contextId || (args.module + ":" + args.uci))
-      };
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 45000);
-      try {
-        setStatus(args.module, "Server Annotation: analysing this move…", false);
-        const res = await fetch(API_BASE + "/v1/classify-move", {
-          method: "POST",
-          mode: "cors",
-          credentials: "omit",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-          signal: ctrl.signal
-        });
-        let data = null;
-        try { data = await res.json(); }
-        catch (e) { throw new Error("The classification server returned an unreadable response (HTTP " + res.status + ")."); }
-        if (!res.ok) {
-          const message = data && (data.message || data.error || data.detail);
-          throw new Error(message || ("Classification server returned HTTP " + res.status + "."));
-        }
-        if (!data || data.status !== "complete" || !Object.prototype.hasOwnProperty.call(data, "classificationKey")) {
-          throw new Error((data && (data.message || data.error)) || "The server did not complete classification. Existing annotation was preserved.");
-        }
-        const key = data.classificationKey === null ? null : String(data.classificationKey);
-        if (key !== null && !ALLOWED_KEYS.has(key)) throw new Error("The server returned an unknown annotation key: " + key);
-        if (data.ruleVersion && typeof data.ruleVersion === "string") {
-          ruleVersion = data.ruleVersion;
-          meta.ruleVersion = data.ruleVersion;
-        }
-        const actualEngine = data.engine || {};
-        if (actualEngine.name || actualEngine.variant) {
-          const actualProfile = [actualEngine.name || "Stockfish 19", actualEngine.variant || "single", "depth15-mpv3"].join("-");
-          if (actualProfile) { engineProfile = actualProfile; meta.engineProfile = actualProfile; }
-        }
-        const value = {
-          module: args.module,
-          classificationKey: key,
-          ruleVersion: data.ruleVersion || meta.ruleVersion,
-          // Use the server profile from /v1/version consistently for both
-          // cache lookup and storage. The exact response engine details remain
-          // available in value.response.engine for diagnostics.
-          engineProfile: meta.engineProfile,
-          response: data,
-          completedAt: Date.now()
-        };
-        // Store under the actual rule version returned by the classification
-        // endpoint. The /v1/version result keeps subsequent lookups aligned.
-        const finalIdentity = makeCacheIdentity(args, { ruleVersion: value.ruleVersion, engineProfile: meta.engineProfile });
-        const finalKey = CACHE_PREFIX + hashIdentity(finalIdentity);
-        await cachePut(finalKey, value);
-        retryAfter.delete(cacheKey);
-        return { cached: false, classificationKey: key, response: data, cacheKey: finalKey };
-      } catch (error) {
-        retryAfter.set(cacheKey, Date.now() + 2500);
-        throw error;
-      } finally { clearTimeout(timer); }
-    })();
-
-    inFlight.set(cacheKey, task);
-    try { return await task; }
-    finally { if (inFlight.get(cacheKey) === task) inFlight.delete(cacheKey); }
-  }
-
-  window.__olympusClearServerAnnotationCache = function () {
-    memory.clear();
-    retryAfter.clear();
-  };
-  window.OlympusMoveClassification = {
-    apiBase: API_BASE,
-    getMode,
-    setMode,
-    setStatus,
-    classifyMove,
-    getRuleVersion: () => ruleVersion
-  };
-})();
-
 function sfxPrune(db) {
   try {
     const st = db.transaction(SFX_STORE, "readwrite").objectStore(SFX_STORE);
@@ -163591,7 +163316,6 @@ async function sfxCacheClear() {
   sfxMem.clear(); sfxSession.clear(); sfxTbSession.clear(); sfxMissMemo.clear();
   try {
     if (typeof window.__olympusClearTrickyMemory === "function") window.__olympusClearTrickyMemory();
-    if (typeof window.__olympusClearServerAnnotationCache === "function") window.__olympusClearServerAnnotationCache();
   } catch (error) {}
   const db = await sfxOpen();
   if (!db) return;
@@ -165742,8 +165466,6 @@ window.__olympusClearTrickyMemory = OlyAutoAnno.clearTrickyMemory;
 // ---------------- STUDY: live annotation + read-only engine review ----------------
 (function () {
   const own = new WeakMap();   // node -> { auto, locked, reviewVariationRoot, reviewVariationSignature }
-  const serverRequestByNode = new WeakMap(); // node -> exact server-classification request identity
-  const serverRetryAtByNode = new WeakMap();  // node -> next safe retry time
   const REVIEW_PV_PLIES = 8;   // at most four full moves; use the existing PV, never start another search
 
   // Persistent client-side snapshot of generated review data. The key is
@@ -166190,16 +165912,13 @@ window.__olympusClearTrickyMemory = OlyAutoAnno.clearTrickyMemory;
   }
 
   OlyAutoAnno.onTick(function () {
-    const serverClassification = !!(window.OlympusMoveClassification && window.OlympusMoveClassification.getMode("study") === "server");
-    if ((!studyEngineEnabled && !serverClassification) || !studyChess) return;
+    if (!studyEngineEnabled || !studyChess) return;
 
     const fen = studyChess.fen();
     let evalDisplayChanged = false;
-    if (studyEngineEnabled) {
-      currentRecs(fen).forEach((rec) => {
-        evalDisplayChanged = OlyAutoAnno.rememberStudy(fen, rec) || evalDisplayChanged;
-      });
-    }
+    currentRecs(fen).forEach((rec) => {
+      evalDisplayChanged = OlyAutoAnno.rememberStudy(fen, rec) || evalDisplayChanged;
+    });
 
     // Refresh the notation only when the displayed evaluation/PV actually changes.
     if (evalDisplayChanged && studyMoveTreeRoot) {
@@ -166226,68 +165945,6 @@ window.__olympusClearTrickyMemory = OlyAutoAnno.clearTrickyMemory;
     const uci = (m.from || "") + (m.to || "") + (m.promotion || "");
     if (!m.from || !m.to) return;
 
-    if (serverClassification) {
-      const previousMove = node.parent && node.parent.move ? node.parent.move : null;
-      const serverRequestTag = OlyAutoAnno.fenKey(parentFen) + "|" + OlyAutoAnno.fenKey(fen) + "|" + uci;
-      if ((serverRetryAtByNode.get(node) || 0) > Date.now()) return;
-      if (serverRequestByNode.get(node) === serverRequestTag) return;
-      serverRequestByNode.set(node, serverRequestTag);
-      window.OlympusMoveClassification.classifyMove({
-        module: "study", beforeFen: parentFen, afterFen: fen, uci,
-        previousMove, contextId: String(node.id || OlyAutoAnno.fenKey(parentFen) + ":" + uci)
-      }).then(result => {
-        // A slow response must never annotate a different chapter, node or move.
-        if (window.OlympusMoveClassification.getMode("study") !== "server" || !OlyAutoAnno.cfg.study) { serverRequestByNode.delete(node); return; }
-        if (studyCurrentNode !== node || !studyChess || OlyAutoAnno.fenKey(studyChess.fen()) !== OlyAutoAnno.fenKey(fen)) { serverRequestByNode.delete(node); return; }
-        let currentState = own.get(node);
-        if (currentState && currentState.locked) return;
-        if (currentState && node.annotation !== currentState.auto) { currentState.locked = true; return; }
-        if (!currentState && node.annotation) return;
-        if (!currentState) {
-          currentState = { auto: null, locked: false, reviewVariationRoot: null, reviewVariationSignature: "" };
-          own.set(node, currentState);
-        }
-        const data = result.response || {};
-        const engine = data.engine || {};
-        const scoreFrom = (value) => value && typeof value === "object" ? value : null;
-        const beforeScore = scoreFrom(data.beforeScore || (data.before && (data.before.top || (data.before.rows && data.before.rows[0]))) || null);
-        const afterScore = scoreFrom(data.afterScore || (data.after && (data.after.top || (data.after.rows && data.after.rows[0]))) || null);
-        const judgement = {
-          key: result.classificationKey,
-          loss: typeof data.loss === "number" ? data.loss : (typeof data.winChanceLoss === "number" ? data.winChanceLoss : null),
-          beforeScore, afterScore, source: "server",
-          beforeDepth: Number(engine.beforeDepth || data.beforeDepth) || 0,
-          afterDepth: Number(engine.afterDepth || data.afterDepth) || 0
-        };
-        // The same Tricky latch and Study move-tree pipeline are used for local and server verdicts.
-        judgement.key = olympusStabilizeTrickyAnnotation(currentState, judgement.key);
-        const reviewChanged = syncReviewDetails(node, judgement, uci, currentState);
-        if (judgement.key === (node.annotation || null)) {
-          currentState.auto = judgement.key;
-          if (reviewChanged) {
-            persistAutoReviewNode(node, uci, judgement.key);
-            try { renderStudyNotationTree(); } catch (e) {}
-          }
-        } else {
-          node.annotation = judgement.key;
-          currentState.auto = judgement.key;
-          persistAutoReviewNode(node, uci, judgement.key);
-          try { renderStudyNotationTree(); } catch (e) {}
-          try { if (studyCurrentNode === node) showStudyMoveMarker(node); } catch (e) {}
-        }
-        serverRetryAtByNode.delete(node);
-        const label = data.displayLabel || (judgement.key === "interesting" ? "Tricky" : judgement.key === "Inaccuracy" ? "Inaccuracy" : judgement.key ? (judgement.key.charAt(0).toUpperCase() + judgement.key.slice(1)) : "No annotation");
-        window.OlympusMoveClassification.setStatus("study", "Server Annotation: " + label + (result.cached ? " · cached" : ""), false);
-      }).catch(error => {
-        if (serverRequestByNode.get(node) === serverRequestTag) serverRequestByNode.delete(node);
-        serverRetryAtByNode.set(node, Date.now() + 2500);
-        window.OlympusMoveClassification.setStatus("study", "Server Annotation unavailable: " + (error && error.message ? error.message : "request failed") + ". Existing annotation preserved.", true);
-      });
-      return;
-    }
-
-    // Local Classification follows the original evaluation-cache and classifier path below.
-    if (!studyEngineEnabled) return;
     let judgement;
     if (OlyAutoAnno.isOnlyCheckEvasion(parentFen, uci)) {
       // This is a rules-based classification, so it must not wait for a
@@ -166763,23 +166420,6 @@ async function startStudyCloudEval(fen) {
   const lines = $("sfLines"), time = $("sfTime"), thr = $("sfThreads"), hash = $("sfHash");
   const linesV = $("sfLinesVal"), timeV = $("sfTimeVal"), thrV = $("sfThreadsVal"), hashV = $("sfHashVal");
   const engineModeSelect = $("studyEngineModeSelect");
-  const annotationModeSelect = $("studyAnnotationModeSelect");
-  const annotationModeStatus = $("studyAnnotationModeStatus");
-  function paintAnnotationMode() {
-    if (!annotationModeSelect || !window.OlympusMoveClassification) return;
-    const mode = window.OlympusMoveClassification.getMode("study");
-    annotationModeSelect.value = mode;
-    if (annotationModeStatus && !annotationModeStatus.dataset.runtimeStatus) {
-      annotationModeStatus.textContent = mode === "server" ? "Server classification uses the Olympus Stockfish backend." : "Local classification runs in this browser.";
-    }
-  }
-  if (annotationModeSelect && window.OlympusMoveClassification) {
-    paintAnnotationMode();
-    annotationModeSelect.addEventListener("change", () => {
-      const mode = window.OlympusMoveClassification.setMode("study", annotationModeSelect.value);
-      if (annotationModeStatus) { annotationModeStatus.dataset.runtimeStatus = ""; annotationModeStatus.textContent = mode === "server" ? "Server classification selected. Local engine analysis settings are unchanged." : "Local classification selected."; annotationModeStatus.style.color = ""; }
-    });
-  }
   const progressVisibleChk = $("studyEngineProgressVisible");
   if (progressVisibleChk) {
     progressVisibleChk.checked = true;
@@ -258490,23 +258130,6 @@ function initLivePuzzleStockfish() {
   const lines = lpSfEl("lpSfLines"), time = lpSfEl("lpSfTime"), thr = lpSfEl("lpSfThreads"), hash = lpSfEl("lpSfHash");
   const linesV = lpSfEl("lpSfLinesVal"), timeV = lpSfEl("lpSfTimeVal"), thrV = lpSfEl("lpSfThreadsVal"), hashV = lpSfEl("lpSfHashVal");
   const engineModeSelect = lpSfEl("lpSfEngineModeSelect");
-  const annotationModeSelect = lpSfEl("lpSfAnnotationModeSelect");
-  const annotationModeStatus = lpSfEl("lpSfAnnotationModeStatus");
-  function paintAnnotationMode() {
-    if (!annotationModeSelect || !window.OlympusMoveClassification) return;
-    const mode = window.OlympusMoveClassification.getMode("classroom");
-    annotationModeSelect.value = mode;
-    if (annotationModeStatus && !annotationModeStatus.dataset.runtimeStatus) {
-      annotationModeStatus.textContent = mode === "server" ? "Server classification uses the Olympus Stockfish backend." : "Local classification runs in this browser.";
-    }
-  }
-  if (annotationModeSelect && window.OlympusMoveClassification) {
-    paintAnnotationMode();
-    annotationModeSelect.addEventListener("change", () => {
-      const mode = window.OlympusMoveClassification.setMode("classroom", annotationModeSelect.value);
-      if (annotationModeStatus) { annotationModeStatus.dataset.runtimeStatus = ""; annotationModeStatus.textContent = mode === "server" ? "Server classification selected. Local engine analysis settings are unchanged." : "Local classification selected."; annotationModeStatus.style.color = ""; }
-    });
-  }
   if (!gear || !drawer || !lines || !time || !thr || !hash) return;
   const progressVisibleChk = lpSfEl("lpSfEngineProgressVisible");
   if (progressVisibleChk) {
@@ -258582,8 +258205,6 @@ function initLivePuzzleStockfish() {
 // manual annotation palette.
 // =====================================================
 const lpAutoOwn = {};            // targetId -> { auto, locked }
-const lpAutoServerRequests = {}; // targetId -> exact server-classification request identity
-const lpAutoServerRetryAt = {}; // targetId -> next safe retry time
 let lpAutoLastTarget = null;
 
 const lpAutoBefore = {};         // targetId|afterKey -> { fen, uci }
@@ -258635,76 +258256,6 @@ function lpAutoFindBefore(target, afterFen) {
   return null;
 }
 
-function lpAutoResolvePositionPair(target, fallbackAfterFen) {
-  if (!target) return null;
-  try {
-    const targetId = String(target.targetId || "");
-    if (target.beforeFen && (target.fen || fallbackAfterFen)) {
-      return {
-        fen: target.beforeFen,
-        uci: String(target.from || "") + String(target.to || "") + String(target.promotion || ""),
-        afterFen: target.fen || fallbackAfterFen,
-        previousMove: lpAutoPreviousMove(target)
-      };
-    }
-
-    if ((target.mode === "analysis" || targetId.indexOf("analysis:") === 0) && targetId.indexOf("analysis:") === 0) {
-      const nodeId = targetId.slice("analysis:".length);
-      const node = analysisNodeMap && analysisNodeMap[nodeId];
-      if (node && node.parentId && typeof lpRebuildAnalysisGameToNode === "function") {
-        const beforeGame = lpRebuildAnalysisGameToNode(node.parentId);
-        const afterGame = lpRebuildAnalysisGameToNode(nodeId);
-        const move = node.move || {};
-        return {
-          fen: beforeGame.fen(),
-          afterFen: target.fen || (afterGame && afterGame.fen()) || fallbackAfterFen,
-          uci: String(move.from || target.from || "") + String(move.to || target.to || "") + String(move.promotion || target.promotion || ""),
-          previousMove: lpAutoPreviousMove(target)
-        };
-      }
-    }
-
-    if (target.mode === "puzzle" && Number.isFinite(Number(target.moveIndex))) {
-      let puzzleIndex = typeof currentIndex === "number" ? currentIndex : 0;
-      const idParts = targetId.split(":");
-      if (idParts[0] === "puzzle" && /^\d+$/.test(idParts[1] || "")) puzzleIndex = Number(idParts[1]);
-      const pgn = typeof puzzles !== "undefined" && puzzles ? puzzles[puzzleIndex] : null;
-      if (pgn) {
-        const parsed = new Chess();
-        if (parsed.load_pgn(pgn)) {
-          const moves = parsed.history({ verbose: true });
-          const header = parsed.header();
-          const beforeGame = new Chess();
-          if (header && header.FEN) beforeGame.load(header.FEN);
-          else beforeGame.reset();
-          const moveIndex = Number(target.moveIndex) | 0;
-          if (moveIndex >= 0 && moveIndex < moves.length) {
-            for (let i = 0; i < moveIndex; i++) {
-              const mv = moves[i];
-              if (!beforeGame.move({ from: mv.from, to: mv.to, promotion: mv.promotion || "q" })) return null;
-            }
-            const actual = moves[moveIndex];
-            const uci = String(actual.from || target.from || "") + String(actual.to || target.to || "") + String(actual.promotion || target.promotion || "");
-            const afterGame = new Chess(beforeGame.fen());
-            if (!afterGame.move({ from: actual.from, to: actual.to, promotion: actual.promotion || "q" })) return null;
-            return {
-              fen: beforeGame.fen(),
-              afterFen: target.fen || afterGame.fen() || fallbackAfterFen,
-              uci,
-              previousMove: moveIndex > 0 ? moves[moveIndex - 1] : null
-            };
-          }
-        }
-      }
-    }
-  } catch (e) {}
-
-  const afterFen = target.fen || fallbackAfterFen;
-  const before = afterFen ? lpAutoFindBefore(target, afterFen) : null;
-  if (!before) return null;
-  return { fen: before.fen, uci: before.uci, afterFen, previousMove: lpAutoPreviousMove(target) };
-}
-
 function lpAutoPreviousMove(target) {
   try {
     if (!target) return null;
@@ -258750,25 +258301,18 @@ function lpAutoBroadcast(target, key) {
 }
 
 OlyAutoAnno.onTick(function () {
-  if (!OlyAutoAnno.cfg.lp || !isAdmin) return;
-  const serverClassification = !!(window.OlympusMoveClassification && window.OlympusMoveClassification.getMode("classroom") === "server");
-  if (!serverClassification && (!lpSfEnabled || !lpSfFen)) return;
+  if (!OlyAutoAnno.cfg.lp || !lpSfEnabled || !isAdmin || !lpSfFen) return;
+
+  const fen = lpSfFen;
+  const rec = lpAutoCurrentRec(fen);
+  if (rec) OlyAutoAnno.remember(fen, rec);
 
   const target = window.lpLiveCurrentTarget;
-  const fen = serverClassification ? ((target && target.fen) || lpSfFen || "") : lpSfFen;
-  if (!serverClassification) {
-    const rec = lpAutoCurrentRec(fen);
-    if (rec) OlyAutoAnno.remember(fen, rec);
-  }
   const id = target && target.targetId;
 
   // moving to another move wipes the previous mark in the classroom, so forget what we owned there
   if (id !== lpAutoLastTarget) {
-    if (lpAutoLastTarget) {
-      delete lpAutoOwn[lpAutoLastTarget];
-      delete lpAutoServerRequests[lpAutoLastTarget];
-      delete lpAutoServerRetryAt[lpAutoLastTarget];
-    }
+    if (lpAutoLastTarget) delete lpAutoOwn[lpAutoLastTarget];
     lpAutoLastTarget = id || null;
   }
   if (!id || !target.from || !target.to) return;
@@ -258779,53 +258323,8 @@ OlyAutoAnno.onTick(function () {
   if (st && cur !== st.auto) { st.locked = true; return; }
   if (!st && cur) return;
 
-  const positionPair = serverClassification ? lpAutoResolvePositionPair(target, fen) : lpAutoFindBefore(target, fen);
-  if (!positionPair) return;
-  const bf = positionPair;
-
-  if (serverClassification) {
-    const serverAfterFen = positionPair.afterFen || fen;
-    const serverUci = positionPair.uci || (String(target.from || "") + String(target.to || "") + String(target.promotion || ""));
-    if (!positionPair.fen || !serverAfterFen || !serverUci) return;
-    const serverRequestTag = OlyAutoAnno.fenKey(positionPair.fen) + "|" + OlyAutoAnno.fenKey(serverAfterFen) + "|" + serverUci;
-    if ((lpAutoServerRetryAt[id] || 0) > Date.now()) return;
-    if (lpAutoServerRequests[id] === serverRequestTag) return;
-    lpAutoServerRequests[id] = serverRequestTag;
-    window.OlympusMoveClassification.classifyMove({
-      module: "classroom", beforeFen: positionPair.fen, afterFen: serverAfterFen,
-      uci: serverUci, previousMove: positionPair.previousMove || lpAutoPreviousMove(target),
-      contextId: String(target.targetId || "classroom")
-    }).then(result => {
-      if (window.OlympusMoveClassification.getMode("classroom") !== "server" || !OlyAutoAnno.cfg.lp || !isAdmin) { delete lpAutoServerRequests[id]; return; }
-      const currentTarget = window.lpLiveCurrentTarget;
-      if (!currentTarget || currentTarget.targetId !== id || currentTarget.from !== target.from || currentTarget.to !== target.to) { delete lpAutoServerRequests[id]; return; }
-      if (currentTarget.fen && OlyAutoAnno.fenKey(currentTarget.fen) !== OlyAutoAnno.fenKey(serverAfterFen)) { delete lpAutoServerRequests[id]; return; }
-      let currentState = lpAutoOwn[id];
-      const currentAnnotation = window.lpLiveAnnotations[id] || null;
-      if (currentState && currentState.locked) return;
-      if (currentState && currentAnnotation !== currentState.auto) { currentState.locked = true; return; }
-      if (!currentState && currentAnnotation) return;
-      if (!currentState) { currentState = { auto: null, locked: false }; lpAutoOwn[id] = currentState; }
-      const key = olympusStabilizeTrickyAnnotation(currentState, result.classificationKey);
-      if (key === currentAnnotation) { currentState.auto = key; }
-      else {
-        if (key) window.lpLiveAnnotations[id] = key;
-        else delete window.lpLiveAnnotations[id];
-        currentState.auto = key;
-        try { window.renderLiveMoveAnnotation(currentTarget); } catch (e) {}
-        lpAutoBroadcast(currentTarget, key);
-      }
-      delete lpAutoServerRetryAt[id];
-      const label = result.response && result.response.displayLabel || (key === "interesting" ? "Tricky" : key === "Inaccuracy" ? "Inaccuracy" : key ? (key.charAt(0).toUpperCase() + key.slice(1)) : "No annotation");
-      window.OlympusMoveClassification.setStatus("classroom", "Server Annotation: " + label + (result.cached ? " · cached" : ""), false);
-    }).catch(error => {
-      delete lpAutoServerRequests[id];
-      lpAutoServerRetryAt[id] = Date.now() + 2500;
-      window.OlympusMoveClassification.setStatus("classroom", "Server Annotation unavailable: " + (error && error.message ? error.message : "request failed") + ". Existing annotation preserved.", true);
-    });
-    return;
-  }
-
+  const bf = lpAutoFindBefore(target, fen);
+  if (!bf) return;
   const before = OlyAutoAnno.lookup(bf.fen);
   const after = OlyAutoAnno.lookup(fen);
   let key = OlyAutoAnno.classify(
