@@ -159035,7 +159035,10 @@ let studyPieceFilterMode = "all";
     studyBoard: "studyBoardWrapper",
     lpBoard: "lpBoardWrapper",
     // The Olympus AI / Play vs Bot board owns an independent result overlay.
-    computerBoard: "computerBoardWrapper"
+    computerBoard: "computerBoardWrapper",
+    // The assignment/admin PGN viewer owns its own annotation portal inside
+    // its board container; it never shares Study or Classroom overlay state.
+    pgnViewerBoard: "pgnViewerBoard"
   };
 
   function getAnnotationPortal(boardEl, create = false) {
@@ -159149,6 +159152,16 @@ let studyPieceFilterMode = "all";
       return window.createOlympusVsBotResultSquareLayer(
         squareEl,
         vsBotResultSide[1] + "-" + vsBotResultSide[2]
+      ) || squareEl;
+    }
+
+    const pgnViewerResultSide = /^pgn-viewer-(draw|resign|mate)-result-(white|black)$/.exec(String(targetId || ""));
+    if (pgnViewerResultSide && typeof window.createOlympusPGNViewerResultSquareLayer === "function") {
+      // Assignment PGN Viewer result markers are independent per king and
+      // cannot replace the single-move annotation layer.
+      return window.createOlympusPGNViewerResultSquareLayer(
+        squareEl,
+        pgnViewerResultSide[1] + "-" + pgnViewerResultSide[2]
       ) || squareEl;
     }
 
@@ -159314,6 +159327,49 @@ let studyPieceFilterMode = "all";
     }
   };
 
+  // Assignment PGN Viewer end-result markers get a separate square layer
+  // for each king, allowing Draw to animate both kings at the same time.
+  window.createOlympusPGNViewerResultSquareLayer = function (squareEl, key) {
+    try {
+      if (!squareEl || !key) return null;
+      const boardEl = squareEl.closest("#pgnViewerBoard");
+      if (!boardEl) return null;
+
+      const portal = getAnnotationPortal(boardEl, true);
+      if (!portal) return null;
+
+      const safeKey = String(key).replace(/[^a-z0-9-]/gi, "");
+      let layer = portal.querySelector(
+        ':scope > .olympus-pgn-viewer-result-square[data-result-key="' + safeKey + '"]'
+      );
+      if (!layer) {
+        layer = document.createElement("div");
+        layer.className = "olympus-pgn-viewer-result-square";
+        layer.dataset.resultKey = safeKey;
+        layer.style.cssText = `
+          position:absolute;
+          display:block;
+          overflow:visible;
+          pointer-events:none;
+          z-index:2;
+          margin:0;
+          padding:0;
+          border:0;
+        `;
+        portal.appendChild(layer);
+      } else {
+        layer.replaceChildren();
+      }
+
+      layer.__olympusSquareElement = squareEl;
+      if (typeof portal.__olympusUpdate === "function") portal.__olympusUpdate();
+      return layer;
+    } catch (error) {
+      console.warn("PGN Viewer result annotation layer could not be created:", error);
+      return null;
+    }
+  };
+
   function removeAnnotationPortal(boardEl) {
     if (!boardEl || !ANNOTATION_PORTAL_CONFIG[boardEl.id]) return;
     const wrapper = document.getElementById(ANNOTATION_PORTAL_CONFIG[boardEl.id]);
@@ -159356,7 +159412,8 @@ let studyPieceFilterMode = "all";
       child.classList && (
         child.classList.contains("olympus-study-draw-result-square") ||
         child.classList.contains("olympus-live-result-square") ||
-        child.classList.contains("olympus-vsbot-result-square")
+        child.classList.contains("olympus-vsbot-result-square") ||
+        child.classList.contains("olympus-pgn-viewer-result-square")
       )
     );
     if (!hasResultLayer) {
@@ -225438,7 +225495,15 @@ const PGN_VIEWER = {
 
   chapterNames: [],
 
-  currentChapterName: ""
+  currentChapterName: "",
+
+  // Result metadata belongs only to this Assignment/Admin PGN Viewer.
+  result: "",
+  finalFen: "",
+  resultInfo: null,
+  annotationRenderToken: 0,
+  resultTimer: null,
+  endResultMarkerEls: []
 };
 
 
@@ -225967,185 +226032,65 @@ console.log(
    studyAnnotations
 ========================================== */
 
-function extractPGNViewerAnnotations(
-  pgn,
-  moveCount
-) {
+function extractPGNViewerAnnotations(pgn, moveCount) {
+  const empty = new Array(Math.max(0, Number(moveCount) || 0)).fill(null);
+  const source = String(pgn || "").replace(/^\uFEFF/, "");
 
-  const annotations =
-    new Array(
-      moveCount
-    ).fill(null);
-
-
-  /*
-   * Remove PGN headers.
-   *
-   * Example:
-   *
-   * [ChapterName "Chapter 1"]
-   * [FEN "..."]
-   *
-   * These are not moves.
-   */
-
-  let mainline =
-    String(pgn || "")
-      .replace(
-        /\[[^\]]*\]/g,
-        " "
-      );
-
-
-  /*
-   * Remove comments.
-   *
-   * Example:
-   *
-   * {This is a comment}
-   */
-
-  mainline =
-    mainline.replace(
-      /\{[^}]*\}/g,
-      " "
-    );
-
-
-  /*
-   * Remove semicolon comments.
-   */
-
-  mainline =
-    mainline.replace(
-      /;[^\r\n]*/g,
-      " "
-    );
-
-
-  /*
-   * Remove PGN variations.
-   *
-   * This removes:
-   *
-   * (1... c5 2. Nf3)
-   *
-   * while keeping the MAINLINE.
-   */
-
-  let previousLength;
-
-  do {
-
-    previousLength =
-      mainline.length;
-
-    mainline =
-      mainline.replace(
-        /\([^()]*\)/g,
-        " "
-      );
-
-  } while (
-    mainline.length !==
-    previousLength
-  );
-
-
-  /*
-   * Tokenize:
-   *
-   * - move numbers
-   * - NAGs
-   * - SAN moves
-   */
-
-  const tokens =
-    mainline.match(
-      /\$\d+|\d+\.(?:\.\.)?|O-O-O|O-O|[KQRBN]?[a-h]?[1-8]?x?[a-h][1-8](?:=[QRBN])?[+#]?/g
-    ) || [];
-
-
-  let moveIndex =
-    -1;
-
-
-  tokens.forEach(
-    token => {
-
-      /*
-       * Ignore:
-       *
-       * 1.
-       * 1...
-       * 2.
-       * etc.
-       */
-
-      if (
-        /^\d+\.(?:\.\.)?$/.test(
-          token
-        )
-      ) {
-
-        return;
-
-      }
-
-
-      /*
-       * 🎯 NAG FOUND
-       */
-
-      if (
-        token.startsWith("$")
-      ) {
-
-        const annotation =
-          typeof nagToAnnotation !==
-            "undefined"
-            ? (
-                nagToAnnotation[token] ||
-                null
-              )
-            : null;
-
-
-        /*
-         * Attach NAG to the move
-         * immediately before it.
-         */
-
-        if (
-          moveIndex >= 0 &&
-          moveIndex < moveCount
-        ) {
-
-          annotations[
-            moveIndex
-          ] =
-            annotation;
-
+  // Reuse the same tokenizer and NAG mapping as the MP4 main-line/variation
+  // planner. This covers numeric NAGs and symbolic suffixes (!, !!, ?!, etc.)
+  // while keeping comments and side variations out of the mainline sequence.
+  try {
+    const body = source
+      .replace(/\r\n?/g, "\n")
+      .replace(/^\s*\[[A-Za-z0-9_]+\s+"(?:\\.|[^"\\])*"\]\s*$/gm, " ")
+      .replace(/^%.*$/gm, " ");
+    if (typeof pgnMp4Tokenize === "function" && typeof pgnMp4BuildTree === "function") {
+      const tree = pgnMp4BuildTree(pgnMp4Tokenize(body));
+      const mainline = Array.isArray(tree && tree.moves) ? tree.moves : [];
+      return empty.map((_value, index) => {
+        const node = mainline[index];
+        if (!node || !Array.isArray(node.nags)) return null;
+        for (const nag of node.nags) {
+          const key = nagToAnnotation && nagToAnnotation["$" + nag];
+          if (key && studyAnnotations && studyAnnotations[key]) return key;
         }
-
-        return;
-      }
-
-
-      /*
-       * 🎯 NORMAL CHESS MOVE
-       */
-
-      moveIndex++;
-
+        return null;
+      });
     }
-  );
+  } catch (error) {
+    console.warn("PGN Viewer shared NAG parser fallback:", error);
+  }
 
+  // Conservative fallback for older load orders: parse the mainline numeric
+  // NAG stream while stripping headers/comments/variations.
+  let mainline = source
+    .replace(/\[[^\]]*\]/g, " ")
+    .replace(/\{[^}]*\}/g, " ")
+    .replace(/;[^\r\n]*/g, " ");
+  let previous;
+  do {
+    previous = mainline;
+    mainline = mainline.replace(/\([^()]*\)/g, " ");
+  } while (mainline !== previous);
 
-  return annotations;
-
+  const tokens = mainline.match(/\$\d+|\d+\.(?:\.\.)?|O-O-O|O-O|(?:[KQRBN]?[a-h]?[1-8]?x?[a-h][1-8](?:=[QRBN])?[+#]?)[!?]{0,2}|[KQRBN]?[a-h]?[1-8]?x?[a-h][1-8](?:=[QRBN])?[+#]?/g) || [];
+  let moveIndex = -1;
+  tokens.forEach(token => {
+    if (/^\d+\.(?:\.\.)?$/.test(token)) return;
+    if (token.startsWith("$")) {
+      const key = nagToAnnotation && nagToAnnotation[token];
+      if (moveIndex >= 0 && moveIndex < empty.length && key) empty[moveIndex] = key;
+      return;
+    }
+    const glyph = token.match(/([!?]{1,2})$/);
+    const glyphToNag = { "!": "$1", "?": "$2", "!!": "$3", "??": "$4", "!?": "$5", "?!": "$6" };
+    moveIndex++;
+    if (glyph && moveIndex >= 0 && moveIndex < empty.length) {
+      empty[moveIndex] = nagToAnnotation[glyphToNag[glyph[1]]] || empty[moveIndex];
+    }
+  });
+  return empty;
 }
-
 
 /*
  * 🔥 Store annotations for this chapter.
@@ -226157,6 +226102,16 @@ PGN_VIEWER.annotationHistory =
     moves.length
   );
 
+// Capture the actual PGN result and final board position once, using the
+// viewer's private temporary game. No Study/Classroom/live game object is read
+// or mutated by the Assignment PGN Viewer.
+PGN_VIEWER.result = getPGNViewerResultToken(raw);
+PGN_VIEWER.finalFen = tempGame.fen();
+PGN_VIEWER.resultInfo = getPGNViewerEndResultInfo(
+  PGN_VIEWER.result,
+  PGN_VIEWER.finalFen
+);
+PGN_VIEWER.endResultMarkerEls = [];
 
 console.log(
   "🎯 PGN Viewer annotations:",
@@ -226360,20 +226315,295 @@ if (
 ===================================================== */
 
 function clearPGNViewerAnnotationMarker() {
+  const boardEl = document.getElementById("pgnViewerBoard");
+  if (PGN_VIEWER.resultTimer) {
+    clearTimeout(PGN_VIEWER.resultTimer);
+    PGN_VIEWER.resultTimer = null;
+  }
+  PGN_VIEWER.annotationRenderToken = (Number(PGN_VIEWER.annotationRenderToken) || 0) + 1;
+  PGN_VIEWER.endResultMarkerEls = [];
 
-  const boardEl =
-    document.getElementById("pgnViewerBoard");
+  // Cancel only the PGN Viewer board's shared reveal runs. Study, Classroom,
+  // Olympus AI and all other board scopes remain untouched.
+  if (boardEl && typeof window.cancelOlympusAnnotationRevealForBoard === "function") {
+    window.cancelOlympusAnnotationRevealForBoard(boardEl);
+  }
 
   if (!boardEl) return;
-
-  boardEl
-    .querySelectorAll(
-      ".pgn-viewer-annotation-marker, .olympus-anno-reveal"
-    )
-    .forEach(el => el.remove());
-
+  boardEl.querySelectorAll(
+    ".pgn-viewer-annotation-marker, .pgn-viewer-result-marker, .olympus-anno-reveal, .olympus-pgn-viewer-result-square"
+  ).forEach(el => el.remove());
 }
 
+function getPGNViewerResultToken(pgn) {
+  const source = String(pgn || "");
+  const header = /^[\t ]*\[Result\s+"([^"\r\n]+)"\s*\]/im.exec(source);
+  if (header) return String(header[1] || "").trim();
+
+  let moveText = source
+    .replace(/^\uFEFF/, "")
+    .replace(/^[\t ]*\[[^\]\r\n]*\][\t ]*$/gm, " ")
+    .replace(/^%.*$/gm, " ")
+    .replace(/\{[^}]*\}/g, " ")
+    .replace(/;[^\r\n]*/g, " ");
+  let previous;
+  do {
+    previous = moveText;
+    moveText = moveText.replace(/\([^()]*\)/g, " ");
+  } while (moveText !== previous);
+
+  const terminal = /(?:^|\s)(1\/2-1\/2|1-0|0-1|\*)\s*$/.exec(moveText);
+  return terminal ? terminal[1] : "";
+}
+
+function getPGNViewerEndResultInfo(result, finalFen) {
+  const resultToken = String(result || "").trim();
+  const fen = String(finalFen || "").trim();
+  if (!fen) return null;
+
+  let isMate = null;
+  try {
+    if (typeof isStudyFenCheckmate === "function") {
+      isMate = isStudyFenCheckmate(fen);
+    } else if (typeof Chess === "function") {
+      const probe = new Chess();
+      const loaded = probe.load(fen);
+      if (loaded !== false) {
+        if (typeof probe.in_checkmate === "function") isMate = !!probe.in_checkmate();
+        else if (typeof probe.isCheckmate === "function") isMate = !!probe.isCheckmate();
+      }
+    }
+  } catch (_) {
+    isMate = null;
+  }
+
+  // The explicit PGN draw result is authoritative for a recorded draw.
+  if (resultToken === "1/2-1/2") {
+    return { type: "draw", result: resultToken, finalFen: fen, losingSide: null };
+  }
+
+  if (resultToken === "1-0" || resultToken === "0-1") {
+    const losingSide = resultToken === "1-0" ? "black" : "white";
+    if (isMate === true) {
+      return { type: "mate", result: resultToken, finalFen: fen, losingSide };
+    }
+    if (isMate === false) {
+      // Match the Study convention: decisive non-checkmate PGN result = resign.
+      return { type: "resign", result: resultToken, finalFen: fen, losingSide };
+    }
+    return null; // Do not guess if the final FEN cannot be verified.
+  }
+
+  // A broadcast/import PGN may temporarily retain '*' at a terminal mate.
+  // The actual checkmated FEN is enough to show the Mate badge.
+  if (isMate === true) {
+    const turn = fen.split(/\s+/)[1] || "";
+    const losingSide = turn === "w" ? "white" : turn === "b" ? "black" : null;
+    if (losingSide) return { type: "mate", result: resultToken || "*", finalFen: fen, losingSide };
+  }
+  return null;
+}
+
+function getPGNViewerAnnotationColor(annotationData, fallback = "#19c8e8") {
+  try {
+    const className = String(annotationData && annotationData.class || "").trim();
+    if (!className) return fallback;
+    const probe = document.createElement("span");
+    probe.className = className;
+    probe.style.cssText = "position:absolute;visibility:hidden;pointer-events:none;";
+    document.body.appendChild(probe);
+    const color = getComputedStyle(probe).color || fallback;
+    probe.remove();
+    return color;
+  } catch (_) {
+    return fallback;
+  }
+}
+
+function renderPGNViewerEndResultMarkers(renderToken) {
+  const boardEl = document.getElementById("pgnViewerBoard");
+  const info = PGN_VIEWER.resultInfo;
+  if (!boardEl || !info || !PGN_VIEWER.game) return;
+  if (renderToken != null && renderToken !== PGN_VIEWER.annotationRenderToken) return;
+
+  const atFinalMove = PGN_VIEWER.currentMove === PGN_VIEWER.totalMoves;
+  const currentFen = String(PGN_VIEWER.game.fen() || "");
+  if (!atFinalMove || currentFen !== String(PGN_VIEWER.finalFen || info.finalFen || "")) return;
+
+  const kings = typeof getStudyKingSquaresFromFen === "function"
+    ? getStudyKingSquaresFromFen(currentFen)
+    : [];
+  const targets = info.type === "draw"
+    ? kings.filter(king => king.side === "white" || king.side === "black")
+    : kings.filter(king => king.side === info.losingSide);
+  if (!targets.length || (info.type === "draw" && targets.length !== 2)) return;
+
+  const config = info.type === "draw"
+    ? { symbol: "=", label: "Draw", class: "anno-equal", color: "#ff7ab8", drawResultSequence: true }
+    : info.type === "mate"
+      ? { symbol: "#", label: "Mate", class: "anno-blunder", color: "#ff1744", drawResultSequence: false }
+      : { symbol: "⚑", label: "Resign", class: "anno-blunder", color: "#ff1744", drawResultSequence: false };
+
+  const annotationData = {
+    symbol: config.symbol,
+    label: config.label,
+    class: config.class,
+    animationFontSize: "clamp(42px, 7vw, 76px)"
+  };
+  const colorProbe = document.createElement("span");
+  colorProbe.className = config.class;
+  colorProbe.style.cssText = "position:absolute;visibility:hidden;pointer-events:none;";
+  document.body.appendChild(colorProbe);
+  const badgeColor = getComputedStyle(colorProbe).color || config.color;
+  colorProbe.remove();
+
+  targets.forEach(king => {
+    const squareEl = boardEl.querySelector(".square-" + king.square);
+    if (!squareEl) return;
+
+    const marker = document.createElement("div");
+    marker.className = "study-move-marker pgn-viewer-result-marker " + config.class;
+    marker.dataset.annotation = info.type + "-result";
+    marker.dataset.positionFen = currentFen;
+    marker.dataset.targetSquare = king.square;
+    marker.dataset.losingSide = info.losingSide || "both";
+    marker.textContent = config.symbol;
+    marker.title = "Game result: " + config.label;
+    marker.setAttribute("aria-label", "Game result: " + config.label);
+    marker.style.background = badgeColor;
+    marker.style.color = "#ffffff";
+    marker.style.cssText += `
+      position:absolute;top:0;right:0;transform:translate(40%,-40%);
+      width:36px;height:36px;border-radius:50%;font-weight:900;
+      font-size:22px;line-height:34px;display:flex;align-items:center;
+      justify-content:center;text-align:center;pointer-events:none;
+      box-shadow:0 0 3px rgba(0,0,0,.6);z-index:999;
+    `;
+
+    const targetId = "pgn-viewer-" + info.type + "-result-" + king.side;
+    if (typeof window.playOlympusAnnotationReveal === "function") {
+      window.playOlympusAnnotationReveal(
+        squareEl,
+        annotationData,
+        badgeColor,
+        marker,
+        targetId,
+        {
+          parallel: true,
+          scopeTarget: boardEl,
+          drawResultSequence: config.drawResultSequence
+        }
+      );
+    } else {
+      const layer = typeof window.createOlympusPGNViewerResultSquareLayer === "function"
+        ? window.createOlympusPGNViewerResultSquareLayer(squareEl, info.type + "-" + king.side)
+        : null;
+      if (layer) layer.appendChild(marker);
+      else { squareEl.style.position = "relative"; squareEl.appendChild(marker); }
+    }
+    PGN_VIEWER.endResultMarkerEls.push(marker);
+  });
+}
+
+function schedulePGNViewerEndResultAfterMoveAnnotation(renderToken, hasMoveAnnotation) {
+  const info = PGN_VIEWER.resultInfo;
+  if (!info || PGN_VIEWER.currentMove !== PGN_VIEWER.totalMoves) return;
+
+  const delay = hasMoveAnnotation
+    ? (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 1550)
+    : 0;
+  const render = () => {
+    PGN_VIEWER.resultTimer = null;
+    if (renderToken !== PGN_VIEWER.annotationRenderToken) return;
+    renderPGNViewerEndResultMarkers(renderToken);
+  };
+  if (delay > 0) PGN_VIEWER.resultTimer = setTimeout(render, delay);
+  else render();
+}
+
+function showPGNViewerAnnotationMarker(moveIndex) {
+  clearPGNViewerAnnotationMarker();
+  const renderToken = PGN_VIEWER.annotationRenderToken;
+  const boardEl = document.getElementById("pgnViewerBoard");
+  if (!boardEl) return;
+
+  const annotation = moveIndex >= 0 && Array.isArray(PGN_VIEWER.annotationHistory)
+    ? PGN_VIEWER.annotationHistory[moveIndex]
+    : null;
+
+  if (!annotation) {
+    schedulePGNViewerEndResultAfterMoveAnnotation(renderToken, false);
+    return;
+  }
+
+  const annotationData = typeof studyAnnotations !== "undefined"
+    ? studyAnnotations[annotation]
+    : null;
+  const move = PGN_VIEWER.moveObjectHistory[moveIndex];
+  if (!annotationData || !move || !move.to) {
+    schedulePGNViewerEndResultAfterMoveAnnotation(renderToken, false);
+    return;
+  }
+
+  const targetSquare = boardEl.querySelector('[data-square="' + move.to + '"]');
+  if (!targetSquare) {
+    console.warn("PGN Viewer square not found:", move.to);
+    schedulePGNViewerEndResultAfterMoveAnnotation(renderToken, false);
+    return;
+  }
+
+  // Read the exact Study CSS color for the NAG instead of a separate viewer map.
+  const fallbackColors = {
+    brilliant: "#00e5ff", good: "#4caf50", interesting: "#9c27b0",
+    Inaccuracy: "#ff9800", mistake: "#ff7043", blunder: "#ff1744",
+    only: "#9c27b0", zugzwang: "#9c27b0", equal: "#ff7ab8", unclear: "#ff7ab8",
+    slightWhite: "#8bc34a", slightBlack: "#8bc34a", betterWhite: "#4caf50",
+    betterBlack: "#4caf50", winningWhite: "#8bc34a", winningBlack: "#8bc34a"
+  };
+  const badgeColor = getPGNViewerAnnotationColor(
+    annotationData,
+    fallbackColors[annotation] || "#19c8e8"
+  );
+
+  const badge = document.createElement("div");
+  badge.className = "pgn-viewer-annotation-marker study-move-marker " + annotationData.class;
+  badge.textContent = annotationData.symbol || "";
+  badge.title = annotationData.label || "";
+  badge.dataset.annotation = annotation;
+  badge.dataset.moveIndex = String(moveIndex);
+  badge.style.cssText = `
+    position:absolute;top:0;right:0;transform:translate(40%,-40%);
+    width:36px;height:36px;border-radius:50%;background:${badgeColor};
+    color:#ffffff;display:flex;align-items:center;justify-content:center;
+    font-family:Arial,sans-serif;font-size:22px;font-weight:900;line-height:1;
+    text-align:center;box-shadow:0 2px 6px rgba(0,0,0,.45);
+    border:2px solid rgba(255,255,255,.18);z-index:99999;
+    pointer-events:none;user-select:none;
+  `;
+
+  targetSquare.style.position = "relative";
+  if (typeof window.playOlympusAnnotationReveal === "function") {
+    window.playOlympusAnnotationReveal(
+      targetSquare,
+      annotationData,
+      badgeColor,
+      badge,
+      "pgn-viewer-move-" + (moveIndex + 1),
+      { scopeTarget: boardEl }
+    );
+  } else {
+    targetSquare.appendChild(badge);
+  }
+
+  console.log("PGN Viewer Study-style annotation:", {
+    moveIndex, move: move.san, square: move.to, annotation,
+    symbol: annotationData.symbol, color: badgeColor
+  });
+
+  // On the final ply, show the end-result animation only after the normal
+  // move NAG reveal has completed. The end result then owns its own layer.
+  schedulePGNViewerEndResultAfterMoveAnnotation(renderToken, true);
+}
 
 /* =====================================================
    🎯 PGN VIEWER / GIF / MP4 ORIENTATION
@@ -226449,156 +226679,6 @@ function getPGNViewerOrientation(
 
 
   return "white";
-}
-
-
-/* =====================================================
-   🎯 PGN VIEWER — STUDY STYLE ANNOTATION BADGE
-
-   Matches the Study board appearance:
-
-   • Circular blue/cyan badge
-   • Annotation symbol inside
-   • Upper-right of destination square
-   • Slightly overlaps the piece
-   • Same annotation symbols from studyAnnotations
-===================================================== */
-
-function showPGNViewerAnnotationMarker(moveIndex) {
-
-  clearPGNViewerAnnotationMarker();
-
-  if (
-    moveIndex < 0 ||
-    !Array.isArray(PGN_VIEWER.annotationHistory)
-  ) {
-    return;
-  }
-
-  const annotation =
-    PGN_VIEWER.annotationHistory[moveIndex];
-
-  if (!annotation) return;
-
-  if (typeof studyAnnotations === "undefined") {
-    console.warn("⚠️ studyAnnotations unavailable.");
-    return;
-  }
-
-  const annotationData =
-    studyAnnotations[annotation];
-
-  if (!annotationData) return;
-
-  const move =
-    PGN_VIEWER.moveObjectHistory[moveIndex];
-
-  if (!move || !move.to) return;
-
-  const boardEl =
-    document.getElementById("pgnViewerBoard");
-
-  if (!boardEl) return;
-
-  const targetSquare =
-    boardEl.querySelector(
-      `[data-square="${move.to}"]`
-    );
-
-  if (!targetSquare) {
-    console.warn(
-      "⚠️ PGN Viewer square not found:",
-      move.to
-    );
-    return;
-  }
-
-  const PGN_VIEWER_ANNOTATION_COLORS = {
-    brilliant: "#00e5ff",
-    good: "#4caf50",
-    interesting: "#9c27b0",
-    Inaccuracy: "#ff9800",
-    mistake: "#ff7043",
-    blunder: "#ff1744",
-    only: "#9c27b0",
-    zugzwang: "#9c27b0",
-    equal: "#ff7ab8",
-    unclear: "#ff7ab8",
-    slightWhite: "#8bc34a",
-    slightBlack: "#8bc34a",
-    betterWhite: "#4caf50",
-    betterBlack: "#4caf50",
-    winningWhite: "#8bc34a",
-    winningBlack: "#8bc34a"
-  };
-
-  const badgeColor =
-    PGN_VIEWER_ANNOTATION_COLORS[annotation] ||
-    "#19c8e8";
-
-  // Keep the original circular marker as the final state.
-  const badge =
-    document.createElement("div");
-
-  badge.className =
-    "pgn-viewer-annotation-marker";
-
-  badge.textContent =
-    annotationData.symbol || "";
-
-  badge.title =
-    annotationData.label || "";
-
-  const squareRect =
-    targetSquare.getBoundingClientRect();
-
-  const badgeSize =
-    Math.max(28, squareRect.width * 0.38);
-
-  badge.style.cssText = `
-    position: absolute;
-    top: 0;
-    right: 0;
-    transform: translate(40%, -40%);
-    width: ${badgeSize}px;
-    height: ${badgeSize}px;
-    border-radius: 50%;
-    background: ${badgeColor};
-    color: #ffffff;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    font-family: Arial, sans-serif;
-    font-size: ${Math.max(17, squareRect.width * 0.28)}px;
-    font-weight: 900;
-    line-height: 1;
-    text-align: center;
-    box-shadow: 0 2px 6px rgba(0,0,0,.45);
-    border: 2px solid rgba(255,255,255,.18);
-    z-index: 99999;
-    pointer-events: none;
-    user-select: none;
-  `;
-
-  targetSquare.style.position = "relative";
-
-  window.playOlympusAnnotationReveal(
-    targetSquare,
-    annotationData,
-    badgeColor,
-    badge
-  );
-
-  console.log(
-    "🎯 PGN animated annotation:",
-    {
-      moveIndex,
-      move: move.san,
-      square: move.to,
-      annotation,
-      symbol: annotationData.symbol
-    }
-  );
 }
 
 
@@ -227346,10 +227426,10 @@ const squareY =
 
 
     const badgeColor =
-      EXPORT_ANNOTATION_COLORS[
-        annotation
-      ] ||
-      "#19c8e8";
+      getPGNViewerAnnotationColor(
+        annotationData,
+        EXPORT_ANNOTATION_COLORS[annotation] || "#19c8e8"
+      );
 
 
     /* ==========================================
@@ -227453,149 +227533,443 @@ const squareY =
    Used by GIF and MP4 export
 ===================================================== */
 
-window.drawPGNExportAnnotationRevealFrame =
-function(ctx, annotation, move, square, boardTop, progress) {
+/* =====================================================
+   🎬 SHARED STUDY / CLASSROOM / PGN EXPORT REVEAL SPEC
 
-  if (!ctx || !annotation || !move || !move.to) return;
+   The DOM viewer uses window.playOlympusAnnotationReveal().
+   GIF and MP4 sample the same keyframe offsets, easing curves,
+   layer order, geometry, colors and 1500 ms timeline here.
+   Only the drawing backend differs (Canvas for encoded frames).
+===================================================== */
 
-  if (typeof studyAnnotations === "undefined") return;
+const PGN_EXPORT_REVEAL_SPEC = Object.freeze({
+  durationMs: 1500,
+  tint: Object.freeze({ peak: 0.85, riseEnd: 0.17, holdEnd: 0.60 }),
+  symbol: Object.freeze({
+    popEnd: 0.20,
+    holdEnd: 0.60,
+    exitEnd: 1.00,
+    exitLeft: 0.86,
+    exitTop: 0.14,
+    exitScale: 0.35,
+    popEasing: Object.freeze([0.34, 1.56, 0.64, 1]),
+    exitEasing: Object.freeze([0.65, 0, 0.35, 1])
+  }),
+  pill: Object.freeze({
+    top: -0.20,
+    riseEnd: 0.15,
+    holdEnd: 0.60,
+    fadeEnd: 0.85,
+    resultHoldEnd: 0.58,
+    resultFadeEnd: 0.76,
+    startTranslateY: -0.30,
+    holdTranslateY: -0.50,
+    endTranslateY: -0.60,
+    startScale: 0.85,
+    endScale: 0.95
+  }),
+  marker: Object.freeze({ fadeStart: 0.70, drawFadeStart: 0.80, drawFadeEnd: 0.94 })
+});
 
-  const annotationData =
-    studyAnnotations[annotation];
+let pgnExportRevealMetricsCache = null;
 
-  if (!annotationData) return;
+function getPGNExportRevealMetrics(outputSquare) {
+  const boardEl = document.getElementById("pgnViewerBoard");
+  let sourceSquare = 0;
+  try {
+    const firstSquare = boardEl && boardEl.querySelector("[data-square]");
+    if (firstSquare) sourceSquare = firstSquare.getBoundingClientRect().width || 0;
+    if (!sourceSquare && boardEl) sourceSquare = (boardEl.getBoundingClientRect().width || 0) / 8;
+  } catch (_) {}
+  if (!(sourceSquare > 0)) sourceSquare = Number(outputSquare) || 75;
 
-  const COLORS = {
-    brilliant: "#00e5ff",
-    good: "#4caf50",
-    interesting: "#9c27b0",
-    Inaccuracy: "#ff9800",
-    mistake: "#ff7043",
-    blunder: "#ff1744",
-    only: "#9c27b0",
-    zugzwang: "#9c27b0",
-    equal: "#ff7ab8",
-    unclear: "#ff7ab8",
-    slightWhite: "#8bc34a",
-    slightBlack: "#8bc34a",
-    betterWhite: "#4caf50",
-    betterBlack: "#4caf50",
-    winningWhite: "#8bc34a",
-    winningBlack: "#8bc34a"
+  const viewportW = Number(window.innerWidth) || 1024;
+  const key = [Number(outputSquare).toFixed(3), sourceSquare.toFixed(3), viewportW].join("|");
+  if (pgnExportRevealMetricsCache && pgnExportRevealMetricsCache.key === key) {
+    return pgnExportRevealMetricsCache.value;
+  }
+
+  const readCssPx = (fontSize, fallback) => {
+    let probe = null;
+    try {
+      probe = document.createElement("span");
+      probe.style.cssText = "position:fixed;left:-10000px;top:-10000px;visibility:hidden;pointer-events:none;font-family:Arial,sans-serif;line-height:1;";
+      probe.style.fontSize = fontSize;
+      document.body.appendChild(probe);
+      const value = parseFloat(getComputedStyle(probe).fontSize);
+      return Number.isFinite(value) && value > 0 ? value : fallback;
+    } catch (_) {
+      return fallback;
+    } finally {
+      if (probe) probe.remove();
+    }
   };
 
-  const color = COLORS[annotation] || "#19c8e8";
+  const scale = (Number(outputSquare) || sourceSquare) / sourceSquare;
+  const symbolBase = readCssPx("clamp(42px, 7vw, 76px)", Math.max(42, Math.min(76, viewportW * 0.07)));
+  const pillBase = readCssPx("clamp(13px, 2vw, 21px)", Math.max(13, Math.min(21, viewportW * 0.02)));
+  let fontFamily = "Arial, sans-serif";
+  try { fontFamily = getComputedStyle(document.body).fontFamily || fontFamily; } catch (_) {}
 
-  progress = Math.max(0, Math.min(1, progress));
+  const value = {
+    scale,
+    sourceSquare,
+    symbolFont: symbolBase * scale,
+    pillFont: pillBase * scale,
+    pillHeight: (pillBase * 1.4 + 10) * scale,
+    pillPaddingX: 13 * scale,
+    pillPaddingY: 5 * scale,
+    pillRadius: 30 * scale,
+    fontFamily,
+    badgeSize: Math.max(28, sourceSquare * 0.38) * scale,
+    badgeFont: Math.max(17, sourceSquare * 0.28) * scale,
+    badgeBorder: 2 * scale
+  };
 
-  // At the end, draw the exact original export marker.
+  pgnExportRevealMetricsCache = { key, value };
+  return value;
+}
+
+function pgnExportClamp01(value) {
+  return Math.max(0, Math.min(1, Number(value) || 0));
+}
+
+function pgnExportCubicBezier(x1, y1, x2, y2, x) {
+  // Solve Bezier x(t)=x using bisection, then return y(t). This reproduces
+  // the exact CSS easing curves used by the shared Web Animations API reveal.
+  const sample = (a1, a2, t) => {
+    const inv = 1 - t;
+    return 3 * inv * inv * t * a1 + 3 * inv * t * t * a2 + t * t * t;
+  };
+  const target = pgnExportClamp01(x);
+  let lo = 0, hi = 1, t = target;
+  for (let i = 0; i < 22; i++) {
+    t = (lo + hi) / 2;
+    const bx = sample(x1, x2, t);
+    if (Math.abs(bx - target) < 1e-7) break;
+    if (bx < target) lo = t;
+    else hi = t;
+  }
+  return sample(y1, y2, t);
+}
+
+function pgnExportRoundRect(ctx, x, y, width, height, radius) {
+  const r = Math.max(0, Math.min(radius, width / 2, height / 2));
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + width - r, y);
+  ctx.quadraticCurveTo(x + width, y, x + width, y + r);
+  ctx.lineTo(x + width, y + height - r);
+  ctx.quadraticCurveTo(x + width, y + height, x + width - r, y + height);
+  ctx.lineTo(x + r, y + height);
+  ctx.quadraticCurveTo(x, y + height, x, y + height - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+function drawPGNExportFinalCircleBadge(ctx, squareName, symbol, color, square, boardTop, opacity = 1, options = {}) {
+  if (!ctx || !squareName) return;
+  const position = getPGNExportSquarePosition(squareName, square, boardTop);
+  const squareX = position.x - square / 2;
+  const squareY = position.y - square / 2;
+  const metrics = getPGNExportRevealMetrics(square);
+  // PGN Viewer end-result markers are fixed at 36px / 22px; ordinary NAG
+  // markers use the responsive size from showPGNViewerAnnotationMarker().
+  const isResultBadge = options.resultBadge === true;
+  const badgeSize = isResultBadge ? 36 * metrics.scale : metrics.badgeSize;
+  const badgeFont = isResultBadge ? 22 * metrics.scale : metrics.badgeFont;
+
+  // Match the DOM marker's top:0; right:0; transform:translate(40%,-40%).
+  const centerX = squareX + square - (badgeSize * 0.10);
+  const centerY = squareY + (badgeSize * 0.10);
+
+  ctx.save();
+  ctx.globalAlpha = pgnExportClamp01(opacity);
+  ctx.beginPath();
+  ctx.arc(centerX, centerY, badgeSize / 2, 0, Math.PI * 2);
+  ctx.fillStyle = color;
+  ctx.shadowColor = isResultBadge ? "rgba(0,0,0,0.6)" : "rgba(0,0,0,0.45)";
+  ctx.shadowBlur = (isResultBadge ? 3 : 6) * metrics.scale;
+  ctx.shadowOffsetX = 0;
+  ctx.shadowOffsetY = (isResultBadge ? 0 : 2) * metrics.scale;
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.shadowOffsetY = 0;
+  if (!isResultBadge) {
+    ctx.lineWidth = metrics.badgeBorder;
+    ctx.strokeStyle = "rgba(255,255,255,0.18)";
+    ctx.stroke();
+  }
+  ctx.fillStyle = "#ffffff";
+  ctx.font = `900 ${badgeFont}px Arial`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(symbol || "", centerX, centerY);
+  ctx.restore();
+}
+
+function drawPGNExportRevealSquareFrame(ctx, squareName, label, symbol, color, square, boardTop, progress, options = {}) {
+  if (!ctx || !squareName) return;
+  progress = pgnExportClamp01(progress);
+  const spec = PGN_EXPORT_REVEAL_SPEC;
+  const drawResultSequence = options.drawResultSequence === true;
+  const metrics = getPGNExportRevealMetrics(square);
+
   if (progress >= 1) {
-    window.drawPGNExportAnnotation(
-      ctx,
-      annotation,
-      move,
-      square,
-      boardTop
-    );
+    drawPGNExportFinalCircleBadge(ctx, squareName, symbol, color, square, boardTop, 1, { resultBadge: options.resultBadge === true });
     return;
   }
 
-  const position =
-    getPGNExportSquarePosition(
-      move.to,
-      square,
-      boardTop
-    );
-
+  const position = getPGNExportSquarePosition(squareName, square, boardTop);
   const squareX = position.x - square / 2;
   const squareY = position.y - square / 2;
+  const centerX = position.x;
+  const centerY = position.y;
+  const symbolExitEnd = drawResultSequence ? 0.80 : spec.symbol.exitEnd;
+  const pillHoldEnd = drawResultSequence ? spec.pill.resultHoldEnd : spec.pill.holdEnd;
+  const pillFadeEnd = drawResultSequence ? spec.pill.resultFadeEnd : spec.pill.fadeEnd;
+  const markerFadeStart = drawResultSequence ? spec.marker.drawFadeStart : spec.marker.fadeStart;
 
-  const eased =
-    1 - Math.pow(1 - progress, 3);
-
-  ctx.save();
-
-  // Full-square tint fades during the reveal.
-  ctx.globalAlpha = 0.30 * (1 - progress);
-  ctx.fillStyle = color;
-  ctx.fillRect(squareX, squareY, square, square);
-
-  // Annotation name pill.
-  const label = annotationData.label || "";
-  const pillHeight = Math.max(25, square * 0.40);
-  const pillFont = Math.max(12, square * 0.20);
-
-  ctx.font = `900 ${pillFont}px Arial`;
-
-  const pillWidth =
-    Math.max(
-      square * 0.9,
-      ctx.measureText(label).width + square * 0.34
-    );
-
-  let pillOpacity = 1;
-
-  if (progress > 0.65) {
-    pillOpacity = 1 - ((progress - 0.65) / 0.35);
+  // 1) Board-square tint: same linear Web Animations keyframes (0/.17/.60/1).
+  let tintAlpha = 0;
+  if (progress < spec.tint.riseEnd) {
+    tintAlpha = spec.tint.peak * (progress / spec.tint.riseEnd);
+  } else if (progress <= spec.tint.holdEnd) {
+    tintAlpha = spec.tint.peak;
+  } else {
+    tintAlpha = spec.tint.peak * (1 - (progress - spec.tint.holdEnd) / (1 - spec.tint.holdEnd));
   }
 
-  const pillCenterX = position.x;
-  const pillCenterY = squareY - square * 0.12 - progress * square * 0.10;
-  const pillX = pillCenterX - pillWidth / 2;
-  const pillY = pillCenterY - pillHeight / 2;
-  const radius = pillHeight / 2;
-
-  ctx.globalAlpha = Math.max(0, pillOpacity);
-  ctx.beginPath();
-  ctx.moveTo(pillX + radius, pillY);
-  ctx.lineTo(pillX + pillWidth - radius, pillY);
-  ctx.quadraticCurveTo(pillX + pillWidth, pillY, pillX + pillWidth, pillY + radius);
-  ctx.lineTo(pillX + pillWidth, pillY + pillHeight - radius);
-  ctx.quadraticCurveTo(pillX + pillWidth, pillY + pillHeight, pillX + pillWidth - radius, pillY + pillHeight);
-  ctx.lineTo(pillX + radius, pillY + pillHeight);
-  ctx.quadraticCurveTo(pillX, pillY + pillHeight, pillX, pillY + pillHeight - radius);
-  ctx.lineTo(pillX, pillY + radius);
-  ctx.quadraticCurveTo(pillX, pillY, pillX + radius, pillY);
-  ctx.closePath();
-
-  ctx.fillStyle = "#ffffff";
-  ctx.shadowColor = "rgba(0,0,0,0.20)";
-  ctx.shadowBlur = 8;
-  ctx.fill();
-  ctx.shadowBlur = 0;
-
-  ctx.fillStyle = color;
-  ctx.textAlign = "center";
-  ctx.textBaseline = "middle";
-  ctx.font = `900 ${pillFont}px Arial`;
-  ctx.fillText(label, pillCenterX, pillCenterY);
-
-  // Large symbol moves and shrinks into the upper-right corner.
-  const startX = squareX + square * 0.65;
-  const startY = squareY + square * 0.30;
-  const endX = squareX + square * 1.02;
-  const endY = squareY - square * 0.02;
-
-  const symbolX = startX + (endX - startX) * eased;
-  const symbolY = startY + (endY - startY) * eased;
-  const symbolScale = 1 - (0.35 * eased);
-  const symbolSize = Math.max(42, square * 0.95);
-
-  ctx.globalAlpha = 1;
-  ctx.translate(symbolX, symbolY);
-  ctx.scale(symbolScale, symbolScale);
-
-  ctx.fillStyle = color;
-  ctx.font = `1000 ${symbolSize}px Arial`;
-  ctx.textAlign = "center";
-  ctx.textBaseline = "middle";
-  ctx.shadowColor = "rgba(0,0,0,0.12)";
-  ctx.shadowBlur = 3;
-  ctx.fillText(annotationData.symbol || "", 0, 0);
-
+  ctx.save();
+  if (tintAlpha > 0) {
+    ctx.globalAlpha = pgnExportClamp01(tintAlpha);
+    ctx.fillStyle = color;
+    ctx.fillRect(squareX, squareY, square, square);
+  }
   ctx.restore();
+
+  // 2) Large white symbol: sample the exact DOM keyframes and CSS easing.
+  let symbolX = centerX;
+  let symbolY = centerY;
+  let symbolScale = 0;
+  let symbolOpacity = 1;
+
+  if (progress <= spec.symbol.popEnd) {
+    const local = progress / spec.symbol.popEnd;
+    symbolScale = pgnExportCubicBezier(
+      ...spec.symbol.popEasing,
+      local
+    );
+  } else if (progress <= spec.symbol.holdEnd) {
+    symbolScale = 1;
+  } else {
+    const local = pgnExportCubicBezier(
+      ...spec.symbol.exitEasing,
+      (progress - spec.symbol.holdEnd) / (symbolExitEnd - spec.symbol.holdEnd)
+    );
+    symbolX = centerX + square * (spec.symbol.exitLeft - 0.50) * local;
+    symbolY = centerY + square * (spec.symbol.exitTop - 0.50) * local;
+    symbolScale = 1 - ((1 - spec.symbol.exitScale) * local);
+    symbolOpacity = 1 - local;
+  }
+
+  if (symbolOpacity > 0.001 && symbolScale > 0.001) {
+    ctx.save();
+    ctx.globalAlpha = pgnExportClamp01(symbolOpacity);
+    ctx.translate(symbolX, symbolY);
+    ctx.scale(symbolScale, symbolScale);
+    ctx.fillStyle = "#ffffff";
+    ctx.font = `1000 ${metrics.symbolFont}px ${metrics.fontFamily}`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.shadowColor = "rgba(0,0,0,0.25)";
+    ctx.shadowBlur = 3 * metrics.scale;
+    ctx.shadowOffsetX = 0;
+    ctx.shadowOffsetY = 2 * metrics.scale;
+    ctx.fillText(symbol || "", 0, 0);
+    ctx.restore();
+  }
+
+  // 3) White label pill: same 0/.15/.60/.85 frames and transform values.
+  // DOM z-index is 3 (above the symbol's z-index 2), so it is drawn afterwards.
+  if (label) {
+    let pillOpacity = 0;
+    let pillTranslateY = spec.pill.startTranslateY;
+    let pillScale = spec.pill.startScale;
+
+    if (progress < spec.pill.riseEnd) {
+      const t = progress / spec.pill.riseEnd;
+      pillOpacity = t;
+      pillTranslateY = spec.pill.startTranslateY +
+        (spec.pill.holdTranslateY - spec.pill.startTranslateY) * t;
+      pillScale = spec.pill.startScale + (1 - spec.pill.startScale) * t;
+    } else if (progress <= pillHoldEnd) {
+      pillOpacity = 1;
+      pillTranslateY = spec.pill.holdTranslateY;
+      pillScale = 1;
+    } else if (progress < pillFadeEnd) {
+      const t = (progress - pillHoldEnd) / (pillFadeEnd - pillHoldEnd);
+      pillOpacity = 1 - t;
+      pillTranslateY = spec.pill.holdTranslateY +
+        (spec.pill.endTranslateY - spec.pill.holdTranslateY) * t;
+      pillScale = 1 + (spec.pill.endScale - 1) * t;
+    } else {
+      pillOpacity = 0;
+      pillTranslateY = spec.pill.endTranslateY;
+      pillScale = spec.pill.endScale;
+    }
+
+    if (pillOpacity > 0.001) {
+      ctx.save();
+      const fontSize = metrics.pillFont;
+      ctx.font = `900 ${fontSize}px ${metrics.fontFamily}`;
+      const pillWidth = ctx.measureText(label).width + metrics.pillPaddingX * 2;
+      const pillHeight = metrics.pillHeight;
+      const anchorY = squareY + square * spec.pill.top;
+      const pillCenterY = anchorY + (pillTranslateY + 0.5) * pillHeight;
+      const drawWidth = pillWidth * pillScale;
+      const drawHeight = pillHeight * pillScale;
+      const pillX = centerX - drawWidth / 2;
+      const pillY = pillCenterY - drawHeight / 2;
+
+      ctx.globalAlpha = pgnExportClamp01(pillOpacity);
+      ctx.shadowColor = "rgba(0,0,0,0.20)";
+      ctx.shadowBlur = 9 * metrics.scale;
+      ctx.shadowOffsetX = 0;
+      ctx.shadowOffsetY = 2 * metrics.scale;
+      pgnExportRoundRect(
+        ctx,
+        pillX,
+        pillY,
+        drawWidth,
+        drawHeight,
+        Math.min(metrics.pillRadius, drawHeight / 2)
+      );
+      ctx.fillStyle = "#ffffff";
+      ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.shadowOffsetY = 0;
+
+      ctx.fillStyle = color;
+      ctx.font = `900 ${fontSize * pillScale}px ${metrics.fontFamily}`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(label, centerX, pillCenterY);
+      ctx.restore();
+    }
+  }
+
+  // 4) Final circular marker: same finalMarker opacity keyframes and exact
+  // marker size/position as the Admin PGN Viewer DOM badge.
+  let badgeOpacity = 0;
+  const badgeFadeEnd = drawResultSequence ? spec.marker.drawFadeEnd : 1;
+  if (progress > markerFadeStart) {
+    badgeOpacity = (progress - markerFadeStart) / (badgeFadeEnd - markerFadeStart);
+  }
+  if (badgeOpacity > 0) {
+    drawPGNExportFinalCircleBadge(ctx, squareName, symbol, color, square, boardTop, badgeOpacity, { resultBadge: options.resultBadge === true });
+  }
+}
+
+// The stable badge shown underneath a final-result animation uses the same
+// size, position, border and symbol typography as the Admin PGN Viewer marker.
+window.drawPGNExportAnnotation = function(ctx, annotation, move, square, boardTop) {
+  if (!ctx || !annotation || !move || !move.to || typeof studyAnnotations === "undefined") return;
+  const annotationData = studyAnnotations[annotation];
+  if (!annotationData) return;
+  const fallbackColors = {
+    brilliant: "#00e5ff", good: "#4caf50", interesting: "#9c27b0",
+    Inaccuracy: "#ff9800", mistake: "#ff7043", blunder: "#ff1744",
+    only: "#9c27b0", zugzwang: "#9c27b0", equal: "#ff7ab8", unclear: "#ff7ab8",
+    slightWhite: "#8bc34a", slightBlack: "#8bc34a", betterWhite: "#4caf50",
+    betterBlack: "#4caf50", winningWhite: "#8bc34a", winningBlack: "#8bc34a"
+  };
+  const color = getPGNViewerAnnotationColor(annotationData, fallbackColors[annotation] || "#19c8e8");
+  drawPGNExportFinalCircleBadge(
+    ctx, move.to, annotationData.symbol || "", color, square, boardTop, 1
+  );
 };
 
+window.drawPGNExportAnnotationRevealFrame = function(ctx, annotation, move, square, boardTop, progress) {
+  if (!ctx || !annotation || !move || !move.to || typeof studyAnnotations === "undefined") return;
+  const annotationData = studyAnnotations[annotation];
+  if (!annotationData) return;
+  const fallbackColors = {
+    brilliant: "#00e5ff", good: "#4caf50", interesting: "#9c27b0",
+    Inaccuracy: "#ff9800", mistake: "#ff7043", blunder: "#ff1744",
+    only: "#9c27b0", zugzwang: "#9c27b0", equal: "#ff7ab8", unclear: "#ff7ab8",
+    slightWhite: "#8bc34a", slightBlack: "#8bc34a", betterWhite: "#4caf50",
+    betterBlack: "#4caf50", winningWhite: "#8bc34a", winningBlack: "#8bc34a"
+  };
+  const color = getPGNViewerAnnotationColor(annotationData, fallbackColors[annotation] || "#19c8e8");
+  drawPGNExportRevealSquareFrame(
+    ctx,
+    move.to,
+    annotationData.label || "",
+    annotationData.symbol || "",
+    color,
+    square,
+    boardTop,
+    progress,
+    { drawResultSequence: false }
+  );
+};
+
+// Draw / Resign / Mate reveal for GIF/MP4. These use exactly the same
+// 1500 ms keyframe model as the Study/Classroom DOM reveal.
+window.drawPGNExportResultRevealFrame = function(ctx, resultInfo, fen, square, boardTop, progress) {
+  if (!ctx || !resultInfo || !fen || typeof getStudyKingSquaresFromFen !== "function") return;
+  const kings = getStudyKingSquaresFromFen(fen);
+  if (!kings.length) return;
+
+  let config;
+  if (resultInfo.type === "draw") {
+    config = { label: "Draw", symbol: "=", class: "anno-equal", fallback: "#ff7ab8", drawResultSequence: true };
+  } else if (resultInfo.type === "resign") {
+    config = { label: "Resign", symbol: "⚑", class: "anno-blunder", fallback: "#ff1744", drawResultSequence: false };
+  } else if (resultInfo.type === "mate") {
+    config = { label: "Mate", symbol: "#", class: "anno-blunder", fallback: "#ff1744", drawResultSequence: false };
+  } else {
+    return;
+  }
+
+  let color = config.fallback;
+  try {
+    const probe = document.createElement("span");
+    probe.className = config.class;
+    probe.style.cssText = "position:absolute;visibility:hidden;pointer-events:none;";
+    document.body.appendChild(probe);
+    color = getComputedStyle(probe).color || color;
+    probe.remove();
+  } catch (_) {}
+
+  const targets = resultInfo.type === "draw"
+    ? kings.filter(king => king.side === "white" || king.side === "black")
+    : kings.filter(king => king.side === resultInfo.losingSide);
+  if (!targets.length || (resultInfo.type === "draw" && targets.length !== 2)) return;
+
+  targets.forEach(king => {
+    drawPGNExportRevealSquareFrame(
+      ctx,
+      king.square,
+      config.label,
+      config.symbol,
+      color,
+      square,
+      boardTop,
+      progress,
+      { drawResultSequence: config.drawResultSequence, resultBadge: true }
+    );
+  });
+};
+
+function getPGNViewerResultForFinalFen(fen, requireMainLine = false) {
+  const info = PGN_VIEWER.resultInfo;
+  if (!info || !info.finalFen) return null;
+  const normalize = value => String(value || "").trim().split(/\s+/).slice(0, 4).join(" ");
+  return normalize(fen) === normalize(info.finalFen) ? info : null;
+};
 
 /* ==========================================
    🏛️ DRAW ACADEMY LOGO ON EXPORT
@@ -228455,11 +228829,11 @@ for (
     PGN_VIEWER.annotationHistory[i];
 
   const ANNO_FRAME_MS = 100;
-  const ANNO_FRAME_COUNT = 12;
+  const ANNO_FRAME_COUNT = 15;
 
   if (annotation) {
 
-    // Twelve animation frames = 1.2 seconds.
+    // Fifteen animation frames = 1.5 seconds, matching Study/Classroom.
     for (let frame = 0; frame < ANNO_FRAME_COUNT; frame++) {
 
       drawFrame(gifGame);
@@ -228489,7 +228863,7 @@ for (
       );
     }
 
-    // Final circular marker: hold for the remaining 1.8 seconds.
+    // Final circular marker: hold for the remaining 1.5 seconds.
     drawFrame(gifGame);
 
     drawPGNExportMoveArrow(
@@ -228540,24 +228914,48 @@ for (
 
 
       /* ========================================
-         FINAL POSITION
+         FINAL POSITION + STUDY-STYLE RESULT BADGE
+         Keep the final slot at the existing 3 seconds:
+         1.5s result reveal + 1.5s final badge hold.
       ======================================== */
 
-      drawFrame(
-        gifGame
-      );
+      const gifFinalResult = getPGNViewerResultForFinalFen(gifGame.fen());
+      if (gifFinalResult) {
+        const lastMoveIndex = fullHistory.length - 1;
+        const lastMoveObject = PGN_VIEWER.moveObjectHistory[lastMoveIndex];
+        const lastMoveAnnotation = PGN_VIEWER.annotationHistory[lastMoveIndex];
+        const RESULT_FRAME_MS = 100;
+        const RESULT_FRAME_COUNT = 15;
 
-
-      gif.addFrame(
-        ctx,
-        {
-          copy:
-            true,
-
-          delay:
-            FINAL_DELAY
+        for (let frame = 0; frame < RESULT_FRAME_COUNT; frame++) {
+          drawFrame(gifGame);
+          // Keep the last move's NAG visible underneath the higher-priority
+          // end-result king badge, matching the Study board layering.
+          if (lastMoveAnnotation && lastMoveObject) {
+            window.drawPGNExportAnnotation(ctx, lastMoveAnnotation, lastMoveObject, SIZE / 8, HEADER_HEIGHT);
+          }
+          window.drawPGNExportResultRevealFrame(
+            ctx, gifFinalResult, gifGame.fen(), SIZE / 8, HEADER_HEIGHT,
+            frame / RESULT_FRAME_COUNT
+          );
+          gif.addFrame(ctx, { copy: true, delay: RESULT_FRAME_MS });
         }
-      );
+
+        drawFrame(gifGame);
+        if (lastMoveAnnotation && lastMoveObject) {
+          window.drawPGNExportAnnotation(ctx, lastMoveAnnotation, lastMoveObject, SIZE / 8, HEADER_HEIGHT);
+        }
+        window.drawPGNExportResultRevealFrame(
+          ctx, gifFinalResult, gifGame.fen(), SIZE / 8, HEADER_HEIGHT, 1
+        );
+        gif.addFrame(ctx, {
+          copy: true,
+          delay: Math.max(100, FINAL_DELAY - (RESULT_FRAME_MS * RESULT_FRAME_COUNT))
+        });
+      } else {
+        drawFrame(gifGame);
+        gif.addFrame(ctx, { copy: true, delay: FINAL_DELAY });
+      }
 
 
       /* ========================================
@@ -228848,6 +229246,10 @@ PGN_VIEWER.currentChapterName = "";
 PGN_VIEWER.annotationHistory = [];
 
 PGN_VIEWER.moveObjectHistory = [];
+PGN_VIEWER.result = "";
+PGN_VIEWER.finalFen = "";
+PGN_VIEWER.resultInfo = null;
+PGN_VIEWER.endResultMarkerEls = [];
 };
 
 // ============================================================
@@ -230421,7 +230823,7 @@ function renderFrame(frame, annoProgress, plain) {
     ======================================== */
 
     const ANNO_FRAME_DURATION = 0.1;
-    const ANNO_FRAME_COUNT = 12;
+    const ANNO_FRAME_COUNT = 15; // 1.5s: same reveal duration as Study/Classroom.
 
     let timestamp = 0;
 
@@ -230455,9 +230857,61 @@ function renderFrame(frame, annoProgress, plain) {
       }
     }
 
-    /* final hold (plain position, no arrow) */
-    renderFrame(plan.frames[plan.frames.length - 1], 1, true);
-    await videoSource.add(timestamp, FRAME_DURATION);
+    /* final hold (plain position, no move arrow) */
+    const finalPlanFrame = plan.frames[plan.frames.length - 1];
+    const mp4FinalResult = plan.usedMain
+      ? getPGNViewerResultForFinalFen(finalPlanFrame.fen)
+      : null;
+
+    if (mp4FinalResult) {
+      const finalMoveIndex = PGN_VIEWER.moveHistory.length - 1;
+      const finalMoveObject = PGN_VIEWER.moveObjectHistory[finalMoveIndex];
+      const finalMoveAnnotation = PGN_VIEWER.annotationHistory[finalMoveIndex];
+
+      for (let f = 0; f < ANNO_FRAME_COUNT; f++) {
+        renderFrame(finalPlanFrame, 1, true);
+        ctx.save();
+        ctx.translate(BOARD_LEFT, 0);
+        // Keep the last move's stable NAG badge visible while the result
+        // marker animates above the appropriate king(s).
+        if (finalMoveAnnotation && finalMoveObject) {
+          window.drawPGNExportAnnotation(
+            ctx, finalMoveAnnotation, finalMoveObject, SQ, HEADER_HEIGHT
+          );
+        }
+        window.drawPGNExportResultRevealFrame(
+          ctx,
+          mp4FinalResult,
+          finalPlanFrame.fen,
+          SQ,
+          HEADER_HEIGHT,
+          f / ANNO_FRAME_COUNT
+        );
+        ctx.restore();
+        await videoSource.add(timestamp, ANNO_FRAME_DURATION);
+        timestamp += ANNO_FRAME_DURATION;
+      }
+
+      renderFrame(finalPlanFrame, 1, true);
+      ctx.save();
+      ctx.translate(BOARD_LEFT, 0);
+      if (finalMoveAnnotation && finalMoveObject) {
+        window.drawPGNExportAnnotation(
+          ctx, finalMoveAnnotation, finalMoveObject, SQ, HEADER_HEIGHT
+        );
+      }
+      window.drawPGNExportResultRevealFrame(
+        ctx, mp4FinalResult, finalPlanFrame.fen, SQ, HEADER_HEIGHT, 1
+      );
+      ctx.restore();
+      const finalBadgeHold = FRAME_DURATION - (ANNO_FRAME_DURATION * ANNO_FRAME_COUNT);
+      await videoSource.add(timestamp, finalBadgeHold);
+      timestamp += finalBadgeHold;
+    } else {
+      renderFrame(finalPlanFrame, 1, true);
+      await videoSource.add(timestamp, FRAME_DURATION);
+      timestamp += FRAME_DURATION;
+    }
 
     /* ========================================
        FINALIZE
@@ -301860,7 +302314,19 @@ const PCS = (function(){
   let historyRoundIndex = null;
   let studentDB = [];
 
+  // The Supabase client is imported by the main type="module" script and
+  // exposed on window. Resolve it when a PCS action runs (not at parse time),
+  // because classic scripts execute before deferred module scripts finish.
+  function getPCSSupabaseClient(){
+    const client = window.supabaseClient || window.olympusSupabaseClient || null;
+    return client && typeof client.from === "function" ? client : null;
+  }
+
+
 async function loadStudentDB(){
+  const supabase = getPCSSupabaseClient();
+  if (!supabase) { console.warn("[PCS] Supabase client unavailable; using cached student list."); return; }
+
 
   // ✅ 1. Load from cache first
   let cached = localStorage.getItem("studentDB");
@@ -301909,6 +302375,9 @@ async function loadStudentDB(){
 }
 
 async function saveStudentDB(){
+  const supabase = getPCSSupabaseClient();
+  if (!supabase) { localStorage.setItem("studentDB", JSON.stringify(studentDB)); console.warn("[PCS] Supabase unavailable; student list saved locally."); return; }
+
 
   // 🔥 DELETE OLD ENTRIES FIRST
   await supabase
@@ -302863,6 +303332,9 @@ function updateStudentRating(player){
 // 💾 SAVE TO SUPABASE (FIXED)
 // =============================
 async function saveTournament(){
+  const supabase = getPCSSupabaseClient();
+  if (!supabase) { console.warn("[PCS] Supabase client unavailable; tournament was not uploaded."); alert("Supabase is not ready. Please try again in a moment."); return; }
+
 
   const nameInput = document.getElementById("pairing-tournament-name");
   const tournamentName = nameInput.value || "Olympus Tournament";
@@ -302913,6 +303385,9 @@ async function saveTournament(){
 // 📂 LOAD LIST
 // =============================
 async function loadTournamentList(){
+  const supabase = getPCSSupabaseClient();
+  if (!supabase) { console.warn("[PCS] Supabase client unavailable; cannot load tournaments yet."); alert("Supabase is not ready. Please try again in a moment."); return; }
+
   const { data, error } = await supabase
     .from("tournaments")
     .select("*")
@@ -303022,6 +303497,9 @@ modal.style.display = "flex"; // 🔥 FORCE SHOW
 // ▶ LOAD TOURNAMENT
 // =============================
 async function loadTournament(id){
+  const supabase = getPCSSupabaseClient();
+  if (!supabase) { console.warn("[PCS] Supabase client unavailable; cannot load this tournament yet."); alert("Supabase is not ready. Please try again in a moment."); return; }
+
   const { data, error } = await supabase
     .from("tournaments")
     .select("*")
@@ -303067,6 +303545,9 @@ players.forEach(p => {
 // 🗑 DELETE TOURNAMENT
 // =============================
 async function deleteTournament(id){
+  const supabase = getPCSSupabaseClient();
+  if (!supabase) { console.warn("[PCS] Supabase client unavailable; cannot delete tournament."); alert("Supabase is not ready. Please try again in a moment."); return; }
+
   if(!confirm("Delete this tournament?")) return;
 
   await supabase
@@ -303090,6 +303571,9 @@ function closeLoadModal(){
   modal.style.display = "none"; // 🔥 FORCE HIDE
 }
 async function openPlayerProfile(playerName){
+  const supabase = getPCSSupabaseClient();
+  if (!supabase) { console.warn("[PCS] Supabase client unavailable; cannot load player profile."); return; }
+
 
   const overlay = document.getElementById("pcs-modal-overlay");
   const title = document.getElementById("pcs-modal-title");
@@ -303297,6 +303781,9 @@ async function openPlayersList(
   rangeFrom = "",
   rangeTo = ""
 ){
+  const supabase = getPCSSupabaseClient();
+  if (!supabase) { console.warn("[PCS] Supabase client unavailable; cannot load ranking list."); alert("Supabase is not ready. Please try again in a moment."); return; }
+
 
   const nameInput = document.getElementById("pairing-tournament-name");
   const tournamentName = nameInput?.value || "Olympus Tournament";
