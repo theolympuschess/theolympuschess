@@ -32851,6 +32851,61 @@ overscroll-behavior: contain;
   text-align: center;
   flex-shrink: 0;
 }
+
+
+/* LIVE CLASSROOM INLINE PGN NAG COLORS — scoped to the classroom only. */
+#lpPgnBox .lp-analysis-san.anno-brilliant,
+#lpAnalysisBranchPopover .lp-branch-san.anno-brilliant { color:#00e5ff; text-shadow:0 0 3px #00e5ff; }
+#lpPgnBox .lp-analysis-san.anno-good,
+#lpAnalysisBranchPopover .lp-branch-san.anno-good { color:#4caf50; text-shadow:0 0 3px #4caf50; }
+#lpPgnBox .lp-analysis-san.anno-tricky,
+#lpPgnBox .lp-analysis-san.anno-interesting,
+#lpAnalysisBranchPopover .lp-branch-san.anno-tricky,
+#lpAnalysisBranchPopover .lp-branch-san.anno-interesting { color:#9c27b0; text-shadow:0 0 3px #9c27b0; }
+#lpPgnBox .lp-analysis-san.anno-Inaccuracy,
+#lpAnalysisBranchPopover .lp-branch-san.anno-Inaccuracy { color:#ff9800; text-shadow:0 0 1px #ff9800; }
+#lpPgnBox .lp-analysis-san.anno-mistake,
+#lpAnalysisBranchPopover .lp-branch-san.anno-mistake { color:#ff7043; text-shadow:0 0 2px #ff7043; }
+#lpPgnBox .lp-analysis-san.anno-blunder,
+#lpAnalysisBranchPopover .lp-branch-san.anno-blunder { color:#ff1744; text-shadow:0 0 3px #ff1744; }
+#lpPgnBox .lp-analysis-san.anno-only,
+#lpAnalysisBranchPopover .lp-branch-san.anno-only { color:#26c6da; text-shadow:0 0 2px #26c6da; }
+#lpPgnBox .lp-analysis-san.anno-zugzwang,
+#lpAnalysisBranchPopover .lp-branch-san.anno-zugzwang { color:#ab47bc; text-shadow:0 0 2px #ab47bc; }
+#lpPgnBox .lp-analysis-san.anno-equal,
+#lpPgnBox .lp-analysis-san.anno-unclear,
+#lpAnalysisBranchPopover .lp-branch-san.anno-equal,
+#lpAnalysisBranchPopover .lp-branch-san.anno-unclear { color:#ff7ab8; text-shadow:0 0 3px #9e9e9e; }
+#lpPgnBox .lp-analysis-san.anno-slight,
+#lpAnalysisBranchPopover .lp-branch-san.anno-slight { color:#8bc34a; text-shadow:0 0 3px #8bc34a; }
+#lpPgnBox .lp-analysis-san.anno-better,
+#lpAnalysisBranchPopover .lp-branch-san.anno-better { color:#4caf50; text-shadow:0 0 3px #4caf50; }
+#lpPgnBox .lp-analysis-san.anno-winning,
+#lpAnalysisBranchPopover .lp-branch-san.anno-winning { color:#8bc34a; text-shadow:0 0 3px #8bc34a; }
+#lpPgnBox .lp-analysis-nag-badge,
+#lpAnalysisBranchPopover .lp-analysis-nag-badge {
+  display:inline-block; margin-left:3px; font-size:12px; line-height:1;
+  vertical-align:baseline; font-weight:900;
+}
+#lpPgnBox .lp-analysis-move.lp-analysis-classified.active {
+  background:var(--lp-analysis-nag-active-bg, #34415c) !important;
+  color:#fff !important;
+  box-shadow:inset 0 0 0 1px rgba(255,255,255,.22), 0 1px 5px rgba(0,0,0,.18);
+}
+#lpPgnBox .lp-analysis-move.lp-analysis-classified.active .lp-analysis-san,
+#lpPgnBox .lp-analysis-move.lp-analysis-classified.active .lp-analysis-nag-badge {
+  color:#fff !important; -webkit-text-fill-color:#fff !important;
+  text-shadow:0 1px 2px rgba(0,0,0,.48) !important;
+}
+#lpAnalysisBranchPopover .lp-analysis-branch-popover-option.lp-analysis-branch-classified {
+  background:var(--lp-analysis-nag-active-bg, #34415c) !important;
+  color:#fff !important; box-shadow:inset 0 0 0 1px rgba(255,255,255,.22);
+}
+#lpAnalysisBranchPopover .lp-analysis-branch-popover-option.lp-analysis-branch-classified .lp-branch-san,
+#lpAnalysisBranchPopover .lp-analysis-branch-popover-option.lp-analysis-branch-classified .lp-analysis-nag-badge {
+  color:#fff !important; -webkit-text-fill-color:#fff !important;
+  text-shadow:0 1px 2px rgba(0,0,0,.48) !important;
+}
 /* =========================================================
    LIVE CLASS FEN EDITOR
    FULLY ISOLATED
@@ -234542,13 +234597,8 @@ button.addEventListener(
 
 
       const activeAnnotation =
-        target &&
-        target.targetId
-          ? (
-              window.lpLiveAnnotations[
-                target.targetId
-              ] || null
-            )
+        target && target.targetId
+          ? LivePuzzle.resolveTargetAnnotation(target)
           : null;
 
 
@@ -234625,9 +234675,7 @@ button.addEventListener(
           if (
             target &&
             target.targetId &&
-            window.lpLiveAnnotations[
-              target.targetId
-            ] === el.dataset.type
+            LivePuzzle.resolveTargetAnnotation(target) === el.dataset.type
           ) {
 
             el.classList.add("active");
@@ -234758,30 +234806,41 @@ button.addEventListener(
         // TOGGLE ANNOTATION
         // ======================================
 
-        if (
-          window.lpLiveAnnotations[
-            targetId
-          ] === type
-        ) {
+        // A manual toolbar click is an explicit SET, never a toggle. This is
+        // important when the selected type already matches a PGN/engine NAG:
+        // the click must pin that classification as manual instead of clearing
+        // it. The existing board-click clear action remains the removal path.
+        const nextManualTargetAnnotation = studyAnnotations[type] ? type : null;
+        const lpManualNotationMeta = LivePuzzle.notationMetaForTarget(target);
 
-          delete window.lpLiveAnnotations[
-            targetId
-          ];
+        LivePuzzle.setManualTargetAnnotation(
+          target,
+          nextManualTargetAnnotation,
+          lpManualNotationMeta ? lpManualNotationMeta.fingerprint : LivePuzzle.currentPgnFingerprint()
+        );
 
-        } else {
+        // A manual selection locks this move against the engine auto-annotation
+        // loop until the admin explicitly chooses another classification.
+        LivePuzzle.lockManualAnnotationTarget(
+          targetId,
+          nextManualTargetAnnotation
+        );
 
-          window.lpLiveAnnotations[
-            targetId
-          ] = type;
-
+        // Manual choices persist per chapter; clearing is a visit-only
+        // suppression and never edits the imported source PGN.
+        if (lpManualNotationMeta && lpManualNotationMeta.pathKey) {
+          LivePuzzle.persistManualNag(
+            lpManualNotationMeta.pathKey,
+            nextManualTargetAnnotation,
+            lpManualNotationMeta.fingerprint
+          );
+          LivePuzzle.refreshNotationViews();
         }
-        // ==========================================
-// 🟢 RENDER IMMEDIATELY ON ADMIN BOARD
-// ==========================================
 
-window.renderLiveMoveAnnotation(
-  target
-);
+        // ==========================================
+        // 🟢 RENDER IMMEDIATELY ON ADMIN BOARD
+        // ==========================================
+        LivePuzzle.renderManualTargetAnnotation(target);
 
 
         // ======================================
@@ -234794,7 +234853,7 @@ window.renderLiveMoveAnnotation(
 // ==========================================
 
 const liveChannel =
-  window.movesChannel;
+  allowStudentAnalysisView ? window.movesChannel : null;
 
 if (liveChannel) {
 
@@ -234813,23 +234872,13 @@ if (liveChannel) {
 
       annotation:
 
-        window.lpLiveAnnotations[
-          targetId
-        ] || null,
+        nextManualTargetAnnotation || null,
 
       nag:
 
-        window.lpLiveAnnotations[
-          targetId
-        ]
+        nextManualTargetAnnotation
 
-          ? (
-              annotationToNAG[
-                window.lpLiveAnnotations[
-                  targetId
-                ]
-              ] || null
-            )
+          ? (annotationToNAG[nextManualTargetAnnotation] || null)
 
           : null,
 
@@ -234856,7 +234905,17 @@ if (liveChannel) {
       fen:
 
         target.fen ||
-        null
+        null,
+
+      notationPathKey:
+        lpManualNotationMeta ? lpManualNotationMeta.pathKey : null,
+
+      notationPgnFingerprint:
+        lpManualNotationMeta ? lpManualNotationMeta.fingerprint : null,
+
+      persistNotation: !!(lpManualNotationMeta && lpManualNotationMeta.pathKey),
+
+      manualTargetOverride: true
 
     }
 
@@ -244262,7 +244321,7 @@ function lpSetLiveAnnotationTarget({
     // event so every connected student clears the previous bubble immediately.
     // ------------------------------------------
 
-    if (window.movesChannel) {
+    if (allowStudentAnalysisView && window.movesChannel) {
 
       window.movesChannel.send({
 
@@ -244340,6 +244399,19 @@ function lpSetLiveAnnotationTarget({
     fen
 
   };
+
+  // Restore the annotation for this move from PGN NAGs, manual overrides or
+  // the cached engine result. This runs even with engine auto-annotation OFF.
+  if (positionChanged) {
+    requestAnimationFrame(() => {
+      const current = window.lpLiveCurrentTarget;
+      if (!current || current.targetId !== targetId) return;
+      lpClassroomRenderCurrentTargetAnnotation({ requirePositionMatch: !isAdmin });
+      if (isAdmin && allowStudentAnalysisView) {
+        lpClassroomBroadcastTargetAnnotation(current);
+      }
+    });
+  }
 
   // Evaluate only after a new displayed position. Repeated updates for the
   // same target must not replay a result animation after its configured fade.
@@ -259168,6 +259240,31 @@ let lpSfAnnotationBubbleEnabled = (() => {
     return true;
   }
 })();
+// Students use the teacher's classroom Annotation-bubble preference while
+// shared board viewing is enabled. null means no classroom override has yet
+// arrived, so the student's own local preference remains the fallback.
+let lpSfRemoteAnnotationBubbleEnabled = null;
+function lpSfIsAnnotationBubbleVisible() {
+  if (!isAdmin && typeof lpSfRemoteAnnotationBubbleEnabled === "boolean") {
+    return lpSfRemoteAnnotationBubbleEnabled;
+  }
+  return lpSfAnnotationBubbleEnabled !== false;
+}
+function lpSfBroadcastAnnotationBubblePreference() {
+  if (!isAdmin || !allowStudentAnalysisView || !window.movesChannel || !roomCode) return;
+  try {
+    window.movesChannel.send({
+      type: "broadcast",
+      event: "live_annotation_bubble_visibility",
+      payload: {
+        roomCode,
+        enabled: lpSfAnnotationBubbleEnabled !== false
+      }
+    });
+  } catch (error) {
+    console.warn("Live Classroom annotation-bubble preference sync failed:", error);
+  }
+}
 let lpSfThreatMode = false;
 let lpSfThreatFen = null;
 let lpSfThreatBaseFen = null;
@@ -260112,9 +260209,11 @@ function initLivePuzzleStockfish() {
     bubbleChk.onchange = () => {
       lpSfAnnotationBubbleEnabled = !!bubbleChk.checked;
       try { localStorage.setItem("olympusLiveAnnotationBubbleEnabled", lpSfAnnotationBubbleEnabled ? "true" : "false"); } catch (error) {}
-      // Rebuild only the current move bubble; result badges have their own
-      // isolated visibility hook and are synced to students over movesChannel.
+      // Stored PGN/manual/engine NAGs remain available regardless of engine
+      // auto-annotation. This checkbox alone controls whether their board
+      // bubbles are rendered. The teacher preference is mirrored to students.
       try { reapplyAllLiveAnnotations(); } catch (error) {}
+      try { lpSfBroadcastAnnotationBubblePreference(); } catch (error) {}
       try {
         if (typeof window.lpOnLiveResultBubblePreferenceChanged === "function") {
           window.lpOnLiveResultBubblePreferenceChanged(lpSfAnnotationBubbleEnabled);
@@ -260214,7 +260313,17 @@ function lpAutoPreviousMove(target) {
 }
 
 function lpAutoBroadcast(target, key) {
-  const ch = window.movesChannel;
+  const notationMeta = lpClassroomNotationMetaForTarget(target);
+  if (notationMeta) {
+    lpClassroomApplyNotationNagUpdate(
+      notationMeta.pathKey,
+      key || null,
+      notationMeta.fingerprint,
+      false
+    );
+    lpClassroomRefreshNotationViews();
+  }
+  const ch = allowStudentAnalysisView ? window.movesChannel : null;
   if (!ch) return;
   try {
     ch.send({
@@ -260228,7 +260337,10 @@ function lpAutoBroadcast(target, key) {
         moveIndex: target.moveIndex ?? null,
         from: target.from || null,
         to: target.to || null,
-        fen: target.fen || null
+        fen: target.fen || null,
+        notationPathKey: notationMeta ? notationMeta.pathKey : null,
+        notationPgnFingerprint: notationMeta ? notationMeta.fingerprint : null,
+        persistNotation: false
       }
     });
   } catch (e) {}
@@ -260568,6 +260680,7 @@ function lpShowAnalysisBranchPopover(node, anchorEl) {
   const popover = document.createElement("div");
   popover.id = "lpAnalysisBranchPopover";
   popover.className = "lp-analysis-branch-popover";
+  popover.dataset.lpNodeId = String(node.id || "");
 
   const title = document.createElement("div");
   title.className = "lp-analysis-branch-popover-title";
@@ -260576,11 +260689,33 @@ function lpShowAnalysisBranchPopover(node, anchorEl) {
 
   node.children.forEach(childId => {
     const child = analysisNodeMap[childId];
+    if (!child || !child.move) return;
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "lp-analysis-branch-popover-option" +
       (childId === node.mainChildId ? " lp-analysis-branch-main" : "");
-    btn.textContent = (childId === node.mainChildId ? "● " : "○ ") + child.move.san;
+    const pathKey = lpClassroomPathKeyForAnalysisNode(child);
+    const annotation = lpClassroomAnnotationForPath(pathKey, "analysis:" + child.id);
+    const anno = annotation && studyAnnotations[annotation] ? studyAnnotations[annotation] : null;
+    if (anno) {
+      btn.classList.add("lp-analysis-branch-classified");
+      const bg = lpClassroomActiveNagBackground(annotation);
+      if (bg) btn.style.setProperty("--lp-analysis-nag-active-bg", bg);
+    }
+    const prefix = document.createElement("span");
+    prefix.textContent = childId === node.mainChildId ? "● " : "○ ";
+    btn.appendChild(prefix);
+    const san = document.createElement("span");
+    san.className = "lp-branch-san" + (anno ? " " + anno.class : "");
+    san.textContent = child.move.san;
+    btn.appendChild(san);
+    if (anno) {
+      const badge = document.createElement("span");
+      badge.className = "study-anno-badge lp-analysis-nag-badge " + anno.class;
+      badge.textContent = anno.symbol;
+      badge.title = anno.label;
+      btn.appendChild(badge);
+    }
     btn.onclick = () => {
       lpCloseAnalysisBranchPopover();
       lpSetAnalysisCurrent(childId);
@@ -264358,6 +264493,15 @@ function lpTriggerEngineUpdate() {
 
 }
 
+// Repaint the current move's already-known annotation after a board position
+// transition. The renderer is idempotent, uses per-chapter NAG memory, and
+// respects only the Annotation-bubble preference—not engine auto-annotation.
+document.addEventListener("lpPositionChanged", () => {
+  requestAnimationFrame(() => {
+    lpClassroomRenderCurrentTargetAnnotation({ requirePositionMatch: !isAdmin });
+  });
+});
+
 // ==========================================
 // 🏷️ LIVE CLASSROOM MOVE ANNOTATION RENDERING
 // Pure DOM overlay — never touches Study state,
@@ -264410,23 +264554,36 @@ window.renderLiveMoveAnnotation = function(target) {
     return;
   }
 
+  // Students OFF means no classroom NAG markers are rendered or replayed on
+  // student boards. The teacher's annotations remain cached for the next ON.
+  if (!isAdmin && !allowStudentAnalysisView) return;
 
   const targetId =
     target.targetId;
 
   const annotation =
-    window.lpLiveAnnotations[
-      targetId
-    ];
+    lpClassroomResolveTargetAnnotation(target);
+
+  const bubbleVisible = lpSfIsAnnotationBubbleVisible();
 
   // Idempotent fast path: keep an already visible bubble in place when the
   // target, exact classification and destination square have not changed.
-  if (annotation && lpSfAnnotationBubbleEnabled !== false) {
+  if (annotation && bubbleVisible) {
     const sameSquare = lpFindLiveAnnoSquareEl(target.to);
-    const sameMarker = Array.from(document.querySelectorAll(".lp-live-anno-marker"))
+    const boardWrapper = document.getElementById("lpBoardWrapper");
+    const markerScope = boardWrapper || document;
+    // Ordinary Live NAG markers live in the wrapper-level annotation portal,
+    // not inside chessboard.js's square element. Match their stored square and
+    // target instead of using square.contains(), which always fails for portal
+    // markers and caused repeat position events to restart the animation.
+    const sameMarker = Array.from(markerScope.querySelectorAll(".lp-live-anno-marker"))
       .find(marker => marker.dataset.targetId === targetId &&
-        marker.dataset.annotation === String(annotation));
-    if (sameMarker && sameSquare && sameSquare.contains(sameMarker)) return;
+        marker.dataset.annotation === String(annotation) &&
+        marker.dataset.square === String(target.to));
+    // The reveal element alone is not sufficient: the current animation may
+    // belong to a previous classification on this same move. Only skip when
+    // the exact final marker (same target + NAG + square) is already present.
+    if (sameSquare && sameMarker) return;
   }
 
   // A removed annotation must disappear immediately, even when timed fade
@@ -264461,7 +264618,7 @@ window.renderLiveMoveAnnotation = function(target) {
 
   // Visibility is independent of the stored annotation/classification.
   // Reaching this point has already removed any stale bubble for this target.
-  if (typeof lpSfAnnotationBubbleEnabled !== "undefined" && !lpSfAnnotationBubbleEnabled) {
+  if (!lpSfIsAnnotationBubbleVisible()) {
     return;
   }
 
@@ -264519,6 +264676,9 @@ window.renderLiveMoveAnnotation = function(target) {
 
   marker.dataset.annotation =
     annotation;
+
+  marker.dataset.square =
+    String(target.to);
 
   // Monotonic per-target version prevents a stale fade callback from
   // deleting a newer annotation that happens to use the same target/type.
@@ -264713,33 +264873,19 @@ function reapplyAllLiveAnnotations() {
   }
 
 
-  // ==========================================
-  // 🏷️ CHECK WHETHER THIS MOVE HAS ANNOTATION
-  // ==========================================
-
-  const annotation =
-    window.lpLiveAnnotations[
-      target.targetId
-    ];
-
-
-  if (!annotation) {
-
-    return;
-
-  }
-
+  // Resolve from manual/cache/PGN notation sources even when engine auto-
+  // annotation is OFF or the volatile per-target map was cleared on navigation.
+  if (!isAdmin && !lpClassroomTargetMatchesDisplayedPosition(target)) return;
 
   // ==========================================
   // 🔄 RENDER AFTER BOARD REBUILD
   // ==========================================
 
   requestAnimationFrame(() => {
-
-    window.renderLiveMoveAnnotation(
-      target
-    );
-
+    const current = window.lpLiveCurrentTarget;
+    if (!current || current.targetId !== target.targetId) return;
+    if (!isAdmin && !lpClassroomTargetMatchesDisplayedPosition(current)) return;
+    window.renderLiveMoveAnnotation(current);
   });
 
 }
@@ -265182,6 +265328,13 @@ function lpClearAdminLiveAnnotationFromBoardClick(boardEl) {
   if (!hasVisibleAnnotation && !hasStoredAnnotation) return;
 
   // Remove the annotation from this target without changing the current target.
+  const clearTarget = (window.lpLiveAnnotationTargets && window.lpLiveAnnotationTargets[targetId]) || currentTarget;
+  const clearNotationMeta = lpClassroomNotationMetaForTarget(clearTarget);
+  if (clearNotationMeta) {
+    lpClassroomPersistManualNag(clearNotationMeta.pathKey, null, clearNotationMeta.fingerprint);
+    lpClassroomRefreshNotationViews();
+  }
+  if (clearTarget) lpClassroomSetManualTargetAnnotation(clearTarget, null, clearNotationMeta ? clearNotationMeta.fingerprint : lpClassroomCurrentPgnFingerprint());
   if (targetId && window.lpLiveAnnotations) {
     delete window.lpLiveAnnotations[targetId];
 
@@ -265226,7 +265379,10 @@ function lpClearAdminLiveAnnotationFromBoardClick(boardEl) {
         payload: {
           targetId,
           annotation: null,
-          nag: null
+          nag: null,
+          notationPathKey: clearNotationMeta ? clearNotationMeta.pathKey : null,
+          notationPgnFingerprint: clearNotationMeta ? clearNotationMeta.fingerprint : null,
+          persistNotation: true
         }
       });
       if (sendResult && typeof sendResult.catch === "function") {
@@ -268357,10 +268513,612 @@ setTimeout(() => {
 
 
 
+// =====================================================
+// LIVE CLASSROOM INLINE NAG MEMORY + PGN PARSER
+// Independent of Study state. Uses stable UCI paths so
+// annotations survive chapter switches and local reloads.
+// =====================================================
+function lpClassroomEscapeHtml(value) {
+  return String(value == null ? "" : value).replace(/[&<>"']/g, ch => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  })[ch]);
+}
+
+function lpClassroomMoveUci(move) {
+  if (!move || !move.from || !move.to) return "";
+  return String(move.from) + String(move.to) + String(move.promotion || "").toLowerCase();
+}
+
+function lpClassroomPathKeyFromMoves(moves) {
+  if (!Array.isArray(moves) || !moves.length) return "";
+  return moves.map(lpClassroomMoveUci).filter(Boolean).join(".");
+}
+
+function lpClassroomPathKeyForAnalysisNode(node) {
+  if (!node || !node.id || node.id === "root") return "";
+  const path = [];
+  let current = node;
+  let guard = 0;
+  while (current && current.id !== "root" && guard++ < 10000) {
+    if (current.move) path.unshift(lpClassroomMoveUci(current.move));
+    current = current.parentId ? analysisNodeMap[current.parentId] : null;
+  }
+  return path.filter(Boolean).join(".");
+}
+
+function lpClassroomCurrentPgn() {
+  return Array.isArray(puzzles) ? String(puzzles[currentIndex] || "") : "";
+}
+
+function lpClassroomFingerprint(pgn) {
+  const normalized = String(pgn || "").replace(/\r\n?/g, "\n").replace(/\s+/g, " ").trim();
+  let hash = 2166136261;
+  for (let i = 0; i < normalized.length; i++) {
+    hash ^= normalized.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+function lpClassroomCurrentPgnFingerprint() {
+  return lpClassroomFingerprint(lpClassroomCurrentPgn());
+}
+
+function lpClassroomNagStorageKey(fingerprint) {
+  return "olympus.live.classroom.nag-overrides.v1." + String(fingerprint || "");
+}
+
+// A clear from the board is intentionally session-only. It hides the current
+// PGN/runtime NAG while this chapter remains active, but never edits the source
+// PGN or stores a permanent null override. Switching chapters clears this map.
+function lpClassroomEnsureActiveNagChapter(fingerprint = lpClassroomCurrentPgnFingerprint()) {
+  const nextFingerprint = String(fingerprint || "");
+  if (!nextFingerprint) return;
+  const previousFingerprint = String(window.__lpClassroomActiveNagChapterFingerprint || "");
+  if (previousFingerprint && previousFingerprint !== nextFingerprint) {
+    window.__lpClassroomSessionNagSuppressionCache = Object.create(null);
+  }
+  window.__lpClassroomActiveNagChapterFingerprint = nextFingerprint;
+  window.__lpClassroomSessionNagSuppressionCache = window.__lpClassroomSessionNagSuppressionCache || Object.create(null);
+}
+
+function lpClassroomGetSessionNagSuppressions(fingerprint = lpClassroomCurrentPgnFingerprint()) {
+  lpClassroomEnsureActiveNagChapter(fingerprint);
+  window.__lpClassroomSessionNagSuppressionCache = window.__lpClassroomSessionNagSuppressionCache || Object.create(null);
+  const key = String(fingerprint || "");
+  if (!window.__lpClassroomSessionNagSuppressionCache[key]) {
+    window.__lpClassroomSessionNagSuppressionCache[key] = Object.create(null);
+  }
+  return window.__lpClassroomSessionNagSuppressionCache[key];
+}
+
+function lpClassroomGetManualNagOverrides(fingerprint = lpClassroomCurrentPgnFingerprint()) {
+  lpClassroomEnsureActiveNagChapter(fingerprint);
+  window.__lpClassroomManualNagCache = window.__lpClassroomManualNagCache || Object.create(null);
+  if (window.__lpClassroomManualNagCache[fingerprint]) return window.__lpClassroomManualNagCache[fingerprint];
+  let parsed = {};
+  try {
+    const raw = localStorage.getItem(lpClassroomNagStorageKey(fingerprint));
+    if (raw) {
+      const value = JSON.parse(raw);
+      if (value && typeof value === "object" && !Array.isArray(value)) parsed = value;
+    }
+  } catch (_) {}
+  // Older builds stored null to mean "permanently hide the PGN NAG". Migrate
+  // those legacy entries away: a cleared marker is now only session-suppressed.
+  let migrated = false;
+  Object.keys(parsed).forEach(pathKey => {
+    if (!parsed[pathKey] || !studyAnnotations[parsed[pathKey]]) {
+      delete parsed[pathKey];
+      migrated = true;
+    }
+  });
+  if (migrated) {
+    try { localStorage.setItem(lpClassroomNagStorageKey(fingerprint), JSON.stringify(parsed)); } catch (_) {}
+  }
+  window.__lpClassroomManualNagCache[fingerprint] = parsed;
+  return parsed;
+}
+
+function lpClassroomRuntimeNagStorageKey(fingerprint) {
+  return "olympus.live.classroom.nag-runtime.v1." + String(fingerprint || "");
+}
+
+function lpClassroomGetRuntimeNagMap(fingerprint = lpClassroomCurrentPgnFingerprint()) {
+  window.__lpClassroomRuntimeNagCache = window.__lpClassroomRuntimeNagCache || Object.create(null);
+  if (!window.__lpClassroomRuntimeNagCache[fingerprint]) {
+    let parsed = Object.create(null);
+    try {
+      const raw = localStorage.getItem(lpClassroomRuntimeNagStorageKey(fingerprint));
+      if (raw) {
+        const value = JSON.parse(raw);
+        if (value && typeof value === "object" && !Array.isArray(value)) {
+          Object.keys(value).forEach(key => {
+            if (studyAnnotations[value[key]]) parsed[key] = value[key];
+          });
+        }
+      }
+    } catch (_) {}
+    window.__lpClassroomRuntimeNagCache[fingerprint] = parsed;
+  }
+  return window.__lpClassroomRuntimeNagCache[fingerprint];
+}
+
+function lpClassroomPersistManualNag(pathKey, annotation, fingerprint = lpClassroomCurrentPgnFingerprint()) {
+  const validPath = /^[a-h][1-8][a-h][1-8][qrbn]?(?:\.[a-h][1-8][a-h][1-8][qrbn]?)*$/i;
+  if (!pathKey || !validPath.test(pathKey)) return false;
+  lpClassroomEnsureActiveNagChapter(fingerprint);
+  const clean = annotation && studyAnnotations[annotation] ? annotation : null;
+  const overrides = lpClassroomGetManualNagOverrides(fingerprint);
+  const runtime = lpClassroomGetRuntimeNagMap(fingerprint);
+  const suppressed = lpClassroomGetSessionNagSuppressions(fingerprint);
+
+  if (clean) {
+    // Explicit manual classifications are durable and always take precedence
+    // over both imported PGN NAGs and engine-generated runtime annotations.
+    overrides[pathKey] = clean;
+    runtime[pathKey] = clean;
+    delete suppressed[pathKey];
+  } else {
+    // Clearing is temporary for this chapter visit only. Keep the original PGN
+    // untouched so its embedded NAG returns when the user leaves and reopens it.
+    delete overrides[pathKey];
+    delete runtime[pathKey];
+    suppressed[pathKey] = true;
+  }
+
+  try { localStorage.setItem(lpClassroomNagStorageKey(fingerprint), JSON.stringify(overrides)); }
+  catch (error) { console.warn("Live Classroom NAG local cache write failed:", error); }
+  try { localStorage.setItem(lpClassroomRuntimeNagStorageKey(fingerprint), JSON.stringify(runtime)); }
+  catch (error) { console.warn("Live Classroom runtime NAG cache write failed:", error); }
+  return true;
+}
+
+function lpClassroomApplyNotationNagUpdate(pathKey, annotation, fingerprint, persistManual = false) {
+  if (!pathKey || !fingerprint || fingerprint !== lpClassroomCurrentPgnFingerprint()) return false;
+  lpClassroomEnsureActiveNagChapter(fingerprint);
+  const clean = annotation && studyAnnotations[annotation] ? annotation : null;
+  const manual = lpClassroomGetManualNagOverrides(fingerprint);
+  if (persistManual) return lpClassroomPersistManualNag(pathKey, clean, fingerprint);
+  // Engine-generated NAGs may never replace a durable manual choice or
+  // immediately repopulate a marker the admin cleared during this chapter visit.
+  if (Object.prototype.hasOwnProperty.call(manual, pathKey)) return false;
+  if (lpClassroomGetSessionNagSuppressions(fingerprint)[pathKey]) return false;
+  const runtime = lpClassroomGetRuntimeNagMap(fingerprint);
+  if (clean) runtime[pathKey] = clean;
+  else delete runtime[pathKey]; // Fall through to any NAG embedded in the source PGN.
+  try { localStorage.setItem(lpClassroomRuntimeNagStorageKey(fingerprint), JSON.stringify(runtime)); }
+  catch (error) { console.warn("Live Classroom runtime NAG cache write failed:", error); }
+  return true;
+}
+
+function lpClassroomNotationSyncSnapshot() {
+  const fingerprint = lpClassroomCurrentPgnFingerprint();
+  lpClassroomEnsureActiveNagChapter(fingerprint);
+  return {
+    fingerprint,
+    manual: { ...lpClassroomGetManualNagOverrides(fingerprint) },
+    runtime: { ...lpClassroomGetRuntimeNagMap(fingerprint) },
+    // Transient clear state is sent to currently connected students but is
+    // deliberately not written to localStorage; changing chapters restores PGN NAGs.
+    suppressed: { ...lpClassroomGetSessionNagSuppressions(fingerprint) }
+  };
+}
+
+function lpClassroomBroadcastNotationSyncSnapshot() {
+  if (!isAdmin || !allowStudentAnalysisView || !window.movesChannel) return false;
+  const snapshot = lpClassroomNotationSyncSnapshot();
+  try {
+    const pending = window.movesChannel.send({
+      type: "broadcast",
+      event: "live_classroom_notation_nag_snapshot",
+      payload: { roomCode: roomCode || null, snapshot }
+    });
+    if (pending && typeof pending.catch === "function") {
+      pending.catch(error => console.warn("Classroom NAG snapshot sync failed:", error));
+    }
+    return true;
+  } catch (error) {
+    console.warn("Classroom NAG snapshot sync failed:", error);
+    return false;
+  }
+}
+
+function lpClassroomApplyNotationSyncSnapshot(snapshot) {
+  if (!snapshot || typeof snapshot !== "object") return false;
+  const fingerprint = lpClassroomCurrentPgnFingerprint();
+  if (!fingerprint || String(snapshot.fingerprint || "") !== fingerprint) return false;
+  lpClassroomEnsureActiveNagChapter(fingerprint);
+  const manual = snapshot.manual && typeof snapshot.manual === "object" ? snapshot.manual : {};
+  const runtime = snapshot.runtime && typeof snapshot.runtime === "object" ? snapshot.runtime : {};
+  const suppressed = snapshot.suppressed && typeof snapshot.suppressed === "object" ? snapshot.suppressed : {};
+  const safeManual = {};
+  const safeRuntime = Object.create(null);
+  const safeSuppressed = Object.create(null);
+  const validPath = /^[a-h][1-8][a-h][1-8][qrbn]?(?:\.[a-h][1-8][a-h][1-8][qrbn]?)*$/i;
+  // Null/invalid manual entries from older snapshots are intentionally ignored:
+  // only a real manual classification is a durable override.
+  Object.keys(manual).forEach(key => {
+    if (validPath.test(key) && studyAnnotations[manual[key]]) safeManual[key] = manual[key];
+  });
+  Object.keys(runtime).forEach(key => {
+    if (validPath.test(key) && studyAnnotations[runtime[key]]) safeRuntime[key] = runtime[key];
+  });
+  Object.keys(suppressed).forEach(key => {
+    if (validPath.test(key) && suppressed[key] === true) safeSuppressed[key] = true;
+  });
+  window.__lpClassroomManualNagCache = window.__lpClassroomManualNagCache || Object.create(null);
+  window.__lpClassroomRuntimeNagCache = window.__lpClassroomRuntimeNagCache || Object.create(null);
+  window.__lpClassroomSessionNagSuppressionCache = window.__lpClassroomSessionNagSuppressionCache || Object.create(null);
+  window.__lpClassroomManualNagCache[fingerprint] = safeManual;
+  window.__lpClassroomRuntimeNagCache[fingerprint] = safeRuntime;
+  window.__lpClassroomSessionNagSuppressionCache[fingerprint] = safeSuppressed;
+  try { localStorage.setItem(lpClassroomNagStorageKey(fingerprint), JSON.stringify(safeManual)); } catch (_) {}
+  try { localStorage.setItem(lpClassroomRuntimeNagStorageKey(fingerprint), JSON.stringify(safeRuntime)); } catch (_) {}
+  return true;
+}
+
+function lpClassroomNotationMetaForTarget(target) {
+  if (!target || !target.targetId) return null;
+  let pathKey = "";
+  const mode = String(target.mode || "");
+  const targetId = String(target.targetId);
+  if (mode === "analysis" && targetId.indexOf("analysis:") === 0) {
+    const nodeId = targetId.slice("analysis:".length);
+    pathKey = lpClassroomPathKeyForAnalysisNode(analysisNodeMap && analysisNodeMap[nodeId]);
+  } else if (target.moveIndex !== null && target.moveIndex !== undefined &&
+             Number.isInteger(Number(target.moveIndex)) && Array.isArray(solutionMoves)) {
+    // Puzzle and legacy live targets both carry the mainline ply index.
+    pathKey = lpClassroomPathKeyFromMoves((solutionMoves || []).slice(0, Number(target.moveIndex) + 1));
+  }
+  return pathKey ? { pathKey, fingerprint: lpClassroomCurrentPgnFingerprint() } : null;
+}
+
+function lpClassroomRefreshNotationViews() {
+  if (typeof renderAnalysisPGN === "function") renderAnalysisPGN();
+  const openPopover = document.getElementById("lpAnalysisBranchPopover");
+  if (!openPopover) return;
+  const nodeId = openPopover.dataset.lpNodeId || "";
+  const node = nodeId && analysisNodeMap ? analysisNodeMap[nodeId] : null;
+  if (!node || typeof lpShowAnalysisBranchPopover !== "function") {
+    if (typeof lpCloseAnalysisBranchPopover === "function") lpCloseAnalysisBranchPopover();
+    return;
+  }
+  const anchor = Array.from(document.querySelectorAll("#lpPgnBox [data-node-id]"))
+    .find(el => el.dataset.nodeId === nodeId) || document.getElementById("lpNextMoveBtn") || document.getElementById("lpBoard");
+  lpShowAnalysisBranchPopover(node, anchor);
+}
+
+function lpClassroomAnnotationForPath(pathKey, targetId = null, fingerprint = lpClassroomCurrentPgnFingerprint()) {
+  if (!pathKey) return null;
+  lpClassroomEnsureActiveNagChapter(fingerprint);
+  // Manual target cache is the immediate board/admin/student value. It is
+  // keyed by both chapter fingerprint and target identity to avoid leaking
+  // an annotation between similarly named moves in different chapters.
+  const targetManual = targetId && lpClassroomGetManualTargetAnnotation(targetId, fingerprint);
+  if (targetManual) return targetManual;
+  const manual = lpClassroomGetManualNagOverrides(fingerprint);
+  // A persisted manual choice always wins over engine/runtime and source-PGN NAGs.
+  if (manual[pathKey] && studyAnnotations[manual[pathKey]]) return manual[pathKey];
+  // Board-click clear is session-only. It hides all NAG sources for this move
+  // until a chapter switch or a new explicit manual classification.
+  if (lpClassroomGetSessionNagSuppressions(fingerprint)[pathKey]) return null;
+  const runtime = lpClassroomGetRuntimeNagMap(fingerprint);
+  if (runtime[pathKey] && studyAnnotations[runtime[pathKey]]) return runtime[pathKey];
+  if (targetId && window.lpLiveAnnotations && window.lpLiveAnnotations[targetId] && studyAnnotations[window.lpLiveAnnotations[targetId]]) {
+    return window.lpLiveAnnotations[targetId];
+  }
+  return lpClassroomGetPgnNagIndex()[pathKey] || null;
+}
+
+// Resolve the current board marker from the same precedence used by inline
+// notation: durable manual choice, this-visit suppression, runtime engine NAG,
+// target-local annotation, then the original NAG embedded in the source PGN.
+// This is intentionally independent of OlyAutoAnno's enable/disable switch.
+// Per-target manual cache. The chapter/path override below is the durable
+// source; this fast cache ensures the board renderer can show an explicit
+// manual choice immediately, even while engine/target maps are refreshing.
+function lpClassroomManualTargetCacheKey(targetId, fingerprint = lpClassroomCurrentPgnFingerprint()) {
+  if (!targetId) return "";
+  return String(fingerprint || "") + "|" + String(targetId);
+}
+
+function lpClassroomSetManualTargetAnnotation(target, annotation, fingerprintOverride = null) {
+  if (!target || !target.targetId) return false;
+  const meta = lpClassroomNotationMetaForTarget(target);
+  const fingerprint = String(fingerprintOverride || (meta && meta.fingerprint) || lpClassroomCurrentPgnFingerprint());
+  const cacheKey = lpClassroomManualTargetCacheKey(target.targetId, fingerprint);
+  if (!cacheKey) return false;
+  window.__lpClassroomManualTargetNagCache = window.__lpClassroomManualTargetNagCache || Object.create(null);
+  const clean = annotation && studyAnnotations[annotation] ? annotation : null;
+  if (clean) window.__lpClassroomManualTargetNagCache[cacheKey] = clean;
+  else delete window.__lpClassroomManualTargetNagCache[cacheKey];
+  window.lpLiveAnnotations = window.lpLiveAnnotations || Object.create(null);
+  if (clean) window.lpLiveAnnotations[target.targetId] = clean;
+  else delete window.lpLiveAnnotations[target.targetId];
+  return true;
+}
+
+function lpClassroomGetManualTargetAnnotation(targetId, fingerprint = lpClassroomCurrentPgnFingerprint()) {
+  if (!targetId) return null;
+  const cacheKey = lpClassroomManualTargetCacheKey(targetId, fingerprint);
+  const cache = window.__lpClassroomManualTargetNagCache;
+  const value = cache && cache[cacheKey];
+  return value && studyAnnotations[value] ? value : null;
+}
+
+function lpClassroomRenderManualTargetAnnotation(target) {
+  if (!target || !target.targetId || !target.to) return false;
+  const targetId = String(target.targetId);
+  const render = () => {
+    const current = window.lpLiveCurrentTarget;
+    if (!current || String(current.targetId) !== targetId) return;
+    if (!isAdmin && !allowStudentAnalysisView) return;
+    try { window.renderLiveMoveAnnotation(current); }
+    catch (error) { console.warn("Live Classroom manual annotation render failed:", error); }
+  };
+  // Render immediately, then once after the board/overlay has had a frame to
+  // settle. The renderer is idempotent for an identical target + NAG + square.
+  render();
+  requestAnimationFrame(render);
+  return true;
+}
+
+function lpClassroomResolveTargetAnnotation(target, { hydrate = true } = {}) {
+  if (!target || !target.targetId) return null;
+  const targetId = String(target.targetId);
+  const meta = lpClassroomNotationMetaForTarget(target);
+  let annotation = lpClassroomGetManualTargetAnnotation(
+    targetId,
+    (meta && meta.fingerprint) || lpClassroomCurrentPgnFingerprint()
+  );
+  if (!annotation && meta && meta.pathKey) {
+    annotation = lpClassroomAnnotationForPath(meta.pathKey, targetId, meta.fingerprint);
+  } else if (!annotation) {
+    annotation = window.lpLiveAnnotations && window.lpLiveAnnotations[targetId] || null;
+  }
+  if (!annotation || !studyAnnotations[annotation]) annotation = null;
+  if (hydrate) {
+    window.lpLiveAnnotations = window.lpLiveAnnotations || Object.create(null);
+    if (annotation) window.lpLiveAnnotations[targetId] = annotation;
+    else delete window.lpLiveAnnotations[targetId];
+  }
+  return annotation;
+}
+
+function lpClassroomPositionFenKey(fen) {
+  return String(fen || "").trim().split(/\s+/).slice(0, 4).join(" ");
+}
+
+function lpClassroomDisplayedBoardFen() {
+  try {
+    if (isAnalysisMode && typeof analysisGame !== "undefined" && analysisGame && typeof analysisGame.fen === "function") {
+      return analysisGame.fen();
+    }
+    if (!isAdmin && typeof game !== "undefined" && game && typeof game.fen === "function") {
+      return game.fen();
+    }
+    if (isAdmin && typeof previewGame !== "undefined" && previewGame && typeof previewGame.fen === "function") {
+      return previewGame.fen();
+    }
+    if (typeof game !== "undefined" && game && typeof game.fen === "function") return game.fen();
+  } catch (_) {}
+  return "";
+}
+
+function lpClassroomTargetMatchesDisplayedPosition(target) {
+  if (!target || !target.fen || isAdmin) return true;
+  const displayedFen = lpClassroomDisplayedBoardFen();
+  if (!displayedFen) return false;
+  return lpClassroomPositionFenKey(target.fen) === lpClassroomPositionFenKey(displayedFen);
+}
+
+function lpClassroomRenderCurrentTargetAnnotation({ requirePositionMatch = false } = {}) {
+  if (!isAdmin && !allowStudentAnalysisView) return false;
+  const target = window.lpLiveCurrentTarget;
+  if (!target || !target.targetId || !target.to) return false;
+  if (requirePositionMatch && !lpClassroomTargetMatchesDisplayedPosition(target)) return false;
+  // Renderer resolves PGN NAGs and persistent overrides even if the temporary
+  // target map was cleared while navigating away from a move.
+  try { window.renderLiveMoveAnnotation(target); return true; }
+  catch (error) { console.warn("Live Classroom annotation render failed:", error); return false; }
+}
+
+// Local-only cleanup for student visibility changes. Unlike the admin clear
+// pipeline, this never broadcasts a null annotation back to the room and never
+// removes the separately-owned end-result badge layer.
+function lpClassroomClearLocalNagMarkers() {
+  const boardEl = document.getElementById("lpBoard");
+  const wrapper = document.getElementById("lpBoardWrapper");
+  if (boardEl && typeof window.cancelOlympusAnnotationReveal === "function") {
+    try { window.cancelOlympusAnnotationReveal(boardEl, { preserveResultLayers: true }); } catch (_) {}
+  }
+  [boardEl, wrapper].filter(Boolean).forEach(root => {
+    root.querySelectorAll(
+      ".lp-live-anno-marker:not(.lp-live-result-marker), .olympus-anno-reveal:not(.lp-live-result-marker)"
+    ).forEach(el => el.remove());
+  });
+}
+
+function lpClassroomBroadcastTargetAnnotation(target) {
+  if (!isAdmin || !allowStudentAnalysisView || !window.movesChannel || !target || !target.targetId) return false;
+  const meta = lpClassroomNotationMetaForTarget(target);
+  const annotation = lpClassroomResolveTargetAnnotation(target);
+  const manual = meta ? lpClassroomGetManualNagOverrides(meta.fingerprint) : null;
+  const persistManual = !!(meta && manual && Object.prototype.hasOwnProperty.call(manual, meta.pathKey));
+  try {
+    window.movesChannel.send({
+      type: "broadcast",
+      event: "live_move_annotation",
+      payload: {
+        targetId: target.targetId,
+        annotation: annotation || null,
+        nag: annotation ? ((typeof annotationToNAG !== "undefined" && annotationToNAG[annotation]) || null) : null,
+        mode: target.mode || "live",
+        moveIndex: target.moveIndex ?? null,
+        from: target.from || null,
+        to: target.to || null,
+        fen: target.fen || null,
+        notationPathKey: meta ? meta.pathKey : null,
+        notationPgnFingerprint: meta ? meta.fingerprint : null,
+        persistNotation: persistManual
+      }
+    });
+    return true;
+  } catch (error) {
+    console.warn("Live Classroom current NAG sync failed:", error);
+    return false;
+  }
+}
+
+function lpClassroomAnnotationColor(annotationKey) {
+  const anno = annotationKey && studyAnnotations[annotationKey];
+  if (!anno || !anno.class) return "";
+  window.__lpClassroomAnnotationColorCache = window.__lpClassroomAnnotationColorCache || Object.create(null);
+  if (window.__lpClassroomAnnotationColorCache[anno.class]) return window.__lpClassroomAnnotationColorCache[anno.class];
+  const probe = document.createElement("span");
+  probe.className = anno.class;
+  probe.style.cssText = "position:fixed;left:-10000px;top:-10000px;visibility:hidden;pointer-events:none;";
+  document.body.appendChild(probe);
+  let color = "";
+  try { color = getComputedStyle(probe).color || ""; } catch (_) {}
+  probe.remove();
+  if (color) window.__lpClassroomAnnotationColorCache[anno.class] = color;
+  return color;
+}
+
+function lpClassroomActiveNagBackground(annotationKey) {
+  const anno = annotationKey && studyAnnotations[annotationKey];
+  if (!anno) return "";
+  const label = String(anno.label || annotationKey).toLowerCase();
+  if (label.includes("brilliant")) return "#006f7a";
+  if (label.includes("inaccuracy")) return "#995000";
+  if (label.includes("tricky") || label.includes("interesting")) return "#9c27b0";
+  return lpClassroomAnnotationColor(annotationKey);
+}
+
+function lpClassroomGetPgnNagIndex() {
+  const pgn = lpClassroomCurrentPgn();
+  const fingerprint = lpClassroomFingerprint(pgn);
+  window.__lpClassroomPgnNagCache = window.__lpClassroomPgnNagCache || Object.create(null);
+  if (window.__lpClassroomPgnNagCache[fingerprint]) return window.__lpClassroomPgnNagCache[fingerprint];
+  const annotations = lpClassroomParsePgnNags(pgn);
+  window.__lpClassroomPgnNagCache[fingerprint] = annotations;
+  return annotations;
+}
+
+function lpClassroomParsePgnNags(pgn) {
+  const result = Object.create(null);
+  if (!pgn || typeof Chess !== "function") return result;
+  const fenMatch = /^[\t ]*\[FEN\s+"([^"]+)"\s*\]/im.exec(pgn);
+  const baseFen = fenMatch ? fenMatch[1] : null;
+  const makeGame = (path) => {
+    const game = new Chess();
+    if (baseFen) {
+      try { game.load(baseFen); } catch (_) { game.reset(); }
+    } else game.reset();
+    (path || []).forEach(uci => {
+      try {
+        const move = { from: uci.slice(0, 2), to: uci.slice(2, 4) };
+        if (uci[4]) move.promotion = uci[4];
+        game.move(move);
+      } catch (_) {}
+    });
+    return game;
+  };
+  const parseGlyph = token => ({
+    "!!": "brilliant", "!": "good", "!?": "interesting",
+    "?!": "Inaccuracy", "?": "mistake", "??": "blunder"
+  })[token] || null;
+  const text = String(pgn)
+    .replace(/^[\t ]*\[[^\]\r\n]*\][\t ]*$/gm, " ")
+    .replace(/;[^\r\n]*/g, " ");
+  const tokens = text.match(/\{[^}]*\}|\(|\)|\$\d+|!!|\?\?|!\?|\?!|!|\?|1\/2-1\/2|1-0|0-1|\*|\d+\.(?:\.\.)?|[^\s(){}]+/g) || [];
+  let path = [];
+  let chess = makeGame(path);
+  const variationStack = [];
+  const setNag = annotation => {
+    if (!annotation || !path.length) return;
+    const key = path.join(".");
+    if (studyAnnotations[annotation]) result[key] = annotation;
+  };
+
+  for (let token of tokens) {
+    if (!token) continue;
+    if (token.startsWith("{")) continue;
+    if (token === "(") {
+      variationStack.push(path.slice());
+      path = path.length ? path.slice(0, -1) : [];
+      chess = makeGame(path);
+      continue;
+    }
+    if (token === ")") {
+      path = variationStack.pop() || [];
+      chess = makeGame(path);
+      continue;
+    }
+    if (/^\$\d+$/.test(token)) {
+      setNag(nagToAnnotation && nagToAnnotation[token]);
+      continue;
+    }
+    if (/^(?:1\/2-1\/2|1-0|0-1|\*)$/.test(token) || /^\d+\.(?:\.\.)?$/.test(token) || /^e\.?p\.?$/i.test(token)) continue;
+    if (/^(?:!!|\?\?|!\?|\?!|!|\?)$/.test(token)) {
+      setNag(parseGlyph(token));
+      continue;
+    }
+
+    let san = token;
+    let glyph = null;
+    const suffix = /(!!|\?\?|!\?|\?!|!|\?)$/.exec(san);
+    if (suffix) {
+      glyph = parseGlyph(suffix[1]);
+      san = san.slice(0, -suffix[1].length);
+    }
+    san = san.replace(/^\d+\.(?:\.\.)?/, "");
+    if (!san || /^(?:1\/2-1\/2|1-0|0-1|\*)$/.test(san)) continue;
+    san = san.replace(/^0-0-0$/i, "O-O-O").replace(/^0-0$/i, "O-O");
+    let played = null;
+    try { played = chess.move(san, { sloppy: true }); } catch (_) { played = null; }
+    if (!played) continue;
+    path.push(lpClassroomMoveUci(played));
+    if (glyph) setNag(glyph);
+  }
+  return result;
+}
+
+function lpClassroomRenderMoveMarkup(move, prefix, pathKey, active, targetId, extraAttrs = "") {
+  const annotation = lpClassroomAnnotationForPath(pathKey, targetId);
+  const anno = annotation && studyAnnotations[annotation] ? studyAnnotations[annotation] : null;
+  const activeBg = active && anno ? lpClassroomActiveNagBackground(annotation) : "";
+  const cls = "lp-analysis-move" + (active ? " active" : "") + (anno ? " lp-analysis-classified" : "");
+  let cleanExtraAttrs = String(extraAttrs || "");
+  let callerStyle = "";
+  const callerStyleMatch = /\sstyle=(['"])(.*?)\1/i.exec(cleanExtraAttrs);
+  if (callerStyleMatch) {
+    callerStyle = callerStyleMatch[2];
+    cleanExtraAttrs = cleanExtraAttrs.replace(callerStyleMatch[0], "");
+  }
+  const styleParts = [];
+  if (activeBg) styleParts.push("--lp-analysis-nag-active-bg:" + lpClassroomEscapeHtml(activeBg));
+  if (callerStyle) styleParts.push(callerStyle);
+  const style = styleParts.length ? ` style="${styleParts.join(";")}"` : "";
+  const prefixHtml = prefix ? `<span class="lp-analysis-move-prefix">${lpClassroomEscapeHtml(prefix)}</span>` : "";
+  const san = lpClassroomEscapeHtml(move && move.san || "");
+  const sanClass = "lp-analysis-san" + (anno ? " " + anno.class : "");
+  const badge = anno
+    ? `<span class="study-anno-badge lp-analysis-nag-badge ${anno.class}" title="${lpClassroomEscapeHtml(anno.label)}">${lpClassroomEscapeHtml(anno.symbol)}</span>`
+    : "";
+  return `<span class="${cls}"${style}${cleanExtraAttrs} data-notation-path="${lpClassroomEscapeHtml(pathKey)}">${prefixHtml}<span class="${sanClass}">${san}</span>${badge}</span>`;
+}
+
 function renderAnalysisPGN() {
 
   const pgnBox = document.getElementById("lpPgnBox");
   if (!pgnBox) return;
+
+  // A chapter transition starts a fresh clear/suppression scope. Its original
+  // PGN NAGs and saved manual choices are then resolved again from their sources.
+  lpClassroomEnsureActiveNagChapter(lpClassroomCurrentPgnFingerprint());
 
   let html = "";
 
@@ -268399,12 +269157,13 @@ function renderAnalysisPGN() {
           </span>
         `;
       }
-      html += `
-        <span class="lp-analysis-move ${i === previewIndex - 1 ? "active" : ""}"
-              data-index="${i}" style="cursor:pointer;">
-          ${move.san}
-        </span>
-      `;
+      const pathKey = lpClassroomPathKeyFromMoves(solutionMoves.slice(0, i + 1));
+      const targetId = "puzzle:" + currentIndex + ":move:" + i;
+      html += lpClassroomRenderMoveMarkup(
+        move, "", pathKey, i === previewIndex - 1, targetId,
+        ` data-index="${i}" style="cursor:pointer;"`
+      );
+      html += " ";
     }
 
     pgnBox.innerHTML = html;
@@ -268481,22 +269240,19 @@ function lpRenderAnalysisSequence(nodeId) {
 function lpRenderMoveSpan(node, showNumber) {
   const moveNumber = Math.ceil(node.ply / 2);
   const isWhite = node.move.color === "w";
-
   let prefix = "";
-  if (isWhite) {
-    prefix = moveNumber + ". ";
-  } else if (showNumber) {
-    prefix = moveNumber + "... ";
-  }
+  if (isWhite) prefix = moveNumber + ". ";
+  else if (showNumber) prefix = moveNumber + "... ";
 
   const parent = analysisNodeMap[node.parentId];
   const isMainLine = parent && parent.mainChildId === node.id;
-
-  const cls = "lp-analysis-move" +
-    (isMainLine ? "" : " lp-analysis-variation-move") +
-    (node.id === analysisCurrentId ? " active" : "");
-
-  return `<span class="${cls}" data-node-id="${node.id}">${prefix}${node.move.san}</span>`;
+  const pathKey = lpClassroomPathKeyForAnalysisNode(node);
+  const markup = lpClassroomRenderMoveMarkup(
+    node.move, prefix, pathKey, node.id === analysisCurrentId,
+    "analysis:" + node.id,
+    ` data-node-id="${lpClassroomEscapeHtml(node.id)}"`
+  );
+  return isMainLine ? markup : markup.replace('class="lp-analysis-move', 'class="lp-analysis-move lp-analysis-variation-move');
 }
 
 function lpKeepCurrentNotationVisible() {
@@ -269011,21 +269767,16 @@ if (allowStudentAnalysisView) {
 
   let currentFen = "start";
 
-  if (isAnalysisMode) {
-
+  if (window.lpLiveCurrentTarget && window.lpLiveCurrentTarget.fen) {
+    currentFen = window.lpLiveCurrentTarget.fen;
+  } else if (isAnalysisMode) {
     currentFen = analysisGame.fen();
-
+  } else if (typeof previewGame !== "undefined" && previewGame && typeof previewGame.fen === "function") {
+    currentFen = previewGame.fen();
   } else {
-
     const tempGame = new Chess();
-
-    tempGame.load_pgn(
-      puzzles[currentIndex]
-    );
-
-    currentFen =
-      tempGame.header().FEN ||
-      "start";
+    tempGame.load_pgn(puzzles[currentIndex]);
+    currentFen = tempGame.header().FEN || "start";
   }
 
   // 🔥 IMPORTANT: use the already subscribed channel
@@ -269045,8 +269796,17 @@ if (allowStudentAnalysisView) {
 
   // When sharing is enabled, synchronize the teacher's current Annotation
   // bubble preference and any result already present at the selected end position.
-  if (allowStudentAnalysisView && isAdmin && typeof lpOnLiveResultBubblePreferenceChanged === "function") {
-    requestAnimationFrame(() => lpOnLiveResultBubblePreferenceChanged(lpSfAnnotationBubbleEnabled));
+  if (allowStudentAnalysisView && isAdmin) {
+    requestAnimationFrame(() => {
+      lpSfBroadcastAnnotationBubblePreference();
+      lpClassroomBroadcastNotationSyncSnapshot();
+      if (typeof lpOnLiveResultBubblePreferenceChanged === "function") {
+        lpOnLiveResultBubblePreferenceChanged(lpSfAnnotationBubbleEnabled);
+      }
+      if (window.lpLiveCurrentTarget) {
+        lpClassroomBroadcastTargetAnnotation(window.lpLiveCurrentTarget);
+      }
+    });
   }
 
 }
@@ -272064,6 +272824,35 @@ if (payload.event === "class_gallery_pan") {
       return;
     }
 
+    // Full per-chapter imported/manual/automatic NAG snapshot. This is sent
+    // only while Students ON is enabled and is fingerprint-checked before use.
+    if (payload.event === "live_classroom_notation_nag_snapshot") {
+      if (isAdmin || !allowStudentAnalysisView) return;
+      const snapshotData = payload.payload || {};
+      if (snapshotData.roomCode && String(snapshotData.roomCode) !== String(roomCode)) return;
+      if (lpClassroomApplyNotationSyncSnapshot(snapshotData.snapshot || null)) {
+        lpClassroomRefreshNotationViews();
+        requestAnimationFrame(() => lpClassroomRenderCurrentTargetAnnotation({ requirePositionMatch: true }));
+      }
+      return;
+    }
+
+    // Teacher-controlled visibility for ordinary Live Classroom NAG bubbles.
+    // This is separate from engine auto-annotation generation and from the
+    // result-badge channel. Students ON/OFF is enforced independently below.
+    if (payload.event === "live_annotation_bubble_visibility") {
+      if (isAdmin) return;
+      const visibility = payload.payload || {};
+      if (visibility.roomCode && String(visibility.roomCode) !== String(roomCode)) return;
+      lpSfRemoteAnnotationBubbleEnabled = visibility.enabled !== false;
+      if (!lpSfRemoteAnnotationBubbleEnabled) {
+        lpClassroomClearLocalNagMarkers();
+      } else {
+        requestAnimationFrame(() => lpClassroomRenderCurrentTargetAnnotation({ requirePositionMatch: true }));
+      }
+      return;
+    }
+
     // Teacher-controlled visibility for automatic game-result king badges.
     // This is separate from the per-student local NAG preference.
     if (payload.event === "live_result_bubble_visibility") {
@@ -272133,6 +272922,19 @@ if (
 
   if (!targetId) {
     return;
+  }
+
+  // Admin owns local rendering; students receive live move NAGs only while
+  // the classroom's Students ON / shared-board mode is enabled.
+  if (!isAdmin && !allowStudentAnalysisView) return;
+
+  if (data.notationPathKey && data.notationPgnFingerprint) {
+    lpClassroomApplyNotationNagUpdate(
+      data.notationPathKey,
+      data.annotation || null,
+      data.notationPgnFingerprint,
+      data.persistNotation === true
+    );
   }
 
   // If a broadcast belongs to a different displayed move, clear any marker
@@ -272228,17 +273030,33 @@ if (
       targetId
     ];
 
+  if (target && data.manualTargetOverride === true) {
+    lpClassroomSetManualTargetAnnotation(
+      target,
+      data.annotation || null,
+      data.notationPgnFingerprint || lpClassroomCurrentPgnFingerprint()
+    );
+    if (typeof lpAutoOwn !== "undefined") {
+      const existingManualLock = lpAutoOwn[targetId] || {};
+      lpAutoOwn[targetId] = {
+        ...existingManualLock,
+        auto: data.annotation || null,
+        locked: true
+      };
+    }
+  }
 
   if (target) {
 
     requestAnimationFrame(() => {
-
-      window.renderLiveMoveAnnotation(
-        target
-      );
-
+      if (lpClassroomTargetMatchesDisplayedPosition(target)) {
+        lpClassroomRenderManualTargetAnnotation(target);
+      }
+      lpClassroomRefreshNotationViews();
     });
 
+  } else if (data.notationPathKey) {
+    lpClassroomRefreshNotationViews();
   }
 
 
@@ -274836,6 +275654,10 @@ if (
     "lpBoard"
   );
 
+  requestAnimationFrame(() => {
+    lpClassroomRenderCurrentTargetAnnotation({ requirePositionMatch: true });
+  });
+
   return;
 }
     // ================= SYNC REQUEST =================
@@ -274906,9 +275728,16 @@ negativePoint,
 
 lpPieceFilterMode,
 
-lpLiveAnnotations,
+lpLiveAnnotations: allowStudentAnalysisView ? { ...lpLiveAnnotations } : {},
 
 lpLiveLastMove,
+
+lpLiveCurrentTarget: allowStudentAnalysisView && window.lpLiveCurrentTarget
+  ? { ...window.lpLiveCurrentTarget }
+  : null,
+liveAnnotationBubbleEnabled: !!allowStudentAnalysisView && lpSfAnnotationBubbleEnabled !== false,
+
+lpClassroomNotationNags: allowStudentAnalysisView ? lpClassroomNotationSyncSnapshot() : null,
 
 annotationFadeSettings: window.OlympusAnnotationFade
   ? window.OlympusAnnotationFade.get("live")
@@ -274970,6 +275799,11 @@ if (
   puzzles =
     data.puzzles || [];
 
+  // Restore this chapter's manual and automatic notation annotations before
+  // the student PGN panel is rendered. Fingerprint matching prevents bleed
+  // between chapters.
+  lpClassroomApplyNotationSyncSnapshot(data.lpClassroomNotationNags || null);
+
   solutionMoves =
     data.solutionMoves || [];
 
@@ -275010,15 +275844,17 @@ Object.assign(
 );
 
   allowStudentAnalysisView =
-    data.allowStudentAnalysisView || false;
+    data.allowStudentAnalysisView === true;
+  if (!allowStudentAnalysisView) lpClassroomClearLocalNagMarkers();
     lpPieceFilterMode =
   data.lpPieceFilterMode || "all";
 
 refreshLivePuzzleFilterUI();
 
   // 🏷️ LIVE ANNOTATION STATE RESTORE (additive, isolated)
-  lpLiveAnnotations =
-    data.lpLiveAnnotations || {};
+  lpLiveAnnotations = allowStudentAnalysisView
+    ? (data.lpLiveAnnotations || {})
+    : {};
 
   lpLiveLastMove =
     data.lpLiveLastMove || null;
@@ -275131,6 +275967,23 @@ if (
     updateBoardCoordinates();
   }
 
+  // Restore the teacher's NAG-bubble preference before rebuilding the current
+  // board marker. Engine auto-annotation may be OFF; stored NAGs still render.
+  lpSfRemoteAnnotationBubbleEnabled = data.liveAnnotationBubbleEnabled !== false;
+  if (data.lpLiveCurrentTarget && allowStudentAnalysisView) {
+    const restoredTarget = data.lpLiveCurrentTarget;
+    lpSetLiveAnnotationTarget({
+      targetId: restoredTarget.targetId,
+      mode: restoredTarget.mode || "live",
+      moveIndex: restoredTarget.moveIndex ?? null,
+      from: restoredTarget.from || null,
+      to: restoredTarget.to || null,
+      fen: restoredTarget.fen || null
+    });
+  } else {
+    lpSetLiveAnnotationTarget({ targetId: null, mode: "live" });
+  }
+
   // Restore the teacher's result-bubble preference and any active final-game
   // marker for students who joined/reconnected after the result was reached.
   lpLiveRemoteResultBubbleEnabled = data.liveResultBubbleEnabled !== false;
@@ -275189,13 +276042,8 @@ if (
 
   // ================= REFRESH BOARD/DRAWINGS =================
 requestAnimationFrame(() => {
-
-  document.dispatchEvent(
-    new Event(
-      "lpPositionChanged"
-    )
-  );
-
+  document.dispatchEvent(new Event("lpPositionChanged"));
+  lpClassroomRenderCurrentTargetAnnotation({ requirePositionMatch: true });
 });
 
 
@@ -275376,7 +276224,18 @@ if (
 ) {
 
   allowStudentAnalysisView =
-    payload.payload.enabled;
+    payload.payload.enabled === true;
+
+  if (!allowStudentAnalysisView) {
+    // Keep chapter annotation memory, but remove its board presentation while
+    // the teacher has Students OFF. This is local-only: never broadcast a clear
+    // from a receiving student back to the teacher or other students.
+    lpClassroomClearLocalNagMarkers();
+  } else {
+    requestAnimationFrame(() => {
+      lpClassroomRenderCurrentTargetAnnotation({ requirePositionMatch: true });
+    });
+  }
 
   return;
 }
@@ -275468,6 +276327,23 @@ if (
     new Chess(
       data.fen
     );
+
+  // Establish the same move target on the student's board before repainting
+  // cached PGN/manual/engine annotations. This is needed even when the
+  // annotation event and position event arrive in either order.
+  const studentAnalysisNode = landedId && analysisNodeMap ? analysisNodeMap[landedId] : null;
+  if (studentAnalysisNode && studentAnalysisNode.move) {
+    lpSetLiveAnnotationTarget({
+      targetId: "analysis:" + studentAnalysisNode.id,
+      mode: "analysis",
+      moveIndex: null,
+      from: studentAnalysisNode.move.from,
+      to: studentAnalysisNode.move.to,
+      fen: data.fen
+    });
+  } else {
+    lpSetLiveAnnotationTarget({ targetId: null, mode: "analysis" });
+  }
 
   // ============================================
   // UPDATE BOARD
@@ -275562,13 +276438,8 @@ if (
   renderAnalysisPGN();
 
   requestAnimationFrame(() => {
-
-    document.dispatchEvent(
-      new Event(
-        "lpPositionChanged"
-      )
-    );
-
+    document.dispatchEvent(new Event("lpPositionChanged"));
+    lpClassroomRenderCurrentTargetAnnotation({ requirePositionMatch: true });
   });
 
   return;
@@ -276996,13 +277867,34 @@ window.olympusSetLiveEvalBarVisible = function (enabled) {
 
 return {
   init,
-   broadcastDrawing,
-    whiteboardBroadcast,
+  broadcastDrawing,
+  whiteboardBroadcast,
   getRoomCode: () => roomCode,
   checkClassroomInvite: lpCheckClassroomInvite,
   listenForClassroomInvite: lpListenForClassroomInvite,
-   checkForAdminRejoin,
-  rejoinAdminRoom
+  checkForAdminRejoin,
+  rejoinAdminRoom,
+
+  // Narrow bridge for the physical annotation toolbar and modal, which live
+  // outside this isolated LivePuzzle closure. Keep the underlying helpers
+  // private while making the existing manual-annotation pipeline callable.
+  resolveTargetAnnotation: lpClassroomResolveTargetAnnotation,
+  notationMetaForTarget: lpClassroomNotationMetaForTarget,
+  setManualTargetAnnotation: lpClassroomSetManualTargetAnnotation,
+  currentPgnFingerprint: lpClassroomCurrentPgnFingerprint,
+  persistManualNag: lpClassroomPersistManualNag,
+  refreshNotationViews: lpClassroomRefreshNotationViews,
+  renderManualTargetAnnotation: lpClassroomRenderManualTargetAnnotation,
+  lockManualAnnotationTarget(targetId, annotation) {
+    if (!targetId) return false;
+    const existingManualLock = lpAutoOwn[targetId] || {};
+    lpAutoOwn[targetId] = {
+      ...existingManualLock,
+      auto: annotation || null,
+      locked: true
+    };
+    return true;
+  }
 };
 
 })();
