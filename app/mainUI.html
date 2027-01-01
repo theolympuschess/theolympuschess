@@ -11446,7 +11446,7 @@ No JS / No HTML changes
   position: absolute;
 
   /* Align beside the actual 600px chessboard */
-  top: 136px;
+  top: 104px;
   left: calc(50% + 305px);
   right: auto;
 
@@ -56145,13 +56145,21 @@ data-role="admin-only">
 
         </div>
 
-        <!-- NOTATION -->
-        <div class="mp-card mp-notation">
-          <div class="mp-notation-header">
-            <span>📜 Game Notation</span>
-            <button id="mpCopyPGN">📋 Copy</button>
-          </div>
-          <div id="mpMoves"></div>
+      </div><!-- /.mp-controls -->
+
+      <!-- LIVE MATCH NOTATION / READ-ONLY NAVIGATION -->
+      <div class="mp-card mp-notation">
+        <div class="mp-notation-header">
+          <span>📜 Game Notation</span>
+          <button id="mpCopyPGN" type="button">📋 Copy</button>
+        </div>
+        <div id="mpMoves" aria-label="Live Match game notation"></div>
+        <div id="mpLiveNavigation" class="mp-live-navigation" aria-label="Navigate live match moves">
+          <button id="mpLiveGoStart" class="mp-live-nav-btn" type="button" title="Starting position" aria-label="Starting position">⏮</button>
+          <button id="mpLivePrevMove" class="mp-live-nav-btn" type="button" title="Previous move" aria-label="Previous move">◀</button>
+          <span id="mpReviewCounter" class="mp-live-review-counter">0 / 0</span>
+          <button id="mpLiveNextMove" class="mp-live-nav-btn" type="button" title="Next move" aria-label="Next move">▶</button>
+          <button id="mpLiveGoLatest" class="mp-live-nav-btn" type="button" title="Latest position" aria-label="Latest position">⏭</button>
         </div>
       </div>
 
@@ -159038,7 +159046,9 @@ let studyPieceFilterMode = "all";
     computerBoard: "computerBoardWrapper",
     // The assignment/admin PGN viewer owns its own annotation portal inside
     // its board container; it never shares Study or Classroom overlay state.
-    pgnViewerBoard: "pgnViewerBoard"
+    pgnViewerBoard: "pgnViewerBoard",
+    // Live Match owns an isolated annotation portal on #mpBoard.
+    mpBoard: "mpBoard"
   };
 
   function getAnnotationPortal(boardEl, create = false) {
@@ -159116,6 +159126,8 @@ let studyPieceFilterMode = "all";
       document.addEventListener("lpBoardFlipped", update);
     } else if (boardEl.id === "computerBoard") {
       document.addEventListener("computerBoardFlipped", update);
+    } else if (boardEl.id === "mpBoard") {
+      document.addEventListener("mpBoardFlipped", update);
     }
     window.addEventListener("resize", update, { passive: true });
     update();
@@ -159162,6 +159174,14 @@ let studyPieceFilterMode = "all";
       return window.createOlympusPGNViewerResultSquareLayer(
         squareEl,
         pgnViewerResultSide[1] + "-" + pgnViewerResultSide[2]
+      ) || squareEl;
+    }
+
+    const mpResultSide = /^mp-(draw|resign|mate)-result-(white|black)$/.exec(String(targetId || ""));
+    if (mpResultSide && typeof window.createOlympusLiveMatchResultSquareLayer === "function") {
+      return window.createOlympusLiveMatchResultSquareLayer(
+        squareEl,
+        mpResultSide[1] + "-" + mpResultSide[2]
       ) || squareEl;
     }
 
@@ -159370,6 +159390,40 @@ let studyPieceFilterMode = "all";
     }
   };
 
+  // Live Match final-result reveals use independent square layers so a Draw
+  // can animate both kings simultaneously without replacing another marker.
+  window.createOlympusLiveMatchResultSquareLayer = function (squareEl, key) {
+    try {
+      if (!squareEl || !key) return null;
+      const boardEl = squareEl.closest("#mpBoard");
+      if (!boardEl) return null;
+      const portal = getAnnotationPortal(boardEl, true);
+      if (!portal) return null;
+      const safeKey = String(key).replace(/[^a-z0-9-]/gi, "");
+      let layer = portal.querySelector(
+        ':scope > .olympus-mp-result-square[data-result-key="' + safeKey + '"]'
+      );
+      if (!layer) {
+        layer = document.createElement("div");
+        layer.className = "olympus-mp-result-square";
+        layer.dataset.resultKey = safeKey;
+        layer.style.cssText = `
+          position:absolute; display:block; overflow:visible; pointer-events:none;
+          z-index:2; margin:0; padding:0; border:0;
+        `;
+        portal.appendChild(layer);
+      } else {
+        layer.replaceChildren();
+      }
+      layer.__olympusSquareElement = squareEl;
+      if (typeof portal.__olympusUpdate === "function") portal.__olympusUpdate();
+      return layer;
+    } catch (error) {
+      console.warn("Live Match result annotation layer could not be created:", error);
+      return null;
+    }
+  };
+
   function removeAnnotationPortal(boardEl) {
     if (!boardEl || !ANNOTATION_PORTAL_CONFIG[boardEl.id]) return;
     const wrapper = document.getElementById(ANNOTATION_PORTAL_CONFIG[boardEl.id]);
@@ -159384,6 +159438,8 @@ let studyPieceFilterMode = "all";
       document.removeEventListener("lpBoardFlipped", portal.__olympusOnFlip);
     } else if (boardEl.id === "computerBoard") {
       document.removeEventListener("computerBoardFlipped", portal.__olympusOnFlip);
+    } else if (boardEl.id === "mpBoard") {
+      document.removeEventListener("mpBoardFlipped", portal.__olympusOnFlip);
     }
     window.removeEventListener("resize", portal.__olympusOnResize);
     portal.remove();
@@ -159413,7 +159469,8 @@ let studyPieceFilterMode = "all";
         child.classList.contains("olympus-study-draw-result-square") ||
         child.classList.contains("olympus-live-result-square") ||
         child.classList.contains("olympus-vsbot-result-square") ||
-        child.classList.contains("olympus-pgn-viewer-result-square")
+        child.classList.contains("olympus-pgn-viewer-result-square") ||
+        child.classList.contains("olympus-mp-result-square")
       )
     );
     if (!hasResultLayer) {
@@ -159744,7 +159801,7 @@ let studyPieceFilterMode = "all";
       // parallel animations retain their original cancellation behaviour.
       protectedResultLayer: !!(
         allowParallel &&
-        /^(?:study|live|vsbot)-(?:draw|resign|mate)-result-(?:white|black)$/.test(String(targetId || ""))
+        /^(?:study|live|vsbot|mp)-(?:draw|resign|mate)-result-(?:white|black)$/.test(String(targetId || ""))
       ),
       cancel() {
         if (done) return;
@@ -189732,7 +189789,19 @@ let mpReplayStartFen = null;
 let mpCurrentReplayGame = null;
 let mpArchiveSaved = false
 
-
+// Live Match read-only review state. mpChess remains the authoritative live
+// game; historical navigation renders from these cached FENs only.
+let mpLiveReviewMoves = [];
+let mpLiveReviewFens = [];
+let mpLiveReviewIndex = 0;
+let mpLiveReviewPgnKey = "";
+let mpLiveKeyboardArmed = false;
+let mpLiveEndResultState = null;
+let mpLiveEndResultMarkers = [];
+let mpLiveEndResultRenderToken = 0;
+let mpTerminalFinishTimer = null;
+let mpTerminalFinishKey = "";
+let mpFinishedReviewMode = false;
 
 
 const mpReplayModal = document.getElementById('mpReplayModal')
@@ -189954,10 +190023,244 @@ const mpDrawDeclineBtn = document.getElementById('mpDrawDeclineBtn')
 
 
 mpCopyBtn.onclick = () => {
-  navigator.clipboard.writeText(mpMovesBox.textContent || '')
-  mpCopyBtn.textContent = '✅ Copied'
-  setTimeout(() => (mpCopyBtn.textContent = '📋 Copy'), 1000)
+  navigator.clipboard.writeText(lastPgn || mpMovesBox.textContent || '').catch(error => console.warn('Live Match PGN copy failed:', error));
+  const prior = mpCopyBtn.textContent;
+  mpCopyBtn.textContent = '✅ Copied';
+  setTimeout(() => (mpCopyBtn.textContent = prior || '📋 Copy'), 1000);
 }
+
+// Build a separate read-only move/FEN timeline from the authoritative PGN.
+// It never calls undo() or otherwise mutates mpChess.
+function mpBuildLiveReviewTimeline(rawPgn, fallbackFen = null) {
+  const pgn = String(rawPgn || "");
+  const parts = mpSplitPgnHeaderAndMoves(pgn);
+  let parsed = new Chess();
+  let moves = [];
+  try {
+    if (pgn.trim()) parsed.load_pgn(pgn);
+    moves = parsed.history({ verbose: true }) || [];
+  } catch (error) {
+    console.warn("Live Match notation could not be parsed:", error);
+    moves = [];
+  }
+
+  const startFen = mpPgnHeaderValue(parts.headers, "FEN") ||
+    mpResolveStartFenFromRoom(pgn, fallbackFen || mpGameStartFen || mpStandardStartFen);
+  const replay = new Chess();
+  if (startFen && startFen !== mpStandardStartFen) {
+    if (!replay.load(startFen)) replay.reset();
+  } else {
+    replay.reset();
+  }
+
+  const fens = [replay.fen()];
+  const validMoves = [];
+  moves.forEach(move => {
+    let applied = null;
+    try {
+      applied = replay.move({ from: move.from, to: move.to, promotion: move.promotion || "q" });
+    } catch (_) {}
+    if (!applied && move.san) {
+      try { applied = replay.move(move.san); } catch (_) {}
+    }
+    if (applied) {
+      validMoves.push({ ...applied });
+      fens.push(replay.fen());
+    }
+  });
+  return { moves: validMoves, fens, startFen: fens[0] || startFen || mpStandardStartFen };
+}
+
+function mpCenterCurrentNotationMove(plyIndex) {
+  if (!mpMovesBox) return;
+  if (!plyIndex) {
+    mpMovesBox.scrollTo({ top: 0, behavior: "auto" });
+    return;
+  }
+  const active = mpMovesBox.querySelector('.mp-live-san-btn.current[data-ply="' + plyIndex + '"]');
+  if (!active || !mpMovesBox.clientHeight) return;
+
+  // Center the entire move row so the selected SAN remains clearly visible
+  // whether it is White's or Black's half-move in that row.
+  const target = active.closest('.mp-live-move-row') || active;
+  const containerRect = mpMovesBox.getBoundingClientRect();
+  const targetRect = target.getBoundingClientRect();
+  const desired = mpMovesBox.scrollTop +
+    (targetRect.top - containerRect.top) +
+    targetRect.height / 2 -
+    mpMovesBox.clientHeight / 2;
+  const maxScroll = Math.max(0, mpMovesBox.scrollHeight - mpMovesBox.clientHeight);
+  const nextScrollTop = Math.max(0, Math.min(maxScroll, desired));
+  mpMovesBox.scrollTo({ top: nextScrollTop, behavior: "auto" });
+}
+
+function mpUpdateLiveNotationSelection(center = true) {
+  if (!mpMovesBox) return;
+  mpMovesBox.querySelectorAll('.mp-live-san-btn').forEach(button => {
+    const ply = Number(button.dataset.ply || 0);
+    const active = ply === mpLiveReviewIndex;
+    button.classList.toggle('current', active);
+    button.setAttribute('aria-current', active ? 'step' : 'false');
+  });
+  const counter = document.getElementById('mpReviewCounter');
+  if (counter) counter.textContent = `${mpLiveReviewIndex} / ${mpLiveReviewMoves.length}`;
+  const startBtn = document.getElementById('mpLiveGoStart');
+  const prevBtn = document.getElementById('mpLivePrevMove');
+  const nextBtn = document.getElementById('mpLiveNextMove');
+  const latestBtn = document.getElementById('mpLiveGoLatest');
+  if (startBtn) startBtn.disabled = mpLiveReviewIndex <= 0;
+  if (prevBtn) prevBtn.disabled = mpLiveReviewIndex <= 0;
+  if (nextBtn) nextBtn.disabled = mpLiveReviewIndex >= mpLiveReviewMoves.length;
+  if (latestBtn) latestBtn.disabled = mpLiveReviewIndex >= mpLiveReviewMoves.length;
+  if (center) requestAnimationFrame(() => mpCenterCurrentNotationMove(mpLiveReviewIndex));
+  mpSyncLiveMatchEndResultVisibility();
+}
+
+function mpRenderLiveNotationFromTimeline() {
+  if (!mpMovesBox) return;
+  mpMovesBox.replaceChildren();
+  for (let i = 0; i < mpLiveReviewMoves.length; i += 2) {
+    const row = document.createElement('div');
+    row.className = 'mp-live-move-row';
+    const number = document.createElement('span');
+    number.className = 'mp-live-move-number';
+    number.textContent = `${Math.floor(i / 2) + 1}.`;
+    row.appendChild(number);
+
+    [i, i + 1].forEach(plyIndex => {
+      const move = mpLiveReviewMoves[plyIndex];
+      if (!move) {
+        const empty = document.createElement('span');
+        empty.className = 'mp-live-san-empty';
+        row.appendChild(empty);
+        return;
+      }
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'mp-live-san-btn';
+      button.dataset.ply = String(plyIndex + 1);
+      button.textContent = move.san || '';
+      button.setAttribute('aria-label', `Move ${plyIndex + 1}: ${move.san || ''}`);
+      button.addEventListener('click', event => {
+        event.preventDefault(); event.stopPropagation();
+        mpLiveKeyboardArmed = true;
+        mpSetLiveReviewIndex(Number(button.dataset.ply));
+      });
+      row.appendChild(button);
+    });
+    mpMovesBox.appendChild(row);
+  }
+  if (!mpLiveReviewMoves.length) {
+    const empty = document.createElement('div');
+    empty.className = 'mp-live-notation-empty';
+    empty.textContent = roomId ? 'No moves yet' : 'Moves will appear here…';
+    mpMovesBox.appendChild(empty);
+  }
+  mpUpdateLiveNotationSelection(true);
+}
+
+function mpSetLiveReviewIndex(index) {
+  const max = mpLiveReviewMoves.length;
+  mpLiveReviewIndex = Math.max(0, Math.min(max, Number(index) || 0));
+  const fen = mpLiveReviewFens[mpLiveReviewIndex] || mpChess.fen();
+  if (mpBoard && fen) {
+    mpClearCheckHighlight();
+    mpBoard.position(fen, false);
+    if (mpLiveReviewIndex >= max) updateTurnHighlight();
+  }
+  mpUpdateLiveNotationSelection(true);
+}
+
+function mpRebuildLiveReviewFromPgn(rawPgn, fallbackFen = null, snapToLatest = true) {
+  const pgn = String(rawPgn || '');
+  const built = mpBuildLiveReviewTimeline(pgn, fallbackFen);
+  mpLiveReviewMoves = built.moves;
+  mpLiveReviewFens = built.fens;
+  mpLiveReviewPgnKey = pgn;
+  mpLiveReviewIndex = snapToLatest ? mpLiveReviewMoves.length : Math.min(mpLiveReviewIndex, mpLiveReviewMoves.length);
+  mpRenderLiveNotationFromTimeline();
+  if (mpBoard && mpLiveReviewFens.length) {
+    const fen = mpLiveReviewFens[mpLiveReviewIndex] || mpChess.fen();
+    mpClearCheckHighlight();
+    mpBoard.position(fen, false);
+    if (mpLiveReviewIndex === mpLiveReviewMoves.length) updateTurnHighlight();
+  }
+  mpSyncLiveMatchEndResultVisibility();
+  mpUpdateLiveNavigationVisibility();
+}
+
+function mpClearLiveMatchNavigation() {
+  mpLiveReviewMoves = [];
+  mpLiveReviewFens = [mpGameStartFen || mpStandardStartFen];
+  mpLiveReviewIndex = 0;
+  mpLiveReviewPgnKey = '';
+  if (mpMovesBox) mpMovesBox.replaceChildren();
+  mpUpdateLiveNotationSelection(false);
+  mpUpdateLiveNavigationVisibility();
+}
+
+function mpIsAtLatestReviewPosition() { return mpLiveReviewIndex >= mpLiveReviewMoves.length; }
+function mpCanPlayFromDisplayedPosition() { return mpIsAtLatestReviewPosition(); }
+
+function mpUpdateLiveNavigationVisibility(forceVisible = null) {
+  const controls = document.getElementById('mpLiveNavigation');
+  if (!controls) return;
+  controls.hidden = forceVisible == null ? !((roomId && mySide) || mpFinishedReviewMode) : !forceVisible;
+}
+
+const mpLiveGoStartBtn = document.getElementById('mpLiveGoStart');
+const mpLivePrevBtn = document.getElementById('mpLivePrevMove');
+const mpLiveNextBtn = document.getElementById('mpLiveNextMove');
+const mpLiveGoLatestBtn = document.getElementById('mpLiveGoLatest');
+if (mpLiveGoStartBtn) mpLiveGoStartBtn.addEventListener('click', () => mpSetLiveReviewIndex(0));
+if (mpLivePrevBtn) mpLivePrevBtn.addEventListener('click', () => mpSetLiveReviewIndex(mpLiveReviewIndex - 1));
+if (mpLiveNextBtn) mpLiveNextBtn.addEventListener('click', () => mpSetLiveReviewIndex(mpLiveReviewIndex + 1));
+if (mpLiveGoLatestBtn) mpLiveGoLatestBtn.addEventListener('click', () => mpSetLiveReviewIndex(mpLiveReviewMoves.length));
+
+const mpLiveMatchSection = document.getElementById('livematch-section');
+if (mpLiveMatchSection) {
+  mpLiveMatchSection.tabIndex = 0;
+  mpLiveMatchSection.addEventListener('pointerdown', event => {
+    const target = event.target;
+    if (target && target.closest('input, select, textarea, [contenteditable="true"]')) { mpLiveKeyboardArmed = false; return; }
+    mpLiveKeyboardArmed = true;
+    try { mpLiveMatchSection.focus({ preventScroll: true }); } catch (_) {}
+  });
+}
+
+// Live Match only: keep the active SAN centered after live updates and when
+// this tab is revealed/resized after having been hidden.
+function mpScheduleLiveNotationCenter() {
+  if (!mpMovesBox || !mpMovesBox.clientHeight) return;
+  requestAnimationFrame(() => mpCenterCurrentNotationMove(mpLiveReviewIndex));
+}
+if (mpMovesBox && typeof ResizeObserver !== 'undefined') {
+  const mpNotationResizeObserver = new ResizeObserver(() => mpScheduleLiveNotationCenter());
+  mpNotationResizeObserver.observe(mpMovesBox);
+}
+if (mpLiveMatchSection && typeof MutationObserver !== 'undefined') {
+  const mpLiveSectionVisibilityObserver = new MutationObserver(() => {
+    if (getComputedStyle(mpLiveMatchSection).display !== 'none') mpScheduleLiveNotationCenter();
+  });
+  mpLiveSectionVisibilityObserver.observe(mpLiveMatchSection, { attributes: true, attributeFilter: ['style', 'class'] });
+}
+window.addEventListener('resize', mpScheduleLiveNotationCenter, { passive: true });
+
+document.addEventListener('keydown', event => {
+  const section = document.getElementById('livematch-section');
+  const livePanel = document.getElementById('mpLivePanel');
+  const liveTab = document.getElementById('mpTabLive');
+  if (!section || getComputedStyle(section).display === 'none' ||
+      (livePanel && livePanel.style.display === 'none') ||
+      (liveTab && !liveTab.classList.contains('active')) ||
+      !mpLiveKeyboardArmed || event.altKey || event.ctrlKey || event.metaKey) return;
+  if (event.target && event.target.closest('input, select, textarea, [contenteditable="true"]')) return;
+  if (event.key === 'ArrowLeft') { event.preventDefault(); event.stopPropagation(); mpSetLiveReviewIndex(mpLiveReviewIndex - 1); }
+  else if (event.key === 'ArrowRight') { event.preventDefault(); event.stopPropagation(); mpSetLiveReviewIndex(mpLiveReviewIndex + 1); }
+  else if (event.key === 'Home') { event.preventDefault(); event.stopPropagation(); mpSetLiveReviewIndex(0); }
+  else if (event.key === 'End') { event.preventDefault(); event.stopPropagation(); mpSetLiveReviewIndex(mpLiveReviewMoves.length); }
+}, true);
+
 
 /* ===============================
    UNIVERSAL FLOATING MODAL
@@ -190012,6 +190315,7 @@ mpLastTapTime = now
   if (!square) return
 
   // ❌ Game guards
+  if (!mpCanPlayFromDisplayedPosition()) return
   if (mpGameOver || mpIntroActive) return
   if (moveLock) return
   if (serverTurn !== mySide) return
@@ -190099,6 +190403,8 @@ function mpForcePOVLayout() {
 ================================ */
 
 function mpInstantMove(from, to, promotion = null) {
+
+  if (!mpCanPlayFromDisplayedPosition()) return false;
 
   // 🔥 PROMOTION CHECK (tap system)
   const piece = mpChess.get(from)
@@ -190264,96 +190570,61 @@ function mpDrawArrow(from, to) {
 
 
 function mpEndAndUnlock() {
-  // 🔴 STOP EVERYTHING
-  stopClock()
-   // 🏷️ remove leftover annotation + deselect admin tool
-  window.mpResetLiveAnnotationState()
+  // The match is over, but keep its final board, notation timeline and result
+  // badge available for read-only replay. Release networking/session state only.
+  stopClock();
+  if (mpTerminalFinishTimer) { clearTimeout(mpTerminalFinishTimer); mpTerminalFinishTimer = null; }
+  mpTerminalFinishKey = '';
 
-  // Leave realtime room
   if (channel) {
-    supabase.removeChannel(channel)
-    channel = null
+    supabase.removeChannel(channel);
+    channel = null;
   }
 
-  // 🔄 RESET CORE STATE
-  roomId = null
-  mpGameOver = false   // 🔥 FIX (was true ❌)
-  mpArchiveSaved = false
-  moveLock = false
-  mpTapSource = null
-  localFlip = false
-  rematchHandled = false
-  lastFen = null
-  lastPgn = ""
-  mpGameStartFen = mpStandardStartFen
+  roomId = null;
+  mpGameOver = true;
+  mpFinishedReviewMode = true;
+  moveLock = false;
+  mpTapSource = null;
+  localFlip = false;
+  rematchHandled = false;
+  lastFen = mpChess ? mpChess.fen() : lastFen;
 
-  // 🔄 RESET ENGINE
-  mpChess = new Chess()
+  // Deselect the manual annotation toolbar without clearing result/board layers.
+  window.mpSelectedAnnotationType = null;
+  document.querySelectorAll('#mpLiveAnnoToolbar .mp-live-anno-toolbar-btn.active')
+    .forEach(button => button.classList.remove('active'));
 
-  // 🔄 RESET BOARD
-if (mpBoard) {
-  mpBoard.orientation('white')
+  mpUpdateLiveNavigationVisibility(true);
+  // Clear only the ordinary toolbar marker here. Do not tear down the shared
+  // reveal layer: a slow device may still be finishing the terminal badge.
+  if (window.mpLiveAnnotationFadeTimer !== null && window.mpLiveAnnotationFadeTimer !== undefined) {
+    clearTimeout(window.mpLiveAnnotationFadeTimer);
+  }
+  window.mpLiveAnnotationFadeTimer = null;
+  window.mpLiveAnnotationFadeToken = (Number(window.mpLiveAnnotationFadeToken) || 0) + 1;
+  window.mpLiveAnnotation = null;
+  document.querySelectorAll('#mpBoard .mp-live-anno-marker').forEach(marker => marker.remove());
+  mpClearSession();
 
-  // 🔥 CLEAR BEFORE RESET
-  mpClearCheckHighlight()
+  // The completed board stays at its final position. Historical review uses
+  // cached FENs and cannot mutate mpChess because mpGameOver remains true.
+  if (mpBoard && mpChess) {
+    mpBoard.position(mpChess.fen(), false);
+    attachCheckHook(mpBoard, mpChess, 'mpBoard');
+  }
+  mpUpdateLiveNotationSelection(false);
 
-  mpBoard.position('start', false)
+  // Allow the user to create or join a new match; those handlers clear the
+  // completed review/badges before initializing the next room.
+  mpCreateBtn.disabled = false;
+  mpJoinBtn.disabled = false;
+  mpRematchBtn.disabled = false;
+  mpDrawBtn.disabled = false;
+  mpDrawBtn.textContent = '🤝 Draw';
 
-  // 🔥 REATTACH
-  attachCheckHook(mpBoard, mpChess, "mpBoard")
+  console.log('✅ Live Match finished — final game retained for read-only review');
 }
-  
-
-  // 🔄 RESET POV
-// 🔥 KEEP POV BASED ON SIDE
-const correctOrientation = mySide === 'b' ? 'black' : 'white'
-
-// Apply to board if exists
-if (mpBoard) {
-  mpBoard.orientation(correctOrientation)
-}
-
-// Sync global
-window.mpCurrentOrientation = correctOrientation
-
-// Fix layout
-mpForcePOVLayout()
-
-  // 🔄 RESET NAMES
-  mpWhiteName = 'White'
-  mpBlackName = 'Black'
-  updateMpPlayerLabels()
-
-  // 🔄 RESET UI
-  mpMovesBox.textContent = ""
-  mpRoomCode.textContent = ""
-  mpJoinCode.value = ""
-
-  // 🔄 RESET CLOCK UI
-  const topClock = document.getElementById('clockBlack')
-  const bottomClock = document.getElementById('clockWhite')
-
-  if (topClock) topClock.textContent = "0:00"
-  if (bottomClock) bottomClock.textContent = "0:00"
-
-  // 🔄 ENABLE BUTTONS AGAIN
-  mpCreateBtn.disabled = false
-  mpJoinBtn.disabled = false
-
-  mpRematchBtn.disabled = false
-  mpRematchBtn.textContent = "Rematch"
-
-  mpDrawBtn.disabled = false
-  mpDrawBtn.textContent = "🤝 Draw"
-
-  // 🔄 CLEAR SESSION
-  mpClearSession()
-
-  console.log("✅ Game fully reset — ready for new game")
-}
-
-
-
 
 
 
@@ -190476,28 +190747,18 @@ mpDrawAcceptBtn.onclick = async () => {
     }
 
 
-    // Your local result
-    mpShowModal(
-      'Game Over',
-      '🏳 You resigned. Opponent wins.'
-    );
+    // Show the same final resignation badge on both players' boards before
+    // the existing post-game reset runs. The room remains joined during reveal.
+    mpFinishGameWithDelay({
+      banner: '🏳️ Resignation!',
+      title: 'Game Over',
+      message: '🏳 You resigned. Opponent wins.',
+      winner,
+      resultType: 'resign',
+      losingSide: mySide
+    });
 
-
-    // Save archive
-    mpArchiveSaveGame(winner);
-
-
-    // Clear saved session
-    mpClearSession();
-
-
-    // Fully reset Live Match
-    mpEndAndUnlock();
-
-
-    // Restore Draw modal for future games
     mpRestoreDrawModal();
-
     return;
   }
 
@@ -190531,17 +190792,13 @@ mpDrawAcceptBtn.onclick = async () => {
     .eq('id', roomId);
 
 
-  mpShowModal(
-    'Draw',
-    '🤝 Game ended in a draw'
-  );
-
-
-  // Archive
-  mpArchiveSaveGame("draw");
-
-  // Reset
-  mpEndAndUnlock();
+  mpFinishGameWithDelay({
+    banner: '🤝 Draw!',
+    title: 'Draw',
+    message: '🤝 Game ended in a draw',
+    winner: 'draw',
+    resultType: 'draw'
+  });
 };
 
 
@@ -190658,7 +190915,9 @@ mpFlipBtn.onclick = () => {
    window.mpRefreshLiveAnnotation()      // 🏷️ redraw marker after flip
   // ✅ TRACK IT MANUALLY
   window.mpCurrentOrientation = newOrientation
-
+  document.dispatchEvent(new Event('mpBoardFlipped'));
+  window.mpRefreshLiveAnnotation();
+  mpSyncLiveMatchEndResultVisibility();
 
   // 🔥 IMPORTANT
  mpForcePOVLayout()
@@ -191093,7 +191352,10 @@ async function mpLoadArchive(options = {}) {
 }
 
 async function mpHardResetRoom(newSide = null, keepTime = false) {
+  mpFinishedReviewMode = false;
   liveMatchXPGranted = false
+  mpClearLiveMatchEndResultMarkers();
+  mpClearLiveMatchNavigation();
 
   if (!roomId) return
 
@@ -193879,6 +194141,7 @@ if (!("ontouchstart" in window || navigator.maxTouchPoints > 0)) {
 ================================ */
 
 function mpOnDragStart(source, piece) {
+  if (!mpCanPlayFromDisplayedPosition()) return false
   if (mpIntroActive) return false
   // ❌ Move in progress
   if (moveLock) return false
@@ -193909,6 +194172,8 @@ function mpOnDragStart(source, piece) {
 ================================ */
 
 function onLiveMatchDrop(source, target) {
+  // Historical review is read-only; only the live/latest position accepts moves.
+  if (!mpCanPlayFromDisplayedPosition()) return 'snapback'
   // Guards
   if (mpIntroActive || mpGameOver) return 'snapback'
   if (serverTurn !== mySide) return 'snapback'
@@ -193966,21 +194231,216 @@ mpClearArrow()
    GAME END WITH DELAY (checkmate / time)
    mpGameOver must already be true before calling.
 ================================ */
-function mpFinishGameWithDelay({ banner, title, message, winner, delay = 4000 }) {
+function mpGetLiveMatchKingSquaresFromFen(fen) {
+  const placement = String(fen || '').trim().split(/\s+/)[0];
+  const ranks = placement.split('/');
+  if (ranks.length !== 8) return [];
+  const files = 'abcdefgh';
+  const kings = [];
+  ranks.forEach((rankText, row) => {
+    let file = 0;
+    for (const symbol of rankText) {
+      if (/^[1-8]$/.test(symbol)) { file += Number(symbol); continue; }
+      if ((symbol === 'K' || symbol === 'k') && file >= 0 && file < 8) {
+        kings.push({ side: symbol === 'K' ? 'white' : 'black', square: files[file] + String(8 - row) });
+      }
+      file++;
+    }
+  });
+  return kings;
+}
 
-  stopClock()
+function mpSetLiveMatchEndResultMarkersVisible(visible) {
+  const boardEl = document.getElementById('mpBoard');
+  if (!boardEl) return;
+  const value = visible ? 'visible' : 'hidden';
+  boardEl.querySelectorAll('.olympus-mp-result-square, .mp-end-result-marker, .olympus-anno-reveal[data-target-id^="mp-"]').forEach(node => {
+    node.style.visibility = value;
+  });
+}
 
-  // Brief notice while the final position stays on the board
-  showJoinBanner(banner)
+function mpClearLiveMatchEndResultMarkers() {
+  mpLiveEndResultRenderToken++;
+  const boardEl = document.getElementById('mpBoard');
+  if (boardEl && typeof window.cancelOlympusAnnotationRevealForBoard === 'function') {
+    try { window.cancelOlympusAnnotationRevealForBoard(boardEl); } catch (_) {}
+  }
+  if (boardEl) {
+    boardEl.querySelectorAll('.mp-end-result-marker, .olympus-anno-reveal[data-target-id^="mp-"], .olympus-mp-result-square').forEach(node => node.remove());
+    const portal = boardEl.querySelector('.olympus-board-annotation-overlay[data-board-id="mpBoard"]');
+    if (portal) portal.remove();
+  }
+  mpLiveEndResultMarkers = [];
+  mpLiveEndResultState = null;
+}
 
-  setTimeout(() => {
-    playKFQCompleteSound()          // sound appears with the modal
-    mpShowModal(title, message)
+function mpRenderLiveMatchEndResultMarkers() {
+  const state = mpLiveEndResultState;
+  const boardEl = document.getElementById('mpBoard');
+  if (!state || !boardEl || !mpBoard) return false;
+  if (!mpIsAtLatestReviewPosition()) {
+    mpSetLiveMatchEndResultMarkersVisible(false);
+    return false;
+  }
 
-    mpArchiveSaveGame(winner)
-    mpClearSession()
-    mpEndAndUnlock()                // reset happens only after the delay
-  }, delay)
+  const latestFen = mpLiveReviewFens[mpLiveReviewMoves.length] || state.fen;
+  if (!latestFen || latestFen !== state.fen) {
+    mpSetLiveMatchEndResultMarkersVisible(false);
+    return false;
+  }
+
+  const kings = mpGetLiveMatchKingSquaresFromFen(state.fen);
+  let targets = [];
+  if (state.type === 'draw') {
+    const whiteKing = kings.find(item => item.side === 'white');
+    const blackKing = kings.find(item => item.side === 'black');
+    if (whiteKing && blackKing) targets = [whiteKing, blackKing];
+  } else {
+    const loser = kings.find(item => item.side === state.losingSide);
+    if (loser) targets = [loser];
+  }
+  if (!targets.length) return false;
+
+  const expected = targets.length;
+  const connected = mpLiveEndResultMarkers.filter(marker => marker && marker.isConnected).length;
+  if (connected === expected && mpLiveEndResultMarkers.every(marker => marker.dataset.resultKey === state.key)) {
+    mpSetLiveMatchEndResultMarkersVisible(true);
+    return true;
+  }
+
+  const renderToken = ++mpLiveEndResultRenderToken;
+  const isDraw = state.type === 'draw';
+  const annotationClass = isDraw ? 'anno-equal' : 'anno-blunder';
+  const fallbackColor = isDraw ? '#ff72b7' : '#ff1744';
+  const colorProbe = document.createElement('span');
+  colorProbe.className = annotationClass;
+  colorProbe.style.cssText = 'position:fixed;left:-10000px;top:-10000px;visibility:hidden;pointer-events:none;';
+  document.body.appendChild(colorProbe);
+  let nagColor = fallbackColor;
+  try { nagColor = getComputedStyle(colorProbe).color || fallbackColor; } catch (_) {}
+  colorProbe.remove();
+
+  const annotation = isDraw
+    ? { symbol: '=', label: 'Draw', class: 'anno-equal', animationFontSize: 'clamp(42px, 7vw, 76px)' }
+    : state.type === 'mate'
+      ? { symbol: '#', label: 'Mate', class: 'anno-blunder', animationFontSize: 'clamp(42px, 7vw, 76px)' }
+      : { symbol: '⚑', label: 'Resign', class: 'anno-blunder', animationFontSize: 'clamp(42px, 7vw, 76px)' };
+
+  const render = () => {
+    if (renderToken !== mpLiveEndResultRenderToken || !boardEl.isConnected ||
+        mpLiveEndResultState !== state || !mpIsAtLatestReviewPosition()) return;
+    const squareTargets = targets.map(king => ({ king, squareEl: boardEl.querySelector('.square-' + king.square) }));
+    if (squareTargets.some(item => !item.squareEl)) return;
+
+    // Remove any previous per-king result overlays only. The underlying move
+    // history, regular NAG state, board position, clocks and server state stay intact.
+    squareTargets.forEach(({ king, squareEl }) => {
+      const resultKey = `${state.type}-${king.side}`;
+      const targetId = `mp-${state.type}-result-${king.side}`;
+      const marker = document.createElement('div');
+      marker.className = 'mp-end-result-marker ' + annotationClass;
+      marker.dataset.resultKey = state.key;
+      marker.dataset.targetId = targetId;
+      marker.dataset.resultType = state.type;
+      marker.dataset.targetSquare = king.square;
+      marker.dataset.losingSide = state.losingSide || 'both';
+      marker.textContent = annotation.symbol;
+      marker.title = state.type === 'draw' ? 'Game result: Draw' : state.type === 'mate' ? 'Game result: Checkmate' : 'Game result: Resignation';
+      marker.setAttribute('aria-label', marker.title);
+      marker.style.cssText = `
+        position:absolute; top:0; right:0; transform:translate(40%, -40%);
+        width:36px; height:36px; border-radius:50%; background:${nagColor}; color:#ffffff;
+        font-weight:900; font-size:22px; line-height:34px; display:flex;
+        align-items:center; justify-content:center; text-align:center;
+        pointer-events:none; box-shadow:0 0 3px rgba(0,0,0,0.6); z-index:999;
+      `;
+
+      if (typeof window.playOlympusAnnotationReveal === 'function') {
+        window.playOlympusAnnotationReveal(
+          squareEl,
+          annotation,
+          nagColor,
+          marker,
+          targetId,
+          {
+            parallel: true,
+            preserveResultLayers: true,
+            scopeTarget: boardEl,
+            drawResultSequence: isDraw
+          }
+        );
+      } else {
+        const layer = typeof window.createOlympusLiveMatchResultSquareLayer === 'function'
+          ? window.createOlympusLiveMatchResultSquareLayer(squareEl, resultKey)
+          : null;
+        if (layer) layer.appendChild(marker);
+        else { squareEl.style.position = 'relative'; squareEl.appendChild(marker); }
+      }
+      mpLiveEndResultMarkers.push(marker);
+    });
+    mpSetLiveMatchEndResultMarkersVisible(true);
+  };
+
+  requestAnimationFrame(() => requestAnimationFrame(render));
+  return true;
+}
+
+function mpSyncLiveMatchEndResultVisibility() {
+  if (!mpLiveEndResultState) return;
+  if (!mpIsAtLatestReviewPosition()) {
+    mpSetLiveMatchEndResultMarkersVisible(false);
+    return;
+  }
+  const expected = mpLiveEndResultState.type === 'draw' ? 2 : 1;
+  const visibleMarkers = mpLiveEndResultMarkers.filter(marker => marker && marker.isConnected).length;
+  if (visibleMarkers !== expected) mpRenderLiveMatchEndResultMarkers();
+  else mpSetLiveMatchEndResultMarkersVisible(true);
+}
+
+function mpShowLiveMatchEndResultMarkers(type, losingSide = null) {
+  if (!['draw', 'resign', 'mate'].includes(type) || !mpChess) return false;
+  const normalizedLosingSide = losingSide === 'w' ? 'white' : losingSide === 'b' ? 'black' : losingSide;
+  const fen = String(mpChess.fen() || '').trim();
+  if (!fen) return false;
+  const key = [type, fen, normalizedLosingSide || 'both'].join('|');
+  if (mpLiveEndResultState && mpLiveEndResultState.key === key) {
+    mpSetLiveMatchEndResultMarkersVisible(mpIsAtLatestReviewPosition());
+    mpSyncLiveMatchEndResultVisibility();
+    return true;
+  }
+
+  mpClearLiveMatchEndResultMarkers();
+  mpLiveEndResultState = { key, type, fen, losingSide: normalizedLosingSide || null };
+  if (mpLiveReviewFens.length) mpLiveReviewFens[mpLiveReviewFens.length - 1] = fen;
+  // A terminal event always lands the live display on the real final position.
+  mpSetLiveReviewIndex(mpLiveReviewMoves.length);
+  mpRenderLiveMatchEndResultMarkers();
+  return true;
+}
+
+function mpFinishGameWithDelay({ banner, title, message, winner, delay = 4000, resultType = null, losingSide = null }) {
+  mpGameOver = true;
+  stopClock();
+
+  if (resultType) mpShowLiveMatchEndResultMarkers(resultType, losingSide);
+
+  // Brief notice while the final position and result animation stay on the board.
+  showJoinBanner(banner);
+
+  const finishKey = [roomId || '', winner || '', resultType || 'none', losingSide || 'none'].join('|');
+  if (mpTerminalFinishTimer && mpTerminalFinishKey === finishKey) return;
+  if (mpTerminalFinishTimer) clearTimeout(mpTerminalFinishTimer);
+  mpTerminalFinishKey = finishKey;
+
+  mpTerminalFinishTimer = setTimeout(() => {
+    mpTerminalFinishTimer = null;
+    mpTerminalFinishKey = '';
+    playKFQCompleteSound();
+    mpShowModal(title, message);
+    mpArchiveSaveGame(winner);
+    mpClearSession();
+    mpEndAndUnlock();
+  }, Math.max(1500, Number(delay) || 4000));
 }
 
 async function mpAfterMove() {
@@ -194016,7 +194476,9 @@ async function mpAfterMove() {
       banner: '♟️ Checkmate!',
       title: 'Checkmate!',
       message: '♟️ You delivered CHECKMATE!',
-      winner
+      winner,
+      resultType: 'mate',
+      losingSide: mpChess.turn() === 'w' ? 'white' : 'black'
     })
     return
   }
@@ -194036,6 +194498,11 @@ studyPromoPending = null;     // 👈 NEW
 }
 
 window.mpCompletePromotion = function(piece) {
+  if (!mpCanPlayFromDisplayedPosition()) {
+    mpPendingPromotion = null;
+    document.getElementById('mpPromoModal')?.classList.add('hidden');
+    return;
+  }
   document.getElementById('mpPromoModal')
     .classList.add('hidden');
 
@@ -194163,6 +194630,7 @@ async function syncMoveToServer() {
   // Keep the accumulated complete movetext locally. Realtime updates reload
   // mpChess from FEN and therefore do not retain the PGN move history.
   lastPgn = fullPGN;
+  mpRebuildLiveReviewFromPgn(lastPgn, mpGameStartFen, true);
 
   // 🔥 Rebase immediately using OUR OWN result — do not wait for the
   // realtime echo. This is what makes the mover's own clock immune
@@ -194177,6 +194645,7 @@ async function syncMoveToServer() {
 
 
 async function mpRejoinRoomById(id, playIntro = false) {
+  mpFinishedReviewMode = false;
   liveMatchXPGranted = false
 
   // Stop everything
@@ -194198,7 +194667,8 @@ async function mpRejoinRoomById(id, playIntro = false) {
   localFlip = false
   rematchHandled = false
   lastFen = null
-  mpMovesBox.textContent = ''
+  mpClearLiveMatchEndResultMarkers();
+  mpClearLiveMatchNavigation();
     // 🔥 Clear mobile tap state
   mpTapSource = null
     window.mpResetLiveAnnotationState()   // 🏷️
@@ -194220,6 +194690,7 @@ async function mpRejoinRoomById(id, playIntro = false) {
   roomId = data.id
   mpGameStartFen = mpResolveStartFenFromRoom(data.pgn, data.fen)
   lastPgn = data.pgn || ""
+  mpRebuildLiveReviewFromPgn(lastPgn, mpGameStartFen, true)
 
   // Assign side from server (AUTHORITATIVE)
 // Assign side from server (AUTHORITATIVE)
@@ -194330,6 +194801,18 @@ attachCheckHook(mpBoard, mpChess, "mpBoard")
 ================================ */
 
 mpCreateBtn.onclick = async () => {
+  if (mpFinishedReviewMode) {
+    mpFinishedReviewMode = false;
+    mpChess = new Chess();
+    if (mpBoard) {
+      mpBoard.position(mpChess.fen(), false);
+      attachCheckHook(mpBoard, mpChess, 'mpBoard');
+    }
+    mpGameOver = false;
+  }
+  mpClearLiveMatchEndResultMarkers();
+  mpClearLiveMatchNavigation();
+  if (typeof window.mpResetLiveAnnotationState === 'function') window.mpResetLiveAnnotationState();
   mpIntroPlayed = false
   mpIntroActive = false
   liveMatchXPGranted = false
@@ -194369,6 +194852,7 @@ mpCreateBtn.onclick = async () => {
   }
 
 roomId = data.id
+  mpRebuildLiveReviewFromPgn(data.pgn || lastPgn, mpGameStartFen, true);
   mpRebaseClock(data.w_time, data.b_time, data.turn, data.status) // ⏱️ paint 3:00/3:00 immediately; does NOT start ticking while status is 'waiting'
   mpWhiteName = data.white_name || "Waiting..."
 mpBlackName = data.black_name || "Waiting..."
@@ -194424,6 +194908,10 @@ async function joinLiveMatchByCode(code){
 ================================ */
 
 mpJoinBtn.onclick = async () => {
+  mpFinishedReviewMode = false;
+  mpClearLiveMatchEndResultMarkers();
+  mpClearLiveMatchNavigation();
+  if (typeof window.mpResetLiveAnnotationState === 'function') window.mpResetLiveAnnotationState();
   mpIntroPlayed = false
   mpIntroActive = false
   liveMatchXPGranted = false
@@ -194467,6 +194955,7 @@ if (
 roomId = data.id
   mpGameStartFen = mpResolveStartFenFromRoom(data.pgn, data.fen)
   lastPgn = data.pgn || ""
+  mpRebuildLiveReviewFromPgn(lastPgn, mpGameStartFen, true)
   // ⏱️ Joining always activates the game — seed the snapshot and start ticking now.
   mpRebaseClock(data.w_time, data.b_time, data.turn, 'playing')
 // Creator chose side — we take the opposite
@@ -194570,6 +195059,10 @@ const mpFenInput = document.getElementById('mpFenInput')
 const mpFenCreateBtn = document.getElementById('mpFenCreateBtn')
 
 mpFenCreateBtn.onclick = async () => {
+  mpFinishedReviewMode = false;
+  mpClearLiveMatchEndResultMarkers();
+  mpClearLiveMatchNavigation();
+  if (typeof window.mpResetLiveAnnotationState === 'function') window.mpResetLiveAnnotationState();
   mpIntroPlayed = false
   mpIntroActive = false
   const fen = mpFenInput.value.trim()
@@ -194606,7 +195099,7 @@ mpFenCreateBtn.onclick = async () => {
   mpGameOver = false
   mpArchiveSaved = false
   mpTapSource = null
-  mpMovesBox.textContent = ''
+  mpClearLiveMatchNavigation()
 
 if (mpBoard) {
   mpBoard.orientation(mySide === 'b' ? 'black' : 'white')
@@ -194664,6 +195157,7 @@ updateTurnHighlight()
   // FINALIZE CLIENT STATE
   // ===============================
 roomId = data.id
+  mpRebuildLiveReviewFromPgn(data.pgn || mpBuildInitialPositionPgn(mpGameStartFen), mpGameStartFen, true);
   mpRebaseClock(data.w_time, data.b_time, data.turn, data.status) // ⏱️ paint immediately; waits for opponent like the normal Create flow
   mySide = mpSideSelect.value
 
@@ -194696,6 +195190,7 @@ mpForcePOVLayout()
 ================================ */
 
 function subscribeRoom() {
+  mpUpdateLiveNavigationVisibility(!!(roomId && mySide));
   if (channel) return
 
 channel = supabase
@@ -194843,11 +195338,10 @@ if (
   mpPlayMoveSoundFromPGN(row.pgn)
 }
 
-lastPgn = row.pgn
-
-
-mpMovesBox.textContent = mpSplitPgnHeaderAndMoves(row.pgn).movetext || ''
-lastPgn = row.pgn || lastPgn
+const mpPreviousRealtimePgn = lastPgn;
+const mpIncomingRealtimePgn = row.pgn || '';
+const mpRealtimePgnChanged = mpIncomingRealtimePgn !== mpPreviousRealtimePgn;
+lastPgn = mpIncomingRealtimePgn || lastPgn;
 if (row.pgn) {
   const storedStartFen = mpPgnHeaderValue(mpSplitPgnHeaderAndMoves(row.pgn).headers, "FEN")
   if (storedStartFen) mpGameStartFen = storedStartFen
@@ -194905,7 +195399,8 @@ if (!row.draw_request && mpDrawBtn.disabled) {
   mpDrawBtn.textContent = '🤝 Draw'
 }
 
-       if (row.fen !== lastFen) {
+       const mpRealtimeFenChanged = row.fen !== lastFen;
+       if (mpRealtimeFenChanged) {
         mpClearCheckHighlight()
           window.mpClearLiveMatchAnnotation()   // 🏷️ position changed → marker gone
 
@@ -194948,6 +195443,12 @@ setTimeout(() => {
   updateMpPlayerLabels()
 }
 
+// A real incoming move changes the authoritative PGN/FEN: rebuild and snap
+// the read-only viewer to that latest position. Non-move room updates do not.
+if (mpRealtimeFenChanged || mpRealtimePgnChanged) {
+  mpRebuildLiveReviewFromPgn(lastPgn, row.fen || mpGameStartFen, true);
+}
+
 
 /* ===============================
    DRAW RESULT
@@ -194957,16 +195458,15 @@ if (
   row.winner === 'draw' &&
   !mpGameOver
 ) {
-  mpGameOver = true
-  stopClock()
-  mpShowModal('Draw', '🤝 Game ended in a draw')
-mpArchiveSaveGame("draw")
-
-  mpClearSession()
-  mpEndAndUnlock()
-playKFQCompleteSound();
-  
-  return
+  mpGameOver = true;
+  mpFinishGameWithDelay({
+    banner: '🤝 Draw!',
+    title: 'Draw',
+    message: '🤝 Game ended in a draw',
+    winner: 'draw',
+    resultType: 'draw'
+  });
+  return;
 }
 
 
@@ -194988,23 +195488,18 @@ if (
   row.resigned_by &&
   !mpGameOver
 ) {
-  mpGameOver = true
-  stopClock()
-
-  if (row.resigned_by === mySide) {
-    mpShowModal('Game Over', '🏳 You resigned. Opponent wins.')
-  } else {
-    mpShowModal('Victory', '🎉 Opponent resigned. You win!')
-  }
- mpArchiveSaveGame(row.winner)
-
-mpClearSession()
-mpEndAndUnlock()
-playKFQCompleteSound(); 
-
-
-
-  return
+  mpGameOver = true;
+  const resignedBy = row.resigned_by;
+  const iResigned = resignedBy === mySide;
+  mpFinishGameWithDelay({
+    banner: '🏳️ Resignation!',
+    title: iResigned ? 'Game Over' : 'Victory',
+    message: iResigned ? '🏳 You resigned. Opponent wins.' : '🎉 Opponent resigned. You win!',
+    winner: row.winner,
+    resultType: 'resign',
+    losingSide: resignedBy
+  });
+  return;
 }
 
 /* ===============================
@@ -195033,7 +195528,9 @@ if (
     message: iWon
       ? (byMate ? '♟️ You won by CHECKMATE!' : '🎉 Opponent ran out of time! You won!')
       : (byMate ? '💀 You were checkmated.' : '⛔ Time up! You lost on time.'),
-    winner: row.winner
+    winner: row.winner,
+    resultType: byMate ? 'mate' : null,
+    losingSide: byMate ? (mpChess.turn() === 'w' ? 'white' : 'black') : null
   })
 
   return
@@ -195203,6 +195700,7 @@ mpTabLive.classList.add('active')
 mpTabArchive.classList.remove('active')
 mpLivePanel.style.display = 'block'
 mpArchivePanel.style.display = 'none'
+mpUpdateLiveNavigationVisibility(!!((roomId && mySide) || mpFinishedReviewMode));
 }
 
 
@@ -219663,6 +220161,7 @@ let watchGridChannels = [];
 let spectatorLastFen = null;
 
 async function mpOpenSpectator(roomId, type) {
+  mpUpdateLiveNavigationVisibility(false);
   mpClearSpectatorState();
   mpShowModal('Spectating', '🟢 Watching live game');
 
@@ -219735,10 +220234,8 @@ if (spectatorChannel) {
     spectatorBoard.position('start', false)
   }
 
-  // Clear moves
-  if (mpMovesBox) {
-    mpMovesBox.textContent = ''
-  }
+  // Clear spectator movetext only when no active player room owns the panel.
+  if (mpMovesBox && !roomId) mpMovesBox.replaceChildren();
 }
 
 
@@ -324333,6 +324830,341 @@ if (savedEnabled === null) {
   else init();
 })();
 </script>
+
+<style id="olympus-live-match-navigation-layout">
+/* Live Match only: compact controls + notation + unchanged 600px board column. */
+#livematch-section .mp-layout {
+  display: grid !important;
+  grid-template-columns: 185px 249px 620px;
+  column-gap: 12px;
+  row-gap: 12px;
+  max-width: 1200px;
+  width: 100%;
+  justify-content: start;
+  align-items: stretch;
+  margin-left: auto;
+  margin-right: auto;
+}
+#livematch-section .mp-controls {
+  width: 185px !important;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-self: stretch;
+}
+#livematch-section .mp-controls > .mp-card:first-child {
+  width: 100%;
+  min-width: 0;
+  flex: 1 1 auto;
+  box-sizing: border-box;
+  padding: 10px;
+}
+#livematch-section .mp-controls .mp-card input,
+#livematch-section .mp-controls .mp-card select,
+#livematch-section .mp-controls .mp-card button {
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  font-size: 12px;
+  padding-left: 7px;
+  padding-right: 7px;
+}
+#livematch-section .mp-notation {
+  width: 249px;
+  min-width: 0;
+  height: auto;
+  min-height: 0;
+  align-self: stretch;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  overflow: hidden;
+  padding: 10px;
+}
+#livematch-section .mp-notation-header {
+  flex: 0 0 auto;
+  align-items: center;
+}
+#livematch-section #mpMoves {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  padding: 7px 5px;
+}
+#livematch-section .mp-board-area {
+  width: 620px;
+  min-width: 620px;
+  max-width: 620px;
+  flex: none;
+  align-self: stretch;
+  box-sizing: border-box;
+}
+#livematch-section #mpBoard {
+  width: 600px !important;
+  height: 600px !important;
+  min-width: 600px;
+  max-width: 600px;
+  margin-left: 0;
+  margin-right: 0;
+}
+#livematch-section .mp-live-navigation {
+  flex: 0 0 auto;
+  display: grid;
+  grid-template-columns: 34px 34px minmax(34px, 1fr) 34px 34px;
+  gap: 4px;
+  align-items: center;
+  margin-top: 8px;
+  padding-top: 7px;
+  border-top: 1px solid rgba(255,255,255,.12);
+}
+#livematch-section .mp-live-navigation[hidden] { display: none !important; }
+#livematch-section .mp-live-nav-btn {
+  all: unset;
+  box-sizing: border-box;
+  min-width: 0;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 7px;
+  border: 1px solid rgba(255,255,255,.16);
+  background: rgba(55,75,120,.56);
+  color: #f4f7ff;
+  font: 800 14px/1 system-ui, sans-serif;
+  cursor: pointer;
+  user-select: none;
+}
+#livematch-section .mp-live-nav-btn:hover:not(:disabled) {
+  background: rgba(40,170,210,.38);
+  border-color: rgba(80,210,255,.55);
+}
+#livematch-section .mp-live-nav-btn:disabled {
+  opacity: .38;
+  cursor: default;
+}
+#livematch-section .mp-live-review-counter {
+  min-width: 0;
+  text-align: center;
+  color: rgba(235,242,255,.9);
+  font: 700 11px/1.2 system-ui, sans-serif;
+  white-space: nowrap;
+}
+#livematch-section .mp-live-move-row {
+  display: grid;
+  grid-template-columns: 28px minmax(0,1fr) minmax(0,1fr);
+  gap: 3px;
+  align-items: center;
+  min-height: 27px;
+  padding: 1px 2px;
+  border-radius: 5px;
+}
+#livematch-section .mp-live-move-number {
+  color: rgba(190,205,230,.68);
+  font: 600 11px/1.3 system-ui, sans-serif;
+  text-align: right;
+  padding-right: 2px;
+}
+#livematch-section .mp-live-san-btn {
+  all: unset;
+  box-sizing: border-box;
+  min-width: 0;
+  padding: 4px 5px;
+  border-radius: 5px;
+  color: #e9eefb;
+  font: 600 12px/1.2 system-ui, sans-serif;
+  white-space: nowrap;
+  text-align: center;
+  cursor: pointer;
+}
+#livematch-section .mp-live-san-btn:hover {
+  background: rgba(255,255,255,.10);
+}
+#livematch-section .mp-live-san-btn.current {
+  color: #10182c;
+  background: #f5d76e;
+  box-shadow: inset 0 0 0 1px rgba(255,236,165,.8);
+  font-weight: 900;
+}
+#livematch-section .mp-live-san-empty,
+#livematch-section .mp-live-notation-empty {
+  color: rgba(200,210,230,.58);
+  font: 12px/1.5 system-ui, sans-serif;
+  padding: 6px;
+}
+#livematch-section .mp-live-notation-empty { text-align: center; }
+#livematch-section .mp-live-navigation button:focus-visible,
+#livematch-section .mp-live-san-btn:focus-visible {
+  outline: 2px solid #52d9ff;
+  outline-offset: 1px;
+}
+
+/* Tablet: controls + notation share the top row, board remains centered below. */
+@media (max-width: 1160px) {
+  #livematch-section .mp-layout {
+    grid-template-columns: minmax(165px, 190px) minmax(200px, 1fr);
+    max-width: 100%;
+  }
+  #livematch-section .mp-controls { width: auto !important; }
+  #livematch-section .mp-notation { width: auto; min-height: 340px; }
+  #livematch-section .mp-board-area {
+    grid-column: 1 / -1;
+    justify-self: center;
+  }
+}
+@media (max-width: 768px) {
+  #livematch-section .mp-layout {
+    display: flex !important;
+    flex-direction: column !important;
+    gap: 10px;
+    max-width: 100%;
+  }
+  #livematch-section .mp-controls,
+  #livematch-section .mp-notation,
+  #livematch-section .mp-board-area {
+    width: 100% !important;
+    min-width: 0 !important;
+    max-width: 100% !important;
+  }
+  #livematch-section .mp-notation { min-height: 260px; height: 320px; }
+  #livematch-section #mpBoard {
+    width: 90vw !important;
+    min-width: 0 !important;
+    max-width: 90vw !important;
+    height: 90vw !important;
+    max-height: 500px !important;
+  }
+  #livematch-section #mpLiveAnnoToolbar {
+    left: auto;
+    right: -29px;
+    top: 136px;
+  }
+}
+</style>
+
+<style id="olympus-live-match-fixed-side-panels-and-tight-clocks">
+/* Live Match desktop-only layout refinement. No game or navigation logic changes. */
+@media (min-width: 1161px) {
+  #livematch-section .mp-controls,
+  #livematch-section .mp-notation {
+    height: 600px !important;
+    min-height: 600px !important;
+    max-height: 600px !important;
+    align-self: start;
+    box-sizing: border-box;
+  }
+
+  /* Keep every control available inside the board-height column. */
+  #livematch-section .mp-controls {
+    min-width: 0;
+    overflow: hidden;
+  }
+  #livematch-section .mp-controls > .mp-card:first-child {
+    width: 100%;
+    height: 100%;
+    min-height: 0;
+    max-height: 100%;
+    flex: 1 1 auto;
+    overflow-y: auto;
+    overflow-x: hidden;
+    box-sizing: border-box;
+  }
+
+  /* Fixed-height notation card; only the move list scrolls. */
+  #livematch-section .mp-notation {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    overflow: hidden;
+  }
+  #livematch-section .mp-notation-header,
+  #livematch-section .mp-live-navigation {
+    flex: 0 0 auto;
+  }
+  #livematch-section #mpMoves {
+    flex: 1 1 0%;
+    height: 0;
+    min-height: 0;
+    max-height: none;
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior: contain;
+    scrollbar-gutter: stable;
+  }
+
+  /* Remove only the vertical gaps between the two clocks and the board. */
+  #livematch-section .mp-opponent {
+    margin-bottom: 0 !important;
+  }
+  #livematch-section .mp-you {
+    margin-top: 0 !important;
+  }
+  #livematch-section #mpBoard {
+    margin-top: 0 !important;
+    margin-bottom: 0 !important;
+  }
+}
+</style>
+
+
+
+<style id="olympus-live-match-notation-center-toolbar-info-fix">
+/* Live Match only: keep the annotation toolbar flush to the chessboard edge. */
+@media (min-width: 1161px) {
+  #livematch-section .mp-board-area #mpLiveAnnoToolbar {
+    /* .mp-board-area is 620px wide; its 600px board is centered,
+       so the toolbar starts at 50% + 300px = the board's exact right edge. */
+    left: calc(50% + 300px) !important;
+    right: auto !important;
+    transform: none !important;
+  }
+}
+
+/* The help/info button is an inline action immediately after Resign. */
+#livematch-section .mp-actions {
+  align-items: center;
+  flex-wrap: nowrap;
+}
+#livematch-section .mp-actions #mpDrawHelpWrapper {
+  position: relative !important;
+  top: auto !important;
+  right: auto !important;
+  bottom: auto !important;
+  left: auto !important;
+  flex: 0 0 30px;
+  width: 30px;
+  height: 30px;
+  margin: 0 0 0 2px !important;
+  align-self: center;
+  z-index: 500;
+}
+#livematch-section .mp-actions #mpDrawHelpBtn {
+  width: 30px;
+  height: 30px;
+}
+#livematch-section .mp-actions #mpDrawHelpPopup {
+  top: 0;
+  left: 38px;
+}
+#livematch-section #mpMoves {
+  scroll-behavior: auto;
+}
+</style>
+<script id="olympus-live-match-help-button-placement-fix">
+(function placeLiveMatchHelpBesideResign() {
+  const wrapper = document.getElementById('mpDrawHelpWrapper');
+  const resign = document.getElementById('mpResignBtn');
+  const actions = resign && resign.closest('.mp-actions');
+  if (!wrapper || !resign || !actions) return;
+  if (wrapper.parentElement !== actions || wrapper.previousElementSibling !== resign) {
+    resign.insertAdjacentElement('afterend', wrapper);
+  }
+})();
+</script>
+
 </body>
 <img id="academyLogo" src="favicons.png" style="display:none;" />
 
