@@ -235302,80 +235302,17 @@ button.addEventListener(
         // SAME EXISTING CHANNEL
         // ======================================
 
-       // ==========================================
-// 📡 BROADCAST THROUGH EXISTING LIVE CHANNEL
-// ==========================================
-
-const liveChannel =
-  allowStudentAnalysisView ? window.movesChannel : null;
-
-if (liveChannel) {
-
-  liveChannel.send({
-
-    type: "broadcast",
-
-    event:
-      "live_move_annotation",
-
-    payload: {
-
-      targetId:
-
-        targetId,
-
-      annotation:
-
-        nextManualTargetAnnotation || null,
-
-      nag:
-
-        nextManualTargetAnnotation
-
-          ? (annotationToNAG[nextManualTargetAnnotation] || null)
-
-          : null,
-
-      mode:
-
-        target.mode ||
-        "live",
-
-      moveIndex:
-
-        target.moveIndex ??
-        null,
-
-      from:
-
-        target.from ||
-        null,
-
-      to:
-
-        target.to ||
-        null,
-
-      fen:
-
-        target.fen ||
-        null,
-
-      notationPathKey:
-        lpManualNotationMeta ? lpManualNotationMeta.pathKey : null,
-
-      notationPgnFingerprint:
-        lpManualNotationMeta ? lpManualNotationMeta.fingerprint : null,
-
-      persistNotation: !!(lpManualNotationMeta && lpManualNotationMeta.pathKey),
-
-      manualTargetOverride: true
-
-    }
-
-  });
-
-}
+        // Broadcast through the LivePuzzle bridge. The sharing permission and
+        // movesChannel are private to the LivePuzzle closure, so the external
+        // annotation toolbar must not read allowStudentAnalysisView directly.
+        LivePuzzle.broadcastManualTargetAnnotation(
+          target,
+          nextManualTargetAnnotation,
+          lpManualNotationMeta,
+          nextManualTargetAnnotation
+            ? (annotationToNAG[nextManualTargetAnnotation] || null)
+            : null
+        );
 
 
         // ======================================
@@ -265743,12 +265680,9 @@ function lpClearAdminLiveAnnotationFromBoardClick(boardEl) {
 
   if (!isAdmin || !boardEl) return;
 
-  // A plain board click is not itself a position change. Keep the bubble
-  // under its selected timer; an actual move changes the target and clears it.
-  if (
-    window.OlympusAnnotationFade &&
-    window.OlympusAnnotationFade.isEnabled("live")
-  ) return;
+  // This function is now called only for an intentional left-click on an
+  // EMPTY classroom square. Honour that explicit clear action immediately,
+  // even when timed annotation fading is enabled.
 
   const annotationVisualRoot =
     document.getElementById("lpBoardWrapper") || boardEl;
@@ -265869,9 +265803,10 @@ function initBoard() {
     pieceTheme: resolveLivePuzzlePieceTheme
   });
 
-  // Admin click on any Live Classroom square clears both local and student
-  // annotation bubbles. Capture phase makes the cleanup immediate, without
-  // cancelling the chessboard's normal click/drag handlers.
+  // Admin annotation clearing is deliberately restricted to a left-click
+  // on an EMPTY square. Clicking/selecting a piece, dragging a piece to make
+  // a move, and right-click drawing never clear annotations. The handler is
+  // capture-phase but does not prevent or stop the board's normal handlers.
   const liveBoardElement = document.getElementById("lpBoard");
   if (
     liveBoardElement &&
@@ -265880,14 +265815,42 @@ function initBoard() {
     liveBoardElement.dataset.lpAdminAnnoClickClearBound = "1";
 
     liveBoardElement.addEventListener("pointerdown", (event) => {
-      if (!isAdmin || event.button !== 0) return;
+      if (!isAdmin || event.button !== 0) return; // ignore right/middle clicks
 
       const clickedElement = event.target instanceof Element
         ? event.target
         : event.target?.parentElement;
-      const clickedSquare = clickedElement?.closest("[data-square]");
+      if (!clickedElement) return;
 
+      // Ignore direct interaction with a piece. Also inspect the square for
+      // an occupant, covering themes/browser retargeting where the pointer
+      // event may be delivered to the square instead of the piece element.
+      if (clickedElement.closest(".piece-417db, [data-piece]")) return;
+
+      const clickedSquare = clickedElement.closest("[data-square]");
       if (!clickedSquare || !liveBoardElement.contains(clickedSquare)) return;
+      if (clickedSquare.querySelector(".piece-417db, [data-piece]")) return;
+
+      // Two-stage empty-square action:
+      // 1) If the current position has drawings, let the existing drawing
+      //    layer's bubbling click handler clear and broadcast those drawings.
+      //    Do NOT clear the annotation on this same click.
+      // 2) Only the next empty-square click (when no drawings remain) clears
+      //    the current move's annotation for admin and connected students.
+      let currentPositionHasDrawings = false;
+      try {
+        if (typeof lpDrawingsByFen !== "undefined" &&
+            typeof game !== "undefined" && game &&
+            typeof game.fen === "function") {
+          const drawFenKey = game.fen().split(" ").slice(0, 4).join(" ");
+          const currentDrawings = lpDrawingsByFen[drawFenKey];
+          currentPositionHasDrawings =
+            Array.isArray(currentDrawings) && currentDrawings.length > 0;
+        }
+      } catch (_) {
+        // If drawing state cannot be inspected, retain the safe legacy clear.
+      }
+      if (currentPositionHasDrawings) return;
 
       lpClearAdminLiveAnnotationFromBoardClick(liveBoardElement);
     }, true);
@@ -273502,8 +273465,15 @@ if (
 
   if (target) {
 
+    // Explicit admin manual edits are authoritative for the active shared
+    // classroom target. Do not defer them behind the receiver's local FEN
+    // comparison: students can be one render tick behind a preview/analysis
+    // position, which previously made the annotation appear only after the
+    // next navigation event. Non-manual updates retain the strict position
+    // guard so stale engine updates cannot paint on another position.
+    const isImmediateManualUpdate = data.manualTargetOverride === true;
     requestAnimationFrame(() => {
-      if (lpClassroomTargetMatchesDisplayedPosition(target)) {
+      if (isImmediateManualUpdate || lpClassroomTargetMatchesDisplayedPosition(target)) {
         lpClassroomRenderManualTargetAnnotation(target);
       }
       lpClassroomRefreshNotationViews();
@@ -278348,6 +278318,53 @@ return {
       locked: true
     };
     return true;
+  },
+
+  // External manual-annotation UI bridge. Both the Students ON permission
+  // and the realtime channel live inside this closure; resolve them here to
+  // avoid ReferenceError in the toolbar's separate script scope.
+  broadcastManualTargetAnnotation(target, annotation, notationMeta, nag) {
+    if (
+      !isAdmin ||
+      !allowStudentAnalysisView ||
+      !movesChannel ||
+      !roomCode ||
+      !target ||
+      !target.targetId
+    ) return false;
+
+    const meta = notationMeta || lpClassroomNotationMetaForTarget(target);
+    const payload = {
+      targetId: target.targetId,
+      annotation: annotation || null,
+      nag: nag || null,
+      mode: target.mode || "live",
+      moveIndex: target.moveIndex ?? null,
+      from: target.from || null,
+      to: target.to || null,
+      fen: target.fen || null,
+      notationPathKey: meta ? meta.pathKey : null,
+      notationPgnFingerprint: meta ? meta.fingerprint : null,
+      persistNotation: !!(meta && meta.pathKey),
+      manualTargetOverride: true
+    };
+
+    try {
+      const pending = movesChannel.send({
+        type: "broadcast",
+        event: "live_move_annotation",
+        payload
+      });
+      if (pending && typeof pending.catch === "function") {
+        pending.catch(error =>
+          console.warn("Live Classroom manual annotation broadcast failed:", error)
+        );
+      }
+      return true;
+    } catch (error) {
+      console.warn("Live Classroom manual annotation broadcast failed:", error);
+      return false;
+    }
   }
 };
 
