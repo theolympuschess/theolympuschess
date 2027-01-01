@@ -13432,7 +13432,8 @@ body {
 
 /* Move list */
 .vs-move-list {
-  max-height: 300px;
+  /* Reserve room for the new navigation row without growing the notation card. */
+  max-height: 264px;
   overflow-y: auto;
   font-family: "JetBrains Mono", monospace;
   font-size: 0.85rem;
@@ -13455,6 +13456,67 @@ body {
 
 .vs-move {
   color: #eaeaea;
+  appearance: none;
+  -webkit-appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 0 2px;
+  margin: 0;
+  font: inherit;
+  line-height: inherit;
+  text-align: left;
+  cursor: pointer;
+  border-radius: 4px;
+}
+
+.vs-move:hover {
+  color: #ffffff;
+  background: rgba(0, 234, 255, 0.12);
+}
+
+.vs-move.is-current {
+  color: #00eaff;
+  background: rgba(0, 234, 255, 0.16);
+  font-weight: 800;
+}
+
+.vs-move:focus-visible,
+.vs-nav-controls button:focus-visible,
+#vsPgnPanel:focus-visible {
+  outline: 2px solid #00eaff;
+  outline-offset: 2px;
+}
+
+.vs-nav-controls {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  width: 100%;
+  margin-top: 6px;
+}
+
+.vs-nav-controls button {
+  min-width: 0;
+  min-height: 28px;
+  padding: 3px 2px;
+  border: 1px solid rgba(0, 234, 255, 0.22);
+  border-radius: 7px;
+  background: rgba(35, 45, 75, 0.92);
+  color: #eafaff;
+  font-size: 0.82rem;
+  font-weight: 800;
+  line-height: 1.1;
+  cursor: pointer;
+}
+
+.vs-nav-controls button:hover:not(:disabled) {
+  background: rgba(0, 170, 210, 0.26);
+  border-color: rgba(0, 234, 255, 0.62);
+}
+
+.vs-nav-controls button:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
 }
 
 /* Buttons */
@@ -13820,8 +13882,17 @@ body {
 
   /* 📜 Keep list scrollable (no movement here) */
   #computer-section.active .vs-move-list {
-    max-height: 180px;
+    max-height: 144px;
     overflow-y: auto;
+  }
+
+  #computer-section.active .vs-nav-controls {
+    gap: 5px;
+  }
+
+  #computer-section.active .vs-nav-controls button {
+    min-height: 30px;
+    font-size: 0.8rem;
   }
 
   /* 🎛 Settings dropdown full width */
@@ -58406,11 +58477,19 @@ data-role="admin-only">
 </div>
 
     <!-- 📜 VS COMPUTER GAME NOTATION -->
-<div class="vs-pgn-panel">
+<div class="vs-pgn-panel" id="vsPgnPanel" tabindex="0" aria-label="Olympus AI game notation and move navigation">
   <h4 class="vs-pgn-title">📜 Game Notation</h4>
 
   <div id="vsMoveList" class="vs-move-list">
     <p class="muted">Moves will appear here…</p>
+  </div>
+
+  <!-- Isolated, read-only move navigation for the Olympus AI board only. -->
+  <div class="vs-nav-controls" role="group" aria-label="Navigate Olympus AI game moves">
+    <button type="button" id="vsNavFirst" title="Go to starting position" aria-label="Starting position">⏮</button>
+    <button type="button" id="vsNavPrev" title="Previous move" aria-label="Previous move">◀</button>
+    <button type="button" id="vsNavNext" title="Next move" aria-label="Next move">▶</button>
+    <button type="button" id="vsNavLast" title="Go to latest position" aria-label="Latest position">⏭</button>
   </div>
 
   <div class="vs-pgn-actions">
@@ -129037,6 +129116,13 @@ document.getElementById("startVsComputer").addEventListener("click", async () =>
   initVsEngine();
   initVsComputerBoard();
 
+  // Keep a replay anchor without altering the current chess object/history.
+  if (!vsGameStartFen || getVsBotHistory().length === 0) {
+    vsGameStartFen = vsChess.fen();
+  }
+  vsReviewPly = null;
+  updateVsMoveList({ snapToLatest: true, scrollLatest: true });
+
   // 🔁 RESET GAME STATE
   engineThinking = false;
   vsGameActive = true;
@@ -129251,6 +129337,9 @@ const QUIZ_MAX_LIVES = 3;
 let vsChess = null;
 let vsBoard = null;
 let vsGameActive = false;
+// Read-only review state for the Olympus AI notation panel. This never changes vsChess.
+let vsGameStartFen = null;
+let vsReviewPly = null; // null means follow the authoritative live/latest position.
 
 // =======================================
 // 🎲 HUMAN PLAYER DICE MODE STATE
@@ -129788,6 +129877,8 @@ if(saved.xp < 4){
   if (lastMove >= 2) vsChess.undo();
 
   vsBoard.position(vsChess.fen());
+  vsReviewPly = null;
+  updateVsMoveList({ snapToLatest: true, scrollLatest: true });
 
   if (vsPlayerColor === "white") {
     startWhiteClock();
@@ -129903,7 +129994,8 @@ window.isDiceMode = (mode === "dice");
   vsChess.move(move);
   vsBoard.position(vsChess.fen());
 
-  updateVsMoveList();
+  snapVsBotReviewToLatest();
+  updateVsMoveList({ scrollLatest: true });
   checkVsGameEnd();
 }
 
@@ -130006,6 +130098,51 @@ function clearVsBotEndResultMarkers() {
   vsBotEndResultState = null;
 }
 
+function setVsBotEndResultMarkersVisible(visible) {
+  const wrapper = document.getElementById("computerBoardWrapper") ||
+    document.getElementById("computerBoard");
+  if (!wrapper) return;
+  const value = visible ? "visible" : "hidden";
+
+  // Only hide the dedicated Olympus AI result layers. Ordinary annotations,
+  // board highlights, pieces and all other modules remain untouched.
+  wrapper.querySelectorAll(".olympus-vsbot-result-square").forEach(layer => {
+    layer.style.visibility = value;
+  });
+  wrapper.querySelectorAll(
+    ".vsbot-end-result-marker, .olympus-anno-reveal[data-target-id^='vsbot-']"
+  ).forEach(node => {
+    node.style.visibility = value;
+  });
+}
+
+function syncVsBotEndResultMarkersWithReviewPosition() {
+  const state = vsBotEndResultState;
+  if (!state || !vsChess) return;
+
+  // Result markers are anchored to the actual final-position king squares.
+  // Hide them whenever the read-only review board is showing any earlier ply.
+  if (!isVsBotReviewAtLivePosition()) {
+    setVsBotEndResultMarkersVisible(false);
+    return;
+  }
+
+  const liveFen = String(vsChess.fen() || "").trim();
+  if (!state.fen || liveFen !== state.fen) {
+    setVsBotEndResultMarkersVisible(false);
+    return;
+  }
+
+  const expectedCount = state.type === "draw" ? 2 : 1;
+  const connectedCount = vsBotEndResultMarkers.filter(marker => marker && marker.isConnected).length;
+  if (connectedCount !== expectedCount) {
+    // The result may have been detected just before the user navigated away,
+    // so recreate it when the final position is displayed again.
+    showVsBotEndResultMarkers(state.type, state.losingSide);
+  }
+  setVsBotEndResultMarkersVisible(true);
+}
+
 function showVsBotEndResultMarkers(type, losingSide = null) {
   const boardEl = document.getElementById("computerBoard");
   if (!boardEl || !vsChess || typeof vsChess.fen !== "function") return false;
@@ -130058,7 +130195,8 @@ function showVsBotEndResultMarkers(type, losingSide = null) {
   let attempts = 0;
   const render = () => {
     if (renderToken !== vsBotEndResultRenderToken || !vsChess ||
-        String(vsChess.fen() || "").trim() !== fen || !boardEl.isConnected) return;
+        String(vsChess.fen() || "").trim() !== fen || !boardEl.isConnected ||
+        !isVsBotReviewAtLivePosition()) return;
 
     const squareTargets = targets.map(king => ({
       king,
@@ -130162,18 +130300,156 @@ function showVsBotResultModal(type) {
   };
 }
 
-function updateVsMoveList() {
+function getVsBotHistory() {
+  if (!vsChess || typeof vsChess.history !== "function") return [];
+  try { return vsChess.history({ verbose: true }) || []; }
+  catch (_) { return []; }
+}
+
+function getVsBotSelectedPly(historyLength = getVsBotHistory().length) {
+  if (vsReviewPly === null || !Number.isFinite(vsReviewPly)) return historyLength;
+  return Math.max(0, Math.min(historyLength, Math.floor(vsReviewPly)));
+}
+
+function isVsBotReviewAtLivePosition() {
+  const history = getVsBotHistory();
+  return vsReviewPly === null || getVsBotSelectedPly(history.length) === history.length;
+}
+
+// Rebuild a historical position using a temporary Chess instance. The live
+// vsChess object, engine, clocks, PGN, result detection and move legality stay untouched.
+function getVsBotFenAtPly(ply) {
+  if (!vsChess) return null;
+  const history = getVsBotHistory();
+  const targetPly = Math.max(0, Math.min(history.length, Math.floor(Number(ply) || 0)));
+  const startFen = vsGameStartFen || "start";
+
+  try {
+    const replay = new Chess();
+    if (startFen === "start") replay.reset();
+    else if (typeof replay.load === "function") {
+      const loaded = replay.load(startFen);
+      if (loaded === false) return null;
+    } else return null;
+
+    for (let i = 0; i < targetPly; i++) {
+      const move = history[i];
+      if (!move || !move.from || !move.to) return null;
+      const applied = replay.move({
+        from: move.from,
+        to: move.to,
+        promotion: move.promotion || "q"
+      });
+      if (!applied) return null;
+    }
+    return replay.fen();
+  } catch (error) {
+    console.warn("[Olympus AI] Could not reconstruct a historical move position", error);
+    return null;
+  }
+}
+
+function updateVsMoveNavigationUI(historyLength = getVsBotHistory().length) {
+  const selectedPly = getVsBotSelectedPly(historyLength);
+  const atStart = selectedPly <= 0;
+  const atLatest = selectedPly >= historyLength;
+
+  const first = document.getElementById("vsNavFirst");
+  const prev = document.getElementById("vsNavPrev");
+  const next = document.getElementById("vsNavNext");
+  const last = document.getElementById("vsNavLast");
+  if (first) first.disabled = atStart || historyLength === 0;
+  if (prev) prev.disabled = atStart || historyLength === 0;
+  if (next) next.disabled = atLatest || historyLength === 0;
+  if (last) last.disabled = atLatest || historyLength === 0;
+
+  const box = document.getElementById("vsMoveList");
+  if (box) {
+    let currentButton = null;
+    box.querySelectorAll(".vs-move[data-vs-ply]").forEach(button => {
+      const isCurrent = Number(button.dataset.vsPly) === selectedPly;
+      button.classList.toggle("is-current", isCurrent);
+      if (isCurrent) {
+        button.setAttribute("aria-current", "step");
+        currentButton = button;
+      } else {
+        button.removeAttribute("aria-current");
+      }
+    });
+
+    // Center the selected SAN move inside the notation's own scroll area;
+    // do not call scrollIntoView(), which could move the whole page/layout.
+    if (currentButton && box.clientHeight > 0) {
+      const boxRect = box.getBoundingClientRect();
+      const moveRect = currentButton.getBoundingClientRect();
+      const moveCenter = box.scrollTop + (moveRect.top - boxRect.top) + (moveRect.height / 2);
+      const centeredTop = moveCenter - (box.clientHeight / 2);
+      const maxTop = Math.max(0, box.scrollHeight - box.clientHeight);
+      box.scrollTop = Math.max(0, Math.min(maxTop, centeredTop));
+    }
+  }
+}
+
+function navigateVsBotToPly(ply) {
+  if (!vsChess || !vsBoard) return false;
+  const history = getVsBotHistory();
+  const targetPly = Math.max(0, Math.min(history.length, Math.floor(Number(ply) || 0)));
+  const fen = getVsBotFenAtPly(targetPly);
+  if (!fen) return false;
+
+  // null is the explicit live mode: board follows vsChess and can accept a legal player move.
+  vsReviewPly = targetPly >= history.length ? null : targetPly;
+  vsBoard.position(fen, false);
+  updateVsMoveNavigationUI(history.length);
+  syncVsBotEndResultMarkersWithReviewPosition();
+  return true;
+}
+
+function snapVsBotReviewToLatest(options = {}) {
+  if (!vsChess || !vsBoard) return;
+  vsReviewPly = null;
+  vsBoard.position(vsChess.fen(), false);
+  updateVsMoveNavigationUI(getVsBotHistory().length);
+  syncVsBotEndResultMarkersWithReviewPosition();
+  if (options.updateList) updateVsMoveList({ scrollLatest: true });
+}
+
+function updateVsMoveList(options = {}) {
   const box = document.getElementById("vsMoveList");
   if (!box || !vsChess) return;
 
-  const history = vsChess.history({ verbose: true });
+  const panel = document.getElementById("vsPgnPanel");
+  const keepPanelFocus = !!(panel && panel.contains(document.activeElement));
+  const previousScrollTop = box.scrollTop;
+  const history = getVsBotHistory();
+  if (options.snapToLatest) vsReviewPly = null;
 
   if (history.length === 0) {
     box.innerHTML = `<p class="muted">Moves will appear here…</p>`;
+    updateVsMoveNavigationUI(0);
+    if (keepPanelFocus && panel) panel.focus({ preventScroll: true });
     return;
   }
 
   box.innerHTML = "";
+
+  const makeMoveButton = (move, ply) => {
+    if (!move) {
+      const empty = document.createElement("span");
+      empty.className = "vs-move vs-move-empty";
+      empty.textContent = "";
+      return empty;
+    }
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "vs-move";
+    button.textContent = move.san || "";
+    button.dataset.vsPly = String(ply);
+    button.title = `View position after ${move.color === "b" ? "Black" : "White"} ${move.san || "move"}`;
+    button.setAttribute("aria-label", `Go to move ${ply}: ${move.san || "move"}`);
+    button.addEventListener("click", () => navigateVsBotToPly(ply));
+    return button;
+  };
 
   for (let i = 0; i < history.length; i += 2) {
     const row = document.createElement("div");
@@ -130183,20 +130459,79 @@ function updateVsMoveList() {
     num.className = "vs-move-num";
     num.textContent = `${Math.floor(i / 2) + 1}.`;
 
-    const w = document.createElement("span");
-    w.className = "vs-move";
-    w.textContent = history[i]?.san || "";
+    const whiteMove = makeMoveButton(history[i], i + 1);
+    const blackMove = makeMoveButton(history[i + 1], i + 2);
 
-    const b = document.createElement("span");
-    b.className = "vs-move";
-    b.textContent = history[i + 1]?.san || "";
-
-    row.append(num, w, b);
+    row.append(num, whiteMove, blackMove);
     box.appendChild(row);
   }
 
-  box.scrollTop = box.scrollHeight;
+  if (options.scrollLatest) box.scrollTop = box.scrollHeight;
+  else box.scrollTop = previousScrollTop;
+  updateVsMoveNavigationUI(history.length);
+  if (keepPanelFocus && panel) panel.focus({ preventScroll: true });
 }
+
+// All keyboard handling is deliberately attached to the Olympus AI notation panel.
+// Arrow keys in any other tab, board, input or module are not intercepted.
+(function bindVsBotNotationKeyboard() {
+  const panel = document.getElementById("vsPgnPanel");
+  if (!panel || panel.dataset.vsNavigationKeysBound === "true") return;
+  panel.dataset.vsNavigationKeysBound = "true";
+  panel.addEventListener("keydown", event => {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    if (event.target && event.target.closest &&
+        event.target.closest("input, textarea, select, [contenteditable='true']")) return;
+
+    const computerSection = document.getElementById("computer-section");
+    if (computerSection && computerSection.classList.contains("hidden")) return;
+
+    event.preventDefault();
+    event.stopPropagation();
+    const historyLength = getVsBotHistory().length;
+    const currentPly = getVsBotSelectedPly(historyLength);
+    navigateVsBotToPly(event.key === "ArrowLeft"
+      ? Math.max(0, currentPly - 1)
+      : Math.min(historyLength, currentPly + 1));
+  });
+})();
+
+// Clicking anywhere in the Olympus AI game area (including #computerBoard)
+// focuses only its own notation panel, enabling scoped left/right navigation.
+// Editable controls keep their native focus and typing behaviour.
+(function bindVsBotSectionNotationFocus() {
+  const section = document.getElementById("computer-section");
+  const panel = document.getElementById("vsPgnPanel");
+  if (!section || !panel || section.dataset.vsNotationFocusBound === "true") return;
+  section.dataset.vsNotationFocusBound = "true";
+
+  const focusNotation = event => {
+    const target = event && event.target;
+    if (target && target.closest && target.closest(
+      "input, textarea, select, [contenteditable='true'], [contenteditable='']"
+    )) return;
+    panel.focus({ preventScroll: true });
+  };
+
+  // pointerup also covers chessboard piece drags, for which browsers may not
+  // emit a normal click on the same square. The click handler is the fallback.
+  section.addEventListener("pointerup", focusNotation, true);
+  section.addEventListener("click", focusNotation, false);
+})();
+
+document.getElementById("vsNavFirst")?.addEventListener("click", () => navigateVsBotToPly(0));
+document.getElementById("vsNavPrev")?.addEventListener("click", () => {
+  const historyLength = getVsBotHistory().length;
+  navigateVsBotToPly(Math.max(0, getVsBotSelectedPly(historyLength) - 1));
+});
+document.getElementById("vsNavNext")?.addEventListener("click", () => {
+  const historyLength = getVsBotHistory().length;
+  navigateVsBotToPly(Math.min(historyLength, getVsBotSelectedPly(historyLength) + 1));
+});
+document.getElementById("vsNavLast")?.addEventListener("click", () => {
+  navigateVsBotToPly(getVsBotHistory().length);
+});
 
 document.getElementById("copyVsPGN")?.addEventListener("click", () => {
   if (!vsChess) return;
@@ -136519,8 +136854,8 @@ function initVsComputerBoard() {
 
 
     onDragStart: (source, piece) => {
-  // block if game over
-  if (!vsGameActive) return false;
+  // Block game-over and read-only historical review positions.
+  if (!vsGameActive || !isVsBotReviewAtLivePosition()) return false;
 
   // only allow dragging player's color
   if (
@@ -136598,6 +136933,8 @@ showVsLegalMoves(source);
 
     onDrop: (source, target) => {
   clearVsLegalMoves();
+  // Defensive guard: navigation is display-only and never authorizes a move.
+  if (!vsGameActive || !isVsBotReviewAtLivePosition()) return "snapback";
     // =======================================
   // 🎲 HARD DICE MODE MOVE LOCK
   // =======================================
@@ -136702,7 +137039,7 @@ attachCheckHook(vsBoard, vsChess, "computerBoard");
 }
 
 window.completeVsPromotion = function (piece) {
-  if (!vsPendingPromotion) return;
+  if (!vsPendingPromotion || !vsGameActive || !isVsBotReviewAtLivePosition()) return;
 
   const { from, to } = vsPendingPromotion;
 
@@ -136792,8 +137129,9 @@ async function afterVsPlayerMove(move) {
   // ✅ 1. IMMEDIATE board sync (FIXES CASTLING ROOK ISSUE)
  
 
-  // ✅ 2. UI updates
-  updateVsMoveList();
+  // ✅ 2. UI updates. A genuine new move always returns the viewer to live mode.
+  snapVsBotReviewToLatest();
+  updateVsMoveList({ scrollLatest: true });
   checkVsGameEnd();
 
 // 💥 Explosion should happen on ANY capture
@@ -137523,7 +137861,9 @@ if (window.vsBotLiveGameId) {
 }
 
   checkVsGameEnd();
-  updateVsMoveList();
+  // The bot's new move takes priority over any historical position being reviewed.
+  snapVsBotReviewToLatest();
+  updateVsMoveList({ scrollLatest: true });
 
 
   // ⏱ ENGINE DONE → START WHITE CLOCK
@@ -137652,8 +137992,10 @@ vsDicePlayerRollToken++;
   // 3. Reset chess logic
   if (vsChess) {
     vsChess.reset();
+    vsGameStartFen = vsChess.fen();
   }
-  updateVsMoveList();
+  vsReviewPly = null;
+  updateVsMoveList({ snapToLatest: true, scrollLatest: true });
 
   // 4. Reset board UI
   if (vsBoard) {
@@ -223974,8 +224316,11 @@ document.getElementById("vsCustomPosition")
     const input = document.getElementById("vsCustomFenInput");
     if (input) input.value = "";
 
-    // 🔥 Update board instantly
+    // 🔥 Update board instantly and reset this isolated read-only review history.
+    vsGameStartFen = vsChess.fen();
+    vsReviewPly = null;
     vsBoard.position(vsChess.fen(), false);
+    updateVsMoveList({ snapToLatest: true });
 });
 
 
@@ -224007,8 +224352,11 @@ document.getElementById("applyCustomFen")
     const select = document.getElementById("vsCustomPosition");
     if (select) select.value = "";
 
-    // 🔥 Update board instantly
+    // 🔥 Update board instantly and reset this isolated read-only review history.
+    vsGameStartFen = vsChess.fen();
+    vsReviewPly = null;
     vsBoard.position(vsChess.fen(), false);
+    updateVsMoveList({ snapToLatest: true });
 
     console.log("🧩 Custom FEN applied");
 });
@@ -224032,7 +224380,10 @@ document.getElementById("vsCustomFenInput")
       const select = document.getElementById("vsCustomPosition");
       if (select) select.value = "";
 
+      vsGameStartFen = vsChess.fen();
+      vsReviewPly = null;
       vsBoard.position(vsChess.fen(), false);
+      updateVsMoveList({ snapToLatest: true });
     }
 });
 
