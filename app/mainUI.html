@@ -43703,6 +43703,15 @@ body.admin-view #lpDrawHelpWrapper {
 
 
 <style id="olympus-study-notation-classification-colors">
+/* Automatic PGN draw-result notation badge: static pink Equal NAG.
+   The animated Draw reveal is board-only; notation never runs an animation. */
+#study-section #studyNotation .olympus-draw-result-notation-badge {
+  color: #ff7ab8;
+  text-shadow: 0 0 3px #9e9e9e;
+  animation: none !important;
+  transition: none !important;
+  transform: none !important;
+}
 /* Study-only notation polish: use each move's existing annotation color.
    A classified current move uses that same color as its selection background. */
 #study-section #studyNotation .ln-mv.ln-current.ln-classified-current {
@@ -129023,6 +129032,7 @@ function updateEnginePosition() {
 
 document.getElementById("startVsComputer").addEventListener("click", async () => {
 
+  clearVsBotEndResultMarkers(); // Clear only the previous Olympus AI board result badges.
   clearVsResult(); // 🔥 clear old "White wins / Black wins"
   initVsEngine();
   initVsComputerBoard();
@@ -129098,6 +129108,7 @@ if (!error && data) {
 
   // set board orientation
   vsBoard.orientation(playerColor);
+  document.dispatchEvent(new Event("computerBoardFlipped"));
   vsBoard.position(vsChess.fen());
 
 
@@ -129937,6 +129948,180 @@ function clearVsResult() {
   el.classList.add("hidden");
 }
 
+
+// =====================================================
+// 🤖 OLYMPUS AI / PLAY VS COMPUTER — END RESULT BADGES
+// Fully isolated from Study and Live Classroom result state.
+// Uses the shared NAG reveal animation, but owns its own markers,
+// cleanup token and #computerBoard overlay layers.
+// =====================================================
+let vsBotEndResultMarkers = [];
+let vsBotEndResultState = null;
+let vsBotEndResultRenderToken = 0;
+
+function vsBotGetKingSquaresFromFen(fen) {
+  const placement = String(fen || "").trim().split(/\s+/)[0];
+  const ranks = placement.split("/");
+  if (ranks.length !== 8) return [];
+  const files = "abcdefgh";
+  const found = [];
+  for (let row = 0; row < 8; row++) {
+    let file = 0;
+    for (const symbol of ranks[row]) {
+      if (/^[1-8]$/.test(symbol)) {
+        file += Number(symbol);
+        continue;
+      }
+      if (symbol === "K" || symbol === "k") {
+        if (file >= 0 && file < 8) {
+          found.push({ side: symbol === "K" ? "white" : "black", square: files[file] + String(8 - row) });
+        }
+      }
+      file++;
+    }
+  }
+  return found;
+}
+
+function clearVsBotEndResultMarkers() {
+  // Invalidate any pending animation-frame render before removing the old result.
+  vsBotEndResultRenderToken++;
+  const boardEl = document.getElementById("computerBoard");
+  if (boardEl && typeof window.cancelOlympusAnnotationRevealForBoard === "function") {
+    try { window.cancelOlympusAnnotationRevealForBoard(boardEl); } catch (_) {}
+  }
+
+  const wrapper = document.getElementById("computerBoardWrapper") || boardEl;
+  if (wrapper) {
+    wrapper.querySelectorAll(
+      ".vsbot-end-result-marker, .olympus-anno-reveal[data-target-id^='vsbot-']"
+    ).forEach(node => node.remove());
+    const portal = wrapper.querySelector(
+      '.olympus-board-annotation-overlay[data-board-id="computerBoard"]'
+    );
+    if (portal) portal.remove();
+  }
+
+  vsBotEndResultMarkers = [];
+  vsBotEndResultState = null;
+}
+
+function showVsBotEndResultMarkers(type, losingSide = null) {
+  const boardEl = document.getElementById("computerBoard");
+  if (!boardEl || !vsChess || typeof vsChess.fen !== "function") return false;
+  if (!["draw", "resign", "mate"].includes(type)) return false;
+
+  const fen = String(vsChess.fen() || "").trim();
+  if (!fen) return false;
+  const kings = vsBotGetKingSquaresFromFen(fen);
+  let targets = [];
+
+  if (type === "draw") {
+    const whiteKing = kings.find(king => king.side === "white");
+    const blackKing = kings.find(king => king.side === "black");
+    if (whiteKing && blackKing) targets = [whiteKing, blackKing];
+  } else {
+    if (losingSide !== "white" && losingSide !== "black") return false;
+    const loserKing = kings.find(king => king.side === losingSide);
+    if (loserKing) targets = [loserKing];
+  }
+  if (!targets.length) return false;
+
+  const stateKey = [type, fen, losingSide || "both"].join("|");
+  const connectedMarkers = vsBotEndResultMarkers.filter(marker => marker && marker.isConnected);
+  if (vsBotEndResultState && vsBotEndResultState.key === stateKey &&
+      connectedMarkers.length === targets.length) {
+    return true;
+  }
+
+  clearVsBotEndResultMarkers();
+  const renderToken = ++vsBotEndResultRenderToken;
+  vsBotEndResultState = { key: stateKey, type, fen, losingSide: losingSide || null };
+
+  const isDraw = type === "draw";
+  const annotationClass = isDraw ? "anno-equal" : "anno-blunder";
+  const fallbackColor = isDraw ? "#ff72b7" : "#ff1744";
+  const colorProbe = document.createElement("span");
+  colorProbe.className = annotationClass;
+  colorProbe.style.cssText = "position:fixed;left:-10000px;top:-10000px;visibility:hidden;pointer-events:none;";
+  document.body.appendChild(colorProbe);
+  let nagColor = fallbackColor;
+  try { nagColor = getComputedStyle(colorProbe).color || fallbackColor; } catch (_) {}
+  colorProbe.remove();
+
+  const annotation = isDraw
+    ? { symbol: "=", label: "Draw", class: "anno-equal", animationFontSize: "clamp(42px, 7vw, 76px)" }
+    : type === "mate"
+      ? { symbol: "#", label: "Mate", class: "anno-blunder", animationFontSize: "clamp(42px, 7vw, 76px)" }
+      : { symbol: "⚑", label: "Resign", class: "anno-blunder", animationFontSize: "clamp(42px, 7vw, 76px)" };
+
+  let attempts = 0;
+  const render = () => {
+    if (renderToken !== vsBotEndResultRenderToken || !vsChess ||
+        String(vsChess.fen() || "").trim() !== fen || !boardEl.isConnected) return;
+
+    const squareTargets = targets.map(king => ({
+      king,
+      squareEl: boardEl.querySelector(".square-" + king.square)
+    }));
+    if (squareTargets.some(target => !target.squareEl)) {
+      if (attempts++ < 8) requestAnimationFrame(render);
+      return;
+    }
+
+    squareTargets.forEach(({ king, squareEl }) => {
+      const targetId = `vsbot-${type}-result-${king.side}`;
+      const marker = document.createElement("div");
+      marker.className = "vsbot-end-result-marker " + annotationClass;
+      marker.dataset.targetId = targetId;
+      marker.dataset.vsBotResultAuto = "true";
+      marker.dataset.resultType = type;
+      marker.dataset.positionFen = fen;
+      marker.dataset.targetSquare = king.square;
+      marker.dataset.losingSide = losingSide || "both";
+      marker.textContent = isDraw ? "=" : type === "mate" ? "#" : "⚑";
+      marker.title = type === "draw"
+        ? "Game result: Draw"
+        : type === "mate" ? "Game result: Checkmate" : "Game result: Resignation";
+      marker.setAttribute("aria-label", marker.title);
+      marker.style.cssText = `
+        position:absolute; top:0; right:0; transform:translate(40%, -40%);
+        width:36px; height:36px; border-radius:50%; background:${nagColor}; color:#ffffff;
+        font-weight:900; font-size:22px; line-height:34px; display:flex;
+        align-items:center; justify-content:center; text-align:center;
+        pointer-events:none; box-shadow:0 0 3px rgba(0,0,0,0.6);
+        z-index:999;
+      `;
+
+      if (typeof window.playOlympusAnnotationReveal === "function") {
+        window.playOlympusAnnotationReveal(
+          squareEl,
+          annotation,
+          nagColor,
+          marker,
+          targetId,
+          {
+            parallel: true,
+            preserveResultLayers: true,
+            scopeTarget: boardEl,
+            drawResultSequence: isDraw
+          }
+        );
+      } else {
+        const layer = typeof window.createOlympusVsBotResultSquareLayer === "function"
+          ? window.createOlympusVsBotResultSquareLayer(squareEl, type + "-" + king.side)
+          : null;
+        if (layer) layer.appendChild(marker);
+        else { squareEl.style.position = "relative"; squareEl.appendChild(marker); }
+      }
+      vsBotEndResultMarkers.push(marker);
+    });
+  };
+
+  requestAnimationFrame(() => requestAnimationFrame(render));
+  return true;
+}
+
 // ===============================
 // 🤖 VS COMPUTER RESULT MODAL
 // ===============================
@@ -130103,6 +130288,8 @@ async function checkVsGameEnd() {
   clearInterval(clockInterval);
 
   if (vsChess.in_checkmate()) {
+    // The side to move is the checkmated (losing) king.
+    showVsBotEndResultMarkers("mate", vsChess.turn() === "w" ? "white" : "black");
 
     const winnerColor =
       vsChess.turn() === "w" ? "black" : "white";
@@ -130151,7 +130338,8 @@ if (typeof trackActivity === "function") {
 
   } else {
 
-    // 🤝 DRAW
+    // 🤝 DRAW — place the pink Equal result marker over both kings.
+    showVsBotEndResultMarkers("draw");
     showVsBotResultModal("draw");
     grantVsComputerDrawXP();
   
@@ -130182,6 +130370,8 @@ document.getElementById("resignBtn")?.addEventListener("click", async () => {
   // ⛔ hard stop the game
   vsGameActive = false;
   clearInterval(clockInterval);
+  // The human resigns, so mark the human's colour as the losing king.
+  showVsBotEndResultMarkers("resign", vsPlayerColor === "white" ? "white" : "black");
 
   // ❌ block further moves
   if (vsBoard) {
@@ -137422,6 +137612,9 @@ function buildVsBotPGN(forcedResult = null, termination = null) {
 
 
 async function resetVsComputerGame() {
+
+  // Clear only Olympus AI / Play vs Computer result badges and reveal runs.
+  clearVsBotEndResultMarkers();
 
   // 🔊 Coach announcement
   if (typeof coachSay === "function") {
@@ -157977,7 +158170,30 @@ function renderStudyNotationTree() {
     el.appendChild(san);
 
     const badge = makeBadge(node);
+    const isCurrentDrawResultMove = !!(
+      studyNagBubbleEnabled &&
+      node === studyCurrentNode &&
+      node === getStudyMainlineTip(studyMoveTreeRoot) &&
+      getStudyPgnGameResult() === "1/2-1/2"
+    );
     if (badge) el.appendChild(badge);
+    if (isCurrentDrawResultMove) {
+      if (badge && String(node.annotation || "") === "equal") {
+        // Reuse the existing Equal move NAG instead of duplicating it.
+        badge.classList.add("olympus-draw-result-notation-badge");
+        badge.dataset.drawResultAuto = "true";
+      } else {
+        // Keep any different manual/automatic move NAG visible beside the
+        // additional result-level draw marker; never overwrite node.annotation.
+        const drawBadge = document.createElement("span");
+        drawBadge.className = "study-anno-badge anno-equal olympus-draw-result-notation-badge";
+        drawBadge.textContent = studyAnnotations.equal.symbol;
+        drawBadge.title = "Game result: Draw";
+        drawBadge.setAttribute("aria-label", "Game result: Draw");
+        drawBadge.dataset.drawResultAuto = "true";
+        el.appendChild(drawBadge);
+      }
+    }
 
     // Mainline-only evaluation: show the cached score for the position
     // AFTER this move. Variations/side lines intentionally omit this label.
@@ -158382,8 +158598,9 @@ let studyPieceFilterMode = "all";
 //   0.90 - 1.50s  symbol shrinks into the top-right corner,
 //                 pill + tint fade out, final marker fades in
 //
-// Fast moves: starting a new reveal instantly cancels any
-// reveal that is still running, anywhere on the board.
+// Fast moves: starting a new reveal instantly cancels the previous normal
+// move reveal. Dedicated PGN end-result reveals are protected during ordinary
+// annotation refreshes and are cleared only on real navigation / explicit clear.
 // =====================================================
 
 (function () {
@@ -158393,8 +158610,11 @@ let studyPieceFilterMode = "all";
   // Keep independent reveal runs per board so Study navigation cannot
   // cancel a Live Classroom / PGN board animation (and vice versa).
   const activeRuns = new Map();
+  // Result-level draw annotations animate over both kings and the notation
+  // badge simultaneously. All ordinary classifications remain exclusive.
+  const parallelRuns = new Map();
   const BOARD_SCOPE_SELECTOR =
-    "#studyBoard, #lpBoard, #mpBoard, #mpReplayBoard, #chessboard, #puzzleRushBoard, #pgnViewerBoard";
+    "#studyBoard, #lpBoard, #computerBoard, #mpBoard, #mpReplayBoard, #chessboard, #puzzleRushBoard, #pgnViewerBoard";
 
   function resolveRevealScope(target) {
     if (!target) return null;
@@ -158416,7 +158636,9 @@ let studyPieceFilterMode = "all";
 
   const ANNOTATION_PORTAL_CONFIG = {
     studyBoard: "studyBoardWrapper",
-    lpBoard: "lpBoardWrapper"
+    lpBoard: "lpBoardWrapper",
+    // The Olympus AI / Play vs Bot board owns an independent result overlay.
+    computerBoard: "computerBoardWrapper"
   };
 
   function getAnnotationPortal(boardEl, create = false) {
@@ -158490,16 +158712,49 @@ let studyPieceFilterMode = "all";
     portal.__olympusOnResize = update;
     if (boardEl.id === "studyBoard") {
       document.addEventListener("studyBoardFlipped", update);
-    } else {
+    } else if (boardEl.id === "lpBoard") {
       document.addEventListener("lpBoardFlipped", update);
+    } else if (boardEl.id === "computerBoard") {
+      document.addEventListener("computerBoardFlipped", update);
     }
     window.addEventListener("resize", update, { passive: true });
     update();
     return portal;
   }
 
-  function createAnnotationSquareParent(squareEl) {
+  function createAnnotationSquareParent(squareEl, targetId = "") {
     if (!squareEl) return null;
+
+    // Give each automatic PGN-result king marker its own portal layer.
+    // Reusing the normal single-move layer would let simultaneous result
+    // animations replace one another.
+    const resultSide = /^study-(draw-result|resign-result|mate-result)-(white|black)$/.exec(String(targetId || ""));
+    if (resultSide && typeof window.createOlympusStudyDrawResultSquareLayer === "function") {
+      // Each automatic Study result type has an independent square layer.
+      const layerKey = resultSide[1] === "draw-result"
+        ? resultSide[2]
+        : (resultSide[1] === "resign-result" ? "resign-" : "mate-") + resultSide[2];
+      return window.createOlympusStudyDrawResultSquareLayer(squareEl, layerKey) || squareEl;
+    }
+
+    const liveResultSide = /^live-(draw-result|resign-result|mate-result)-(white|black)$/.exec(String(targetId || ""));
+    if (liveResultSide && typeof window.createOlympusLiveClassroomResultSquareLayer === "function") {
+      // Classroom result markers have their own independent #lpBoard layers.
+      const layerKey = liveResultSide[1] === "draw-result"
+        ? liveResultSide[2]
+        : (liveResultSide[1] === "resign-result" ? "resign-" : "mate-") + liveResultSide[2];
+      return window.createOlympusLiveClassroomResultSquareLayer(squareEl, layerKey) || squareEl;
+    }
+
+    const vsBotResultSide = /^vsbot-(draw|resign|mate)-result-(white|black)$/.exec(String(targetId || ""));
+    if (vsBotResultSide && typeof window.createOlympusVsBotResultSquareLayer === "function") {
+      // Olympus AI result markers use a dedicated layer on #computerBoard.
+      return window.createOlympusVsBotResultSquareLayer(
+        squareEl,
+        vsBotResultSide[1] + "-" + vsBotResultSide[2]
+      ) || squareEl;
+    }
+
     const boardEl = squareEl.closest(BOARD_SCOPE_SELECTOR);
     if (!boardEl || !ANNOTATION_PORTAL_CONFIG[boardEl.id]) return squareEl;
 
@@ -158531,6 +158786,137 @@ let studyPieceFilterMode = "all";
     return squareLayer;
   }
 
+  // Study draw-result annotation needs two simultaneous king markers. Keep
+  // these in separate portal square layers so the existing single-move NAG
+  // layer and its one-at-a-time reveal animation remain completely unchanged.
+  window.createOlympusStudyDrawResultSquareLayer = function (squareEl, side) {
+    try {
+      if (!squareEl || !side) return null;
+      const boardEl = squareEl.closest("#studyBoard");
+      if (!boardEl) return null;
+
+      const portal = getAnnotationPortal(boardEl, true);
+      if (!portal) return null;
+
+      const key = String(side);
+      let layer = portal.querySelector(
+        ':scope > .olympus-study-draw-result-square[data-draw-side="' + key + '"]'
+      );
+
+      if (!layer) {
+        layer = document.createElement("div");
+        layer.className = "olympus-study-draw-result-square";
+        layer.dataset.drawSide = key;
+        layer.style.cssText = `
+          position:absolute;
+          display:block;
+          overflow:visible;
+          pointer-events:none;
+          z-index:2;
+          margin:0;
+          padding:0;
+          border:0;
+        `;
+        portal.appendChild(layer);
+      } else {
+        layer.replaceChildren();
+      }
+
+      layer.__olympusSquareElement = squareEl;
+      if (typeof portal.__olympusUpdate === "function") portal.__olympusUpdate();
+      return layer;
+    } catch (error) {
+      console.warn("Study draw-result annotation layer could not be created:", error);
+      return null;
+    }
+  };
+
+  // Live Classroom game-result markers use their own portal layers on #lpBoard.
+  // They remain separate from Study's marker layers and from ordinary move NAGs.
+  window.createOlympusLiveClassroomResultSquareLayer = function (squareEl, side) {
+    try {
+      if (!squareEl || !side) return null;
+      const boardEl = squareEl.closest("#lpBoard");
+      if (!boardEl) return null;
+
+      const portal = getAnnotationPortal(boardEl, true);
+      if (!portal) return null;
+
+      const key = String(side);
+      let layer = portal.querySelector(
+        ':scope > .olympus-live-result-square[data-result-side="' + key + '"]'
+      );
+      if (!layer) {
+        layer = document.createElement("div");
+        layer.className = "olympus-live-result-square";
+        layer.dataset.resultSide = key;
+        layer.style.cssText = `
+          position:absolute;
+          display:block;
+          overflow:visible;
+          pointer-events:none;
+          z-index:2;
+          margin:0;
+          padding:0;
+          border:0;
+        `;
+        portal.appendChild(layer);
+      } else {
+        layer.replaceChildren();
+      }
+
+      layer.__olympusSquareElement = squareEl;
+      if (typeof portal.__olympusUpdate === "function") portal.__olympusUpdate();
+      return layer;
+    } catch (error) {
+      console.warn("Live Classroom result annotation layer could not be created:", error);
+      return null;
+    }
+  };
+
+  // Olympus AI / Play vs Bot result markers use a separate portal layer on
+  // #computerBoard. This keeps them isolated from Study and Live Classroom.
+  window.createOlympusVsBotResultSquareLayer = function (squareEl, key) {
+    try {
+      if (!squareEl || !key) return null;
+      const boardEl = squareEl.closest("#computerBoard");
+      if (!boardEl) return null;
+
+      const portal = getAnnotationPortal(boardEl, true);
+      if (!portal) return null;
+
+      const safeKey = String(key).replace(/[^a-z0-9-]/gi, "");
+      let layer = portal.querySelector(
+        ':scope > .olympus-vsbot-result-square[data-result-key="' + safeKey + '"]'
+      );
+      if (!layer) {
+        layer = document.createElement("div");
+        layer.className = "olympus-vsbot-result-square";
+        layer.dataset.resultKey = safeKey;
+        layer.style.cssText = `
+          position:absolute;
+          display:block;
+          overflow:visible;
+          pointer-events:none;
+          z-index:2;
+          margin:0;
+          padding:0;
+          border:0;
+        `;
+        portal.appendChild(layer);
+      } else {
+        layer.replaceChildren();
+      }
+
+      layer.__olympusSquareElement = squareEl;
+      if (typeof portal.__olympusUpdate === "function") portal.__olympusUpdate();
+      return layer;
+    } catch (error) {
+      console.warn("Olympus AI result annotation layer could not be created:", error);
+      return null;
+    }
+  };
+
   function removeAnnotationPortal(boardEl) {
     if (!boardEl || !ANNOTATION_PORTAL_CONFIG[boardEl.id]) return;
     const wrapper = document.getElementById(ANNOTATION_PORTAL_CONFIG[boardEl.id]);
@@ -158541,14 +158927,52 @@ let studyPieceFilterMode = "all";
     if (portal.__olympusResizeObserver) portal.__olympusResizeObserver.disconnect();
     if (boardEl.id === "studyBoard") {
       document.removeEventListener("studyBoardFlipped", portal.__olympusOnFlip);
-    } else {
+    } else if (boardEl.id === "lpBoard") {
       document.removeEventListener("lpBoardFlipped", portal.__olympusOnFlip);
+    } else if (boardEl.id === "computerBoard") {
+      document.removeEventListener("computerBoardFlipped", portal.__olympusOnFlip);
     }
     window.removeEventListener("resize", portal.__olympusOnResize);
     portal.remove();
   }
 
-  function cancelActiveRun(scopeTarget = null) {
+  // Normal move-NAG refreshes must not destroy the independent final-result
+  // overlays. Navigation and explicit board cleanup still use the full portal
+  // teardown above, after their result-marker state has been cleared.
+  function preserveResultAnnotationPortal(boardEl) {
+    if (!boardEl || !ANNOTATION_PORTAL_CONFIG[boardEl.id]) return false;
+    const wrapper = document.getElementById(ANNOTATION_PORTAL_CONFIG[boardEl.id]);
+    const portal = wrapper && wrapper.querySelector(
+      '.olympus-board-annotation-overlay[data-board-id="' + boardEl.id + '"]'
+    );
+    if (!portal) return false;
+
+    // Remove only the ordinary single-move layer. Protected result layers stay
+    // above it (z-index 2 vs z-index 1) and retain their active animation runs.
+    Array.from(portal.children).forEach(child => {
+      if (child.classList && child.classList.contains("olympus-board-annotation-square")) {
+        child.remove();
+      }
+    });
+
+    const hasResultLayer = Array.from(portal.children).some(child =>
+      child.classList && (
+        child.classList.contains("olympus-study-draw-result-square") ||
+        child.classList.contains("olympus-live-result-square") ||
+        child.classList.contains("olympus-vsbot-result-square")
+      )
+    );
+    if (!hasResultLayer) {
+      removeAnnotationPortal(boardEl);
+      return false;
+    }
+
+    if (typeof portal.__olympusUpdate === "function") portal.__olympusUpdate();
+    return true;
+  }
+
+  function cancelActiveRun(scopeTarget = null, options = null) {
+    const preserveResultLayers = !!(options && options.preserveResultLayers === true);
     const scope = resolveRevealScope(scopeTarget);
 
     // Backwards-compatible global cleanup for any legacy no-argument caller.
@@ -158556,6 +158980,11 @@ let studyPieceFilterMode = "all";
       for (const [runScope, run] of Array.from(activeRuns.entries())) {
         activeRuns.delete(runScope);
         run.cancel();
+        removeAnnotationPortal(runScope);
+      }
+      for (const [runScope, runs] of Array.from(parallelRuns.entries())) {
+        parallelRuns.delete(runScope);
+        Array.from(runs || []).forEach(run => run.cancel());
         removeAnnotationPortal(runScope);
       }
       document
@@ -158583,10 +159012,23 @@ let studyPieceFilterMode = "all";
       activeRuns.delete(scope);
       run.cancel();
     }
+    const simultaneousRuns = parallelRuns.get(scope);
+    if (simultaneousRuns) {
+      Array.from(simultaneousRuns).forEach(parallelRun => {
+        // The final Draw / Resign / Mate animation is higher priority than a
+        // routine move classification. Keep it running during NAG refreshes.
+        if (!(preserveResultLayers && parallelRun.protectedResultLayer === true)) {
+          parallelRun.cancel();
+        }
+      });
+      if (!simultaneousRuns.size) parallelRuns.delete(scope);
+    }
 
     // Portal visuals live above the engine SVG, outside the board's internal
-    // stacking context. Remove the portal together with its reveal/marker DOM.
-    removeAnnotationPortal(scope);
+    // stacking context. Ordinary annotations may replace only their own layer;
+    // true position changes still perform the original full portal teardown.
+    if (preserveResultLayers) preserveResultAnnotationPortal(scope);
+    else removeAnnotationPortal(scope);
 
     // Backwards-compatible cleanup for any older in-board reveal nodes.
     scope
@@ -158604,22 +159046,37 @@ let studyPieceFilterMode = "all";
     anno,
     nagColor,
     finalMarker,
-    targetId = ""
+    targetId = "",
+    runOptions = null
   ) {
 
     if (!squareEl || !anno || !finalMarker) return;
+    const allowParallel = !!(runOptions && runOptions.parallel === true);
+    const preserveResultLayers = !!(runOptions && runOptions.preserveResultLayers === true);
+    // Automatic Study draw-result reveal has a two-stage sequence:
+    // the early white "Draw" label pill appears above the square while a large
+    // Equal (=) symbol animates inside it; after both clear, the final manual-
+    // style pink Equal (=) corner badge appears. Ordinary NAGs are unchanged.
+    const drawResultSequence = !!(runOptions && runOptions.drawResultSequence === true);
 
     // -------------------------------------------------
     // CANCEL THE PREVIOUS REVEAL ON THIS BOARD ONLY
     // -------------------------------------------------
 
-    const revealScope = resolveRevealScope(squareEl);
-    cancelActiveRun(revealScope);
+    const revealScope = resolveRevealScope(
+      runOptions && runOptions.scopeTarget ? runOptions.scopeTarget : squareEl
+    );
+    // Normal annotations keep the established one-at-a-time behaviour. When
+    // they refresh on a game's final position, preserve the independent result
+    // overlays/runs so a move classification cannot replace Draw / Resign / Mate.
+    if (!allowParallel) {
+      cancelActiveRun(revealScope, { preserveResultLayers });
+    }
 
     // Render Study / Live Classroom annotation visuals in a dedicated
     // wrapper-level portal. This is a sibling above the engine SVG, so the
     // bubble cannot be trapped underneath an engine-arrow stacking context.
-    const annotationParent = createAnnotationSquareParent(squareEl) || squareEl;
+    const annotationParent = createAnnotationSquareParent(squareEl, targetId) || squareEl;
     if (annotationParent === squareEl) squareEl.style.position = "relative";
 
     // -------------------------------------------------
@@ -158673,7 +159130,7 @@ let studyPieceFilterMode = "all";
       top: 50%;
       transform: translate(-50%, -50%) scale(0);
       color: #ffffff;
-      font-size: clamp(42px, 7vw, 76px);
+      font-size: ${anno.animationFontSize || "clamp(42px, 7vw, 76px)"};
       font-weight: 1000;
       line-height: 1;
       z-index: 2;
@@ -158682,32 +159139,38 @@ let studyPieceFilterMode = "all";
       pointer-events: none;
     `;
 
-    // Name pill above the symbol
-    const pill = document.createElement("div");
-    pill.textContent = anno.label || "";
-    pill.style.cssText = `
-      position: absolute;
-      left: 50%;
-      top: -20%;
-      transform: translate(-50%, -50%);
-      background: #ffffff;
-      color: ${nagColor};
-      padding: 5px 13px;
-      border-radius: 30px;
-      font-size: clamp(13px, 2vw, 21px);
-      font-weight: 900;
-      line-height: 1.4;
-      white-space: nowrap;
-      box-shadow: 0 2px 9px rgba(0,0,0,0.20);
-      z-index: 3;
-      opacity: 0;
-      will-change: opacity, transform;
-      pointer-events: none;
-    `;
+    // Name pill above the symbol. Automatic draw-result annotations use the
+    // early white "Draw" pill, while the square's large animated symbol is "=".
+    // The final pink Equal (=) corner badge is revealed only after this pill
+    // and the large in-square symbol have disappeared.
+    let pill = null;
+    if (!drawResultSequence || String(anno.label || "").trim()) {
+      pill = document.createElement("div");
+      pill.textContent = anno.label || "";
+      pill.style.cssText = `
+        position: absolute;
+        left: 50%;
+        top: -20%;
+        transform: translate(-50%, -50%);
+        background: #ffffff;
+        color: ${nagColor};
+        padding: 5px 13px;
+        border-radius: 30px;
+        font-size: clamp(13px, 2vw, 21px);
+        font-weight: 900;
+        line-height: 1.4;
+        white-space: nowrap;
+        box-shadow: 0 2px 9px rgba(0,0,0,0.20);
+        z-index: 3;
+        opacity: 0;
+        will-change: opacity, transform;
+        pointer-events: none;
+      `;
+    }
 
     reveal.appendChild(tint);
     reveal.appendChild(symbol);
-    reveal.appendChild(pill);
+    if (pill) reveal.appendChild(pill);
     annotationParent.appendChild(reveal);
 
     // Final corner marker starts hidden, appears at the end
@@ -158731,8 +159194,10 @@ let studyPieceFilterMode = "all";
       { opacity: 0,    offset: 1 }
     ], opts));
 
-    // Symbol: pop in (overshoot) -> hold -> fly to top-right corner and shrink
-    anims.push(symbol.animate([
+    // Symbol: pop in (overshoot) -> hold -> fly away and disappear.
+    // For the automatic draw result it is fully gone before the Equal pill
+    // starts appearing, so the two labels are never visible together.
+    const symbolKeyframes = [
       {
         left: "50%", top: "50%", opacity: 1,
         transform: "translate(-50%, -50%) scale(0)",
@@ -158753,25 +159218,53 @@ let studyPieceFilterMode = "all";
       {
         left: "86%", top: "14%", opacity: 0,
         transform: "translate(-50%, -50%) scale(0.35)",
-        offset: 1
+        offset: drawResultSequence ? 0.80 : 1
       }
-    ], opts));
+    ];
+    anims.push(symbol.animate(symbolKeyframes, opts));
 
-    // Pill: drops in, holds, fades out
-    anims.push(pill.animate([
-      { opacity: 0, transform: "translate(-50%, -30%) scale(0.85)", offset: 0 },
-      { opacity: 1, transform: "translate(-50%, -50%) scale(1)",    offset: 0.15 },
-      { opacity: 1, transform: "translate(-50%, -50%) scale(1)",    offset: 0.6 },
-      { opacity: 0, transform: "translate(-50%, -60%) scale(0.95)", offset: 0.85 },
-      { opacity: 0, transform: "translate(-50%, -60%) scale(0.95)", offset: 1 }
-    ], opts));
+    // Ordinary NAGs retain their original early label-pill animation.
+    // For the automatic draw result, the white "Draw" label appears early,
+    // then fades away before the final pink Equal badge is shown.
+    if (pill) {
+      anims.push(pill.animate(
+        drawResultSequence
+          ? [
+              { opacity: 0, transform: "translate(-50%, -30%) scale(0.85)", offset: 0 },
+              { opacity: 1, transform: "translate(-50%, -50%) scale(1)",    offset: 0.15 },
+              { opacity: 1, transform: "translate(-50%, -50%) scale(1)",    offset: 0.58 },
+              { opacity: 0, transform: "translate(-50%, -60%) scale(0.95)", offset: 0.76 },
+              { opacity: 0, transform: "translate(-50%, -60%) scale(0.95)", offset: 1 }
+            ]
+          : [
+              { opacity: 0, transform: "translate(-50%, -30%) scale(0.85)", offset: 0 },
+              { opacity: 1, transform: "translate(-50%, -50%) scale(1)",    offset: 0.15 },
+              { opacity: 1, transform: "translate(-50%, -50%) scale(1)",    offset: 0.6 },
+              { opacity: 0, transform: "translate(-50%, -60%) scale(0.95)", offset: 0.85 },
+              { opacity: 0, transform: "translate(-50%, -60%) scale(0.95)", offset: 1 }
+            ],
+        opts
+      ));
+    }
 
-    // Final marker: fades in while the symbol lands in the corner
-    anims.push(finalMarker.animate([
-      { opacity: 0, offset: 0 },
-      { opacity: 0, offset: 0.7 },
-      { opacity: 1, offset: 1 }
-    ], opts));
+    // Final marker: normal NAGs fade in as before. For a game-result draw,
+    // the pink Equal (=) corner badge begins only after the early Draw pill
+    // is gone and the large in-square Equal symbol has completed its exit.
+    anims.push(finalMarker.animate(
+      drawResultSequence
+        ? [
+            { opacity: 0, offset: 0 },
+            { opacity: 0, offset: 0.80 },
+            { opacity: 1, offset: 0.94 },
+            { opacity: 1, offset: 1 }
+          ]
+        : [
+            { opacity: 0, offset: 0 },
+            { opacity: 0, offset: 0.7 },
+            { opacity: 1, offset: 1 }
+          ],
+      opts
+    ));
 
     // -------------------------------------------------
     // FINISH / CANCEL
@@ -158779,7 +159272,26 @@ let studyPieceFilterMode = "all";
 
     let done = false;
 
+    const unregisterRun = () => {
+      if (!revealScope) return;
+      if (allowParallel) {
+        const set = parallelRuns.get(revealScope);
+        if (set) {
+          set.delete(run);
+          if (!set.size) parallelRuns.delete(revealScope);
+        }
+      } else if (activeRuns.get(revealScope) === run) {
+        activeRuns.delete(revealScope);
+      }
+    };
+
     const run = {
+      // Only the dedicated PGN-result reveal IDs receive protection. Other
+      // parallel animations retain their original cancellation behaviour.
+      protectedResultLayer: !!(
+        allowParallel &&
+        /^(?:study|live|vsbot)-(?:draw|resign|mate)-result-(?:white|black)$/.test(String(targetId || ""))
+      ),
       cancel() {
         if (done) return;
         done = true;
@@ -158788,16 +159300,22 @@ let studyPieceFilterMode = "all";
           a.cancel();
         });
         reveal.remove();
-        // Interrupted: the old move's marker must not linger either
-        if (weAppendedMarker) {
-          finalMarker.remove();
-        } else {
-          finalMarker.style.opacity = "";
-        }
+        // Interrupted: an auto-added marker must not linger after navigation.
+        if (weAppendedMarker) finalMarker.remove();
+        else finalMarker.style.opacity = "";
+        unregisterRun();
       }
     };
 
-    if (revealScope) activeRuns.set(revealScope, run);
+    if (revealScope) {
+      if (allowParallel) {
+        let set = parallelRuns.get(revealScope);
+        if (!set) parallelRuns.set(revealScope, set = new Set());
+        set.add(run);
+      } else {
+        activeRuns.set(revealScope, run);
+      }
+    }
 
     anims[0].onfinish = () => {
       if (done) return;
@@ -158805,9 +159323,7 @@ let studyPieceFilterMode = "all";
       anims.forEach(a => a.cancel());
       reveal.remove();
       finalMarker.style.opacity = "";
-      if (revealScope && activeRuns.get(revealScope) === run) {
-        activeRuns.delete(revealScope);
-      }
+      unregisterRun();
     };
 
   };
@@ -159104,8 +159620,534 @@ window.OlympusAnnotationFade = (function () {
 let studyMoveMarkerEl = null;
 let studyMoveMarkerRenderTimer = null;
 let studyMoveMarkerRenderToken = 0;
+let studyDrawResultMarkerEls = [];
 
-function clearStudyMoveMarker(force = false) {
+// Remove only automatic PGN-result king markers (draw, resignation or
+// checkmate). Regular move NAG markers are managed separately.
+function clearStudyDrawResultMarkers() {
+  studyDrawResultMarkerEls.forEach(marker => {
+    try { marker.remove(); } catch (_) {}
+  });
+  studyDrawResultMarkerEls = [];
+
+  const wrapper = document.getElementById("studyBoardWrapper");
+  if (wrapper) {
+    wrapper
+      .querySelectorAll(".olympus-study-draw-result-square")
+      .forEach(layer => layer.remove());
+  }
+}
+
+// Read the actual PGN game result. Prefer the standard [Result] header; use
+// the terminal movetext token only when the header is absent. Never consult
+// Stockfish / engine evaluation for this automatic result annotation.
+function getStudyPgnGameResult() {
+  try {
+    const index = studyState && Number.isInteger(studyState.currentChapterIndex)
+      ? studyState.currentChapterIndex
+      : -1;
+    const chapter = index >= 0 && Array.isArray(studyState.chapters)
+      ? studyState.chapters[index]
+      : null;
+    const pgn = String(
+      (chapter && chapter.pgn) ||
+      (studyState && studyState.currentChapterPgn) ||
+      ""
+    );
+    if (!pgn.trim()) return "";
+
+    const headerResult = /^[\t ]*\[Result\s+"([^"\r\n]+)"\s*\]/im.exec(pgn);
+    if (headerResult) return headerResult[1].trim();
+
+    let moveText = pgn
+      .replace(/^[\t ]*\[[^\]\r\n]*\][\t ]*$/gm, " ")
+      .replace(/\{[^}]*\}/g, " ");
+    let previous;
+    do {
+      previous = moveText;
+      moveText = moveText.replace(/\([^()]*\)/g, " ");
+    } while (moveText !== previous);
+
+    const terminalResult = /(?:^|\s)(1\/2-1\/2|1-0|0-1|\*)\s*$/.exec(moveText);
+    return terminalResult ? terminalResult[1] : "";
+  } catch (_) {
+    return "";
+  }
+}
+
+// The first child at every tree level is the PGN main line; other children
+// are variations. A draw badge belongs only to the real game's final node.
+function getStudyMainlineTip(root) {
+  let node = root || null;
+  let safety = 0;
+  while (node && Array.isArray(node.children) && node.children.length && safety++ < 10000) {
+    const next = node.children[0];
+    if (!next || !next.move) break;
+    node = next;
+  }
+  return node;
+}
+
+// Find the live board squares occupied by both kings from the selected node's
+// FEN, so this also works after king moves and with a flipped Study board.
+function getStudyKingSquaresFromFen(fen) {
+  const placement = String(fen || "").trim().split(/\s+/)[0];
+  const ranks = placement.split("/");
+  if (ranks.length !== 8) return [];
+
+  const files = "abcdefgh";
+  const found = [];
+  for (let row = 0; row < 8; row++) {
+    let file = 0;
+    for (const symbol of ranks[row]) {
+      if (/^[1-8]$/.test(symbol)) {
+        file += Number(symbol);
+        continue;
+      }
+      if (symbol === "K" || symbol === "k") {
+        found.push({ side: symbol === "K" ? "white" : "black", square: files[file] + String(8 - row) });
+      }
+      file++;
+    }
+  }
+  return found;
+}
+
+// Determine checkmate from the final board position without changing the
+// live Study board. Unknown/invalid FEN is treated conservatively: no resign
+// badge is shown unless we can confirm the position is NOT checkmate.
+function isStudyFenCheckmate(fen) {
+  try {
+    if (typeof Chess !== "function" || !String(fen || "").trim()) return null;
+    const probe = new Chess();
+    if (!probe || typeof probe.load !== "function") return null;
+    const loaded = probe.load(String(fen));
+    if (loaded === false) return null;
+    if (typeof probe.in_checkmate === "function") return !!probe.in_checkmate();
+    if (typeof probe.isCheckmate === "function") return !!probe.isCheckmate();
+    return null;
+  } catch (_) {
+    return null;
+  }
+}
+
+// A confirmed checkmate result marks only the losing king. The shared NAG
+// reveal shows the early white "Mate" pill and a large # in the king's square,
+// then leaves the compact red circular # badge. No notation animation or
+// notation-side result badge is created.
+function renderStudyCheckmateResultMarker(node, result, boardElement) {
+  const mainlineTip = getStudyMainlineTip(studyMoveTreeRoot);
+  const isFinalMainlinePosition = !!(
+    node && node.move && mainlineTip && node === mainlineTip
+  );
+  const losingSide = result === "1-0" ? "black" : result === "0-1" ? "white" : null;
+  const positionFen = String((node && node.fen) || (studyChess && studyChess.fen && studyChess.fen()) || "");
+
+  if (!studyNagBubbleEnabled || !losingSide || !isFinalMainlinePosition || isStudyFenCheckmate(positionFen) !== true) {
+    clearStudyDrawResultMarkers();
+    return;
+  }
+
+  const losingKing = getStudyKingSquaresFromFen(positionFen)
+    .find(king => king.side === losingSide);
+  if (!losingKing) {
+    clearStudyDrawResultMarkers();
+    return;
+  }
+
+  const existingMarker = studyDrawResultMarkerEls.find(marker =>
+    marker && marker.isConnected &&
+    marker.dataset.mateResultAuto === "true" &&
+    marker.dataset.positionFen === positionFen &&
+    marker.dataset.targetSquare === losingKing.square &&
+    marker.dataset.losingSide === losingSide
+  );
+  if (existingMarker) return;
+
+  clearStudyDrawResultMarkers();
+
+  const colorProbe = document.createElement("span");
+  colorProbe.className = "anno-blunder";
+  colorProbe.style.position = "absolute";
+  colorProbe.style.visibility = "hidden";
+  colorProbe.style.pointerEvents = "none";
+  document.body.appendChild(colorProbe);
+  const mateColor = getComputedStyle(colorProbe).color || "#ff1744";
+  colorProbe.remove();
+
+  const mateAnnotation = {
+    symbol: "#",
+    label: "Mate",
+    class: "anno-blunder",
+    animationFontSize: "clamp(42px, 7vw, 76px)"
+  };
+
+  const squareEl = boardElement.querySelector(".square-" + losingKing.square);
+  if (!squareEl) return;
+
+  const marker = document.createElement("div");
+  marker.className = "study-move-marker anno-blunder study-mate-result-marker";
+  marker.dataset.annotation = "checkmate-result";
+  marker.dataset.positionFen = positionFen;
+  marker.dataset.targetSquare = losingKing.square;
+  marker.dataset.losingSide = losingSide;
+  marker.dataset.mateResultAuto = "true";
+  marker.textContent = "#";
+  marker.title = "Game result: Checkmate";
+  marker.setAttribute("aria-label", "Game ended by checkmate; losing king");
+  marker.style.background = mateColor;
+  marker.style.color = "#ffffff";
+  marker.style.cssText += `
+    position: absolute;
+    top: 0;
+    right: 0;
+    transform: translate(40%, -40%);
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
+    font-weight: 900;
+    font-size: 22px;
+    line-height: 34px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    pointer-events: none;
+    box-shadow: 0 0 3px rgba(0,0,0,0.6);
+    z-index: 999;
+  `;
+
+  if (typeof window.playOlympusAnnotationReveal === "function") {
+    window.playOlympusAnnotationReveal(
+      squareEl,
+      mateAnnotation,
+      mateColor,
+      marker,
+      "study-mate-result-" + losingSide,
+      {
+        parallel: true,
+        scopeTarget: boardElement
+      }
+    );
+  } else {
+    const layer = typeof window.createOlympusStudyDrawResultSquareLayer === "function"
+      ? window.createOlympusStudyDrawResultSquareLayer(squareEl, "mate-" + losingSide)
+      : null;
+    if (layer) layer.appendChild(marker);
+    else { squareEl.style.position = "relative"; squareEl.appendChild(marker); }
+  }
+
+  studyDrawResultMarkerEls.push(marker);
+
+  if (window.OlympusAnnotationFade) {
+    window.OlympusAnnotationFade.schedule(
+      "study",
+      marker,
+      window.OlympusAnnotationFade.revealDurationMs()
+    );
+  }
+}
+
+// A decisive PGN result gives the winner, while the final position tells us
+// whether the game ended by checkmate. If it did not, mark only the losing
+// king with the same shared NAG reveal animation: Resign pill, large flag,
+// then a compact red flag badge. No notation annotation is added.
+function renderStudyResignationResultMarker(node, result, boardElement) {
+  const mainlineTip = getStudyMainlineTip(studyMoveTreeRoot);
+  const isFinalMainlinePosition = !!(
+    node && node.move && mainlineTip && node === mainlineTip
+  );
+  const losingSide = result === "1-0" ? "black" : result === "0-1" ? "white" : null;
+  const positionFen = String((node && node.fen) || (studyChess && studyChess.fen && studyChess.fen()) || "");
+
+  if (!studyNagBubbleEnabled || !losingSide || !isFinalMainlinePosition) {
+    clearStudyDrawResultMarkers();
+    return;
+  }
+
+  const isCheckmate = isStudyFenCheckmate(positionFen);
+  if (isCheckmate === true) {
+    renderStudyCheckmateResultMarker(node, result, boardElement);
+    return;
+  }
+  if (isCheckmate !== false) {
+    // Unknown/invalid final FEN: do not guess between resignation and mate.
+    clearStudyDrawResultMarkers();
+    return;
+  }
+
+  const losingKing = getStudyKingSquaresFromFen(positionFen)
+    .find(king => king.side === losingSide);
+  if (!losingKing) {
+    clearStudyDrawResultMarkers();
+    return;
+  }
+
+  const existingMarker = studyDrawResultMarkerEls.find(marker =>
+    marker && marker.isConnected &&
+    marker.dataset.resignResultAuto === "true" &&
+    marker.dataset.positionFen === positionFen &&
+    marker.dataset.targetSquare === losingKing.square &&
+    marker.dataset.losingSide === losingSide
+  );
+  if (existingMarker) return;
+
+  clearStudyDrawResultMarkers();
+
+  const colorProbe = document.createElement("span");
+  colorProbe.className = "anno-blunder";
+  colorProbe.style.position = "absolute";
+  colorProbe.style.visibility = "hidden";
+  colorProbe.style.pointerEvents = "none";
+  document.body.appendChild(colorProbe);
+  const resignColor = getComputedStyle(colorProbe).color || "#ff1744";
+  colorProbe.remove();
+
+  const resignAnnotation = {
+    symbol: "⚑",
+    label: "Resign",
+    class: "anno-blunder",
+    animationFontSize: "clamp(42px, 7vw, 76px)"
+  };
+
+  const squareEl = boardElement.querySelector(".square-" + losingKing.square);
+  if (!squareEl) return;
+
+  const marker = document.createElement("div");
+  marker.className = "study-move-marker anno-blunder study-resign-result-marker";
+  marker.dataset.annotation = "resign-result";
+  marker.dataset.positionFen = positionFen;
+  marker.dataset.targetSquare = losingKing.square;
+  marker.dataset.losingSide = losingSide;
+  marker.dataset.resignResultAuto = "true";
+  marker.textContent = "⚑";
+  marker.title = "Game result: Resignation";
+  marker.setAttribute("aria-label", "Game ended without checkmate; losing side resigned or lost");
+  marker.style.background = resignColor;
+  marker.style.color = "#ffffff";
+  marker.style.cssText += `
+    position: absolute;
+    top: 0;
+    right: 0;
+    transform: translate(40%, -40%);
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
+    font-weight: 900;
+    font-size: 22px;
+    line-height: 34px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    pointer-events: none;
+    box-shadow: 0 0 3px rgba(0,0,0,0.6);
+    z-index: 999;
+  `;
+
+  if (typeof window.playOlympusAnnotationReveal === "function") {
+    window.playOlympusAnnotationReveal(
+      squareEl,
+      resignAnnotation,
+      resignColor,
+      marker,
+      "study-resign-result-" + losingSide,
+      {
+        parallel: true,
+        scopeTarget: boardElement
+      }
+    );
+  } else {
+    const layer = typeof window.createOlympusStudyDrawResultSquareLayer === "function"
+      ? window.createOlympusStudyDrawResultSquareLayer(squareEl, "resign-" + losingSide)
+      : null;
+    if (layer) layer.appendChild(marker);
+    else { squareEl.style.position = "relative"; squareEl.appendChild(marker); }
+  }
+
+  studyDrawResultMarkerEls.push(marker);
+
+  if (window.OlympusAnnotationFade) {
+    window.OlympusAnnotationFade.schedule(
+      "study",
+      marker,
+      window.OlympusAnnotationFade.revealDurationMs()
+    );
+  }
+}
+
+function renderStudyDrawResultMarkers(node) {
+  const boardElement = document.getElementById("studyBoard");
+  if (!boardElement) {
+    clearStudyDrawResultMarkers();
+    return;
+  }
+
+  const pgnResult = getStudyPgnGameResult();
+  if (pgnResult === "1-0" || pgnResult === "0-1") {
+    // A decisive result is classified from the PGN, then the final FEN
+    // separates checkmate from resignation/other non-mate losses.
+    renderStudyResignationResultMarker(node, pgnResult, boardElement);
+    return;
+  }
+
+  // Some live/broadcast PGNs briefly retain Result "*" (or omit the Result
+  // header) even though the final move already checkmates. In that case the
+  // final position itself is authoritative: the side to move is the mated
+  // side. Do not infer a resignation this way; only a confirmed mate qualifies.
+  if (pgnResult !== "1/2-1/2") {
+    const mainlineTipForMate = getStudyMainlineTip(studyMoveTreeRoot);
+    const atFinalMainlineForMate = !!(
+      node && node.move && mainlineTipForMate && node === mainlineTipForMate
+    );
+    const finalFenForMate = String((node && node.fen) || (studyChess && studyChess.fen && studyChess.fen()) || "");
+    if (atFinalMainlineForMate && isStudyFenCheckmate(finalFenForMate) === true) {
+      const fenTurn = String(finalFenForMate).trim().split(/\s+/)[1] || "";
+      const losingSide = fenTurn === "w" ? "white" : fenTurn === "b" ? "black" : null;
+      if (losingSide) {
+        renderStudyCheckmateResultMarker(
+          node,
+          losingSide === "white" ? "0-1" : "1-0",
+          boardElement
+        );
+        return;
+      }
+    }
+    clearStudyDrawResultMarkers();
+    return;
+  }
+
+  const isPgnDraw = pgnResult === "1/2-1/2";
+  const mainlineTip = getStudyMainlineTip(studyMoveTreeRoot);
+  const isFinalMainlinePosition = !!(
+    node && node.move && mainlineTip && node === mainlineTip
+  );
+
+  if (!studyNagBubbleEnabled || !isPgnDraw || !isFinalMainlinePosition) {
+    clearStudyDrawResultMarkers();
+    return;
+  }
+
+  const positionFen = String((node && node.fen) || (studyChess && studyChess.fen && studyChess.fen()) || "");
+  const kings = getStudyKingSquaresFromFen(positionFen);
+  if (kings.length !== 2 || !kings.some(king => king.side === "white") || !kings.some(king => king.side === "black")) {
+    clearStudyDrawResultMarkers();
+    return;
+  }
+
+  const currentSquares = studyDrawResultMarkerEls
+    .filter(marker => marker && marker.isConnected && marker.dataset.positionFen === positionFen)
+    .map(marker => marker.dataset.targetSquare)
+    .sort();
+  const expectedSquares = kings.map(king => king.square).sort();
+  if (currentSquares.length === 2 &&
+      currentSquares[0] === expectedSquares[0] &&
+      currentSquares[1] === expectedSquares[1]) {
+    // Both king bubbles are already present for this final position.
+    // Do not replay the board animation and never animate the notation badge.
+    return;
+  }
+
+  clearStudyDrawResultMarkers();
+
+  const colorProbe = document.createElement("span");
+  colorProbe.className = studyAnnotations.equal.class;
+  colorProbe.style.position = "absolute";
+  colorProbe.style.visibility = "hidden";
+  colorProbe.style.pointerEvents = "none";
+  document.body.appendChild(colorProbe);
+  const nagColor = getComputedStyle(colorProbe).color || "#ff7ab8";
+  colorProbe.remove();
+
+  // Board-only automatic result label. This is a copy of the Equal NAG
+  // definition, not a mutation: the large in-square animation is "=" and
+  // the early white label pill says "Draw". The final corner badge is also
+  // the normal pink Equal (=) marker. Manual Equal remains "=" / "Equal".
+  const drawResultBoardAnnotation = {
+    ...studyAnnotations.equal,
+    symbol: "=",
+    label: "Draw"
+  };
+
+  kings.forEach(king => {
+    const squareEl = boardElement.querySelector(".square-" + king.square);
+    if (!squareEl) return;
+
+    const marker = document.createElement("div");
+    marker.className = "study-move-marker anno-equal study-draw-result-marker";
+    marker.dataset.annotation = "equal";
+    marker.dataset.positionFen = positionFen;
+    marker.dataset.targetSquare = king.square;
+    marker.dataset.drawResultAuto = "true";
+    // Final state is the same compact white Equal (=) pill used for the
+    // ordinary Equal classification. The centre animation alone says Draw.
+    marker.textContent = studyAnnotations.equal.symbol;
+    marker.title = "Game result: Draw";
+    marker.setAttribute("aria-label", "Game result: Draw; Equal annotation");
+    // Match the existing manual Equal NAG marker exactly: pink filled circle,
+    // white '=' glyph, same 36px footprint, offset, weight and shadow.
+    // Only its appearance timing is different: the shared reveal delays it
+    // until the large centre "Draw" animation has fully disappeared.
+    marker.style.background = nagColor;
+    marker.style.color = "#ffffff";
+    marker.style.cssText += `
+      position: absolute;
+      top: 0;
+      right: 0;
+      transform: translate(40%, -40%);
+      width: 36px;
+      height: 36px;
+      border-radius: 50%;
+      font-weight: 900;
+      font-size: 22px;
+      line-height: 34px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      pointer-events: none;
+      box-shadow: 0 0 3px rgba(0,0,0,0.6);
+      z-index: 999;
+    `;
+
+    if (typeof window.playOlympusAnnotationReveal === "function") {
+      // Same 1.5-second Study board reveal on both kings: early Draw label,
+      // large in-square Equal symbol, then the final Equal corner badge.
+      // The notation Equal sign remains static.
+      window.playOlympusAnnotationReveal(
+        squareEl,
+        drawResultBoardAnnotation,
+        nagColor,
+        marker,
+        "study-draw-result-" + king.side,
+        {
+          parallel: true,
+          scopeTarget: boardElement,
+          drawResultSequence: true
+        }
+      );
+    } else {
+      const layer = typeof window.createOlympusStudyDrawResultSquareLayer === "function"
+        ? window.createOlympusStudyDrawResultSquareLayer(squareEl, king.side)
+        : null;
+      if (layer) layer.appendChild(marker);
+      else { squareEl.style.position = "relative"; squareEl.appendChild(marker); }
+    }
+
+    studyDrawResultMarkerEls.push(marker);
+
+    if (window.OlympusAnnotationFade) {
+      window.OlympusAnnotationFade.schedule(
+        "study",
+        marker,
+        window.OlympusAnnotationFade.revealDurationMs()
+      );
+    }
+  });
+}
+
+function clearStudyMoveMarker(force = false, options = null) {
+  const preserveResultMarkers = !!(options && options.preserveResultMarkers === true);
 
   // Invalidate any delayed marker render from the previous position.
   studyMoveMarkerRenderToken++;
@@ -159126,7 +160168,10 @@ function clearStudyMoveMarker(force = false) {
     studyBoardElement &&
     typeof window.cancelOlympusAnnotationReveal === "function"
   ) {
-    window.cancelOlympusAnnotationReveal(studyBoardElement);
+    window.cancelOlympusAnnotationReveal(
+      studyBoardElement,
+      preserveResultMarkers ? { preserveResultLayers: true } : null
+    );
   }
 
   if (studyBoardElement) {
@@ -159135,6 +160180,7 @@ function clearStudyMoveMarker(force = false) {
       .forEach(el => el.remove());
   }
 
+  if (!preserveResultMarkers) clearStudyDrawResultMarkers();
   studyMoveMarkerEl = null;
 }
 
@@ -159163,18 +160209,25 @@ function showStudyMoveMarker(node) {
     studyMoveMarkerEl.dataset.positionFen === String(node.fen || "") &&
     studyMoveMarkerEl.dataset.targetSquare === String(node.move.to || "") &&
     currentStudyBoard && currentStudyBoard.contains(studyMoveMarkerEl)
-  ) return;
+  ) {
+    renderStudyDrawResultMarkers(node);
+    return;
+  }
 
-  // Remove the previous visual only when its move/annotation actually changed,
-  // the bubble was disabled, or the current target no longer has a marker.
-  clearStudyMoveMarker();
+  // Refreshing an auto/manual move NAG on the same displayed position must
+  // not remove the higher-priority PGN end-result king badges. Real navigation
+  // still calls clearStudyMoveMarker() with the default full-cleanup behaviour.
+  clearStudyMoveMarker(false, { preserveResultMarkers: true });
 
   if (
     !studyNagBubbleEnabled ||
     !node ||
     !node.move ||
     !node.annotation
-  ) return;
+  ) {
+    renderStudyDrawResultMarkers(node);
+    return;
+  }
 
   const renderToken = studyMoveMarkerRenderToken;
 
@@ -159191,7 +160244,10 @@ function showStudyMoveMarker(node) {
     ) return;
 
     const anno = studyAnnotations[node.annotation];
-    if (!anno) return;
+    if (!anno) {
+      renderStudyDrawResultMarkers(node);
+      return;
+    }
 
     const cssClass = anno.class;
     const square = node.move.to;
@@ -159248,7 +160304,9 @@ function showStudyMoveMarker(node) {
       squareEl,
       anno,
       nagColor,
-      marker
+      marker,
+      "",
+      { preserveResultLayers: true }
     );
 
     studyMoveMarkerEl = marker;
@@ -159260,6 +160318,11 @@ function showStudyMoveMarker(node) {
         window.OlympusAnnotationFade.revealDurationMs()
       );
     }
+
+    // Add the automatic PGN-result marker layers AFTER the standard move NAG
+    // reveal has created its portal. This lets both kings show simultaneously
+    // without changing the existing one-move annotation animation.
+    renderStudyDrawResultMarkers(node);
 
   }, 120);
 
@@ -242264,25 +243327,509 @@ window.lpLiveAnnoContext = false;
 window.lpLiveCurrentTarget = null;
 window.lpLiveAnnotationTargets = {};
 const LivePuzzle = (() => {
+// =====================================================
+// LIVE CLASSROOM — AUTOMATIC GAME-RESULT KING BADGES
+// Isolated from Study result state. Uses the current classroom PGN,
+// final mainline FEN and the existing shared NAG reveal animation.
+// The teacher broadcasts only the result descriptor; each student
+// renders it on their own #lpBoard using their local board squares.
+// =====================================================
+let lpLiveGameResultMarkerEls = [];
+let lpLiveGameResultState = null;
+let lpLiveRemoteResultBubbleEnabled = true;
+
+function lpLiveSendGameResultMarkerEvent(payload) {
+  // Result badges use the same room-wide moves channel as ordinary classroom
+  // move annotations. They must reach students even when the optional shared-
+  // analysis mode is off; this is the teacher's live classroom board result.
+  if (!isAdmin || !movesChannel || !payload || !roomCode) return;
+  try {
+    const message = { ...(payload || {}), roomCode: roomCode || null };
+    const pending = movesChannel.send({
+      type: "broadcast",
+      event: "live_game_result_marker",
+      payload: message
+    });
+    if (pending && typeof pending.catch === "function") {
+      pending.catch(error => console.warn("Live Classroom result marker sync failed:", error));
+    }
+  } catch (error) {
+    console.warn("Live Classroom result marker sync failed:", error);
+  }
+}
+
+function lpClearLiveClassroomGameResultMarkers({ broadcast = false, preserveState = false } = {}) {
+  lpLiveGameResultMarkerEls.forEach(marker => {
+    try { marker.remove(); } catch (_) {}
+  });
+  lpLiveGameResultMarkerEls = [];
+
+  const wrapper = document.getElementById("lpBoardWrapper");
+  if (wrapper) {
+    wrapper.querySelectorAll(".olympus-live-result-square").forEach(layer => layer.remove());
+    wrapper.querySelectorAll('.olympus-board-annotation-overlay[data-board-id="lpBoard"] .olympus-anno-reveal[data-target-id^="live-"]').forEach(el => el.remove());
+  }
+  const boardEl = document.getElementById("lpBoard");
+  if (boardEl) {
+    boardEl.querySelectorAll(".lp-live-result-marker").forEach(marker => marker.remove());
+  }
+
+  const previousState = lpLiveGameResultState;
+  if (!preserveState) lpLiveGameResultState = null;
+  if (broadcast && isAdmin && previousState) {
+    lpLiveSendGameResultMarkerEvent({ action: "clear" });
+  }
+  return previousState;
+}
+
+function lpLiveFenPositionKey(fen) {
+  return String(fen || "").trim().split(/\s+/).slice(0, 4).join(" ");
+}
+
+// A student may receive the final result event just before the ordinary
+// final-move NAG event. Preserve the result layer only when the incoming move
+// annotation carries the exact same complete FEN as the result descriptor.
+// Comparing the complete FEN (including move counters) prevents a repeated
+// position earlier in the game from retaining a stale end badge.
+function lpLiveIncomingAnnotationMatchesResult(data) {
+  const state = lpLiveGameResultState;
+  if (!state || state.action !== "show" || !data) return false;
+  const incomingFen = String(data.fen || "").trim();
+  const resultFen = String(state.fen || "").trim();
+  if (!incomingFen || !resultFen || incomingFen !== resultFen) return false;
+  if (data.roomCode && String(data.roomCode) !== String(roomCode)) return false;
+  return true;
+}
+
+function lpLiveGetKingSquaresFromFen(fen) {
+  const placement = String(fen || "").trim().split(/\s+/)[0];
+  const ranks = placement.split("/");
+  if (ranks.length !== 8) return [];
+  const files = "abcdefgh";
+  const found = [];
+  for (let row = 0; row < 8; row++) {
+    let file = 0;
+    for (const symbol of ranks[row]) {
+      if (/^[1-8]$/.test(symbol)) {
+        file += Number(symbol);
+        continue;
+      }
+      if (symbol === "K" || symbol === "k") {
+        found.push({ side: symbol === "K" ? "white" : "black", square: files[file] + String(8 - row) });
+      }
+      file++;
+    }
+  }
+  return found;
+}
+
+function lpLiveIsFenCheckmate(fen) {
+  try {
+    if (typeof Chess !== "function" || !String(fen || "").trim()) return null;
+    const probe = new Chess();
+    const loaded = probe.load(String(fen));
+    if (loaded === false) return null;
+    if (typeof probe.in_checkmate === "function") return !!probe.in_checkmate();
+    if (typeof probe.isCheckmate === "function") return !!probe.isCheckmate();
+    return null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function lpLiveGetCurrentPgnResultContext() {
+  try {
+    const pgn = Array.isArray(puzzles) ? String(puzzles[currentIndex] || "") : "";
+    if (!pgn.trim()) return null;
+
+    const parsed = new Chess();
+    const loaded = parsed.load_pgn(pgn);
+    if (loaded === false) return null;
+
+    const header = typeof parsed.header === "function" ? (parsed.header() || {}) : {};
+    let result = String(header.Result || "").trim();
+    if (!result) {
+      const headerResult = /^[\t ]*\[Result\s+"([^"\r\n]+)"\s*\]/im.exec(pgn);
+      if (headerResult) result = headerResult[1].trim();
+    }
+    if (!result) {
+      let moveText = pgn.replace(/^[\t ]*\[[^\]\r\n]*\][\t ]*$/gm, " ").replace(/\{[^}]*\}/g, " ");
+      let previous;
+      do {
+        previous = moveText;
+        moveText = moveText.replace(/\([^()]*\)/g, " ");
+      } while (moveText !== previous);
+      const terminal = /(?:^|\s)(1\/2-1\/2|1-0|0-1|\*)\s*$/.exec(moveText);
+      if (terminal) result = terminal[1];
+    }
+
+    const moves = parsed.history({ verbose: true }) || [];
+    return {
+      pgn,
+      result,
+      moves,
+      finalFen: parsed.fen(),
+      chapterIndex: currentIndex
+    };
+  } catch (error) {
+    console.warn("Live Classroom PGN result detection failed:", error);
+    return null;
+  }
+}
+
+function lpLiveIsCurrentTargetAtPgnEnd(target, context) {
+  if (!target || !context || !context.moves.length) return false;
+  if (lpLiveFenPositionKey(target.fen) !== lpLiveFenPositionKey(context.finalFen)) return false;
+
+  if (target.mode === "puzzle") {
+    return Number(target.moveIndex) === context.moves.length - 1;
+  }
+
+  if (target.mode === "analysis") {
+    const targetId = String(target.targetId || "");
+    if (!targetId.startsWith("analysis:")) return false;
+    const nodeId = targetId.slice("analysis:".length);
+    const node = analysisNodeMap && analysisNodeMap[nodeId];
+    if (!node || node.children.length || Number(node.ply) !== context.moves.length) return false;
+
+    // Only the mainline tip is eligible. A side variation must not inherit
+    // the PGN's recorded result just because it reaches a similar position.
+    let tip = analysisTree || null;
+    let guard = 0;
+    while (tip && tip.children && tip.children.length && guard++ < 10000) {
+      const nextId = tip.mainChildId || tip.children[0];
+      tip = analysisNodeMap[nextId] || null;
+    }
+    return !!tip && tip.id === node.id;
+  }
+
+  return false;
+}
+
+function lpLiveBuildGameResultDescriptor(target) {
+  if (!target) return null;
+
+  // Always inspect the actual displayed classroom position first. Manual
+  // shared-analysis moves can end in checkmate even when the loaded source PGN
+  // has no Result tag or its mainline does not contain the manually-added move.
+  const targetFen = String(target.fen || (
+    target.mode === "analysis" && analysisGame && typeof analysisGame.fen === "function"
+      ? analysisGame.fen()
+      : game && typeof game.fen === "function" ? game.fen() : ""
+  ) || "").trim();
+  if (!targetFen) return null;
+
+  const context = lpLiveGetCurrentPgnResultContext();
+  const isAtRecordedPgnEnd = !!(
+    context && lpLiveIsCurrentTargetAtPgnEnd(target, context)
+  );
+  const recordedResult = isAtRecordedPgnEnd ? String(context.result || "").trim() : "";
+  const checkmate = lpLiveIsFenCheckmate(targetFen);
+
+  // A PGN explicitly recorded as a draw remains authoritative at its actual
+  // recorded mainline end. Otherwise a verified checkmated FEN is sufficient
+  // evidence for Mate, including manual admin/student moves in shared analysis.
+  if (isAtRecordedPgnEnd && recordedResult === "1/2-1/2") {
+    return {
+      action: "show",
+      type: "draw",
+      result: recordedResult,
+      fen: targetFen,
+      losingSide: null,
+      chapterIndex: context.chapterIndex,
+      bubbleEnabled: true,
+      roomCode: roomCode || null,
+      source: "pgn"
+    };
+  }
+
+  if (checkmate === true) {
+    const turn = String(targetFen).split(/\s+/)[1] || "";
+    const losingSide = turn === "w" ? "white" : turn === "b" ? "black" : null;
+    if (!losingSide) return null;
+
+    return {
+      action: "show",
+      type: "mate",
+      result: recordedResult || (isAtRecordedPgnEnd ? "*" : "manual"),
+      fen: targetFen,
+      losingSide,
+      chapterIndex: context ? context.chapterIndex : currentIndex,
+      bubbleEnabled: true,
+      roomCode: roomCode || null,
+      source: isAtRecordedPgnEnd ? "pgn" : "manual"
+    };
+  }
+
+  // Draw and resignation are result-tag outcomes, not engine guesses. Keep
+  // these restricted to the recorded PGN mainline end as before.
+  if (!isAtRecordedPgnEnd) return null;
+
+  const result = recordedResult;
+  let type = null;
+  let losingSide = null;
+
+  if (result === "1-0" || result === "0-1") {
+    losingSide = result === "1-0" ? "black" : "white";
+    if (checkmate === false) {
+      type = "resign";
+    } else {
+      // Unknown/invalid FEN must not be guessed as resignation.
+      return null;
+    }
+  }
+
+  if (!type || (losingSide !== "white" && losingSide !== "black")) return null;
+
+  return {
+    action: "show",
+    type,
+    result,
+    fen: targetFen || context.finalFen,
+    losingSide,
+    chapterIndex: context.chapterIndex,
+    bubbleEnabled: true,
+    roomCode: roomCode || null,
+    source: "pgn"
+  };
+}
+
+function lpLiveRenderGameResultMarkers(descriptor, { broadcast = false } = {}) {
+  if (!descriptor || descriptor.action === "clear") {
+    lpClearLiveClassroomGameResultMarkers();
+    return false;
+  }
+
+  const boardEl = document.getElementById("lpBoard");
+  const fen = String(descriptor.fen || "");
+  if (!boardEl || !fen) return false;
+
+  // Preserve the result descriptor for a student reconnect / local bubble toggle,
+  // but render only when both the teacher and local classroom bubble settings allow it.
+  const previousResultState = lpLiveGameResultState;
+  lpLiveGameResultState = {
+    action: "show",
+    type: descriptor.type,
+    result: descriptor.result || "*",
+    fen,
+    losingSide: descriptor.losingSide || null,
+    chapterIndex: descriptor.chapterIndex ?? currentIndex,
+    bubbleEnabled: descriptor.bubbleEnabled !== false,
+    roomCode: roomCode || null
+  };
+
+  // The teacher's classroom Annotation bubble preference is authoritative
+  // for the shared student board. A student's local engine-drawer preference
+  // must not hide a result badge that the teacher has chosen to share.
+  const localBubbleEnabled = isAdmin
+    ? (typeof lpSfAnnotationBubbleEnabled === "undefined" || lpSfAnnotationBubbleEnabled !== false)
+    : true;
+  // The teacher's Annotation bubble preference controls result badges for all
+  // connected students, independently of the optional shared-analysis mode.
+  const remoteBubbleEnabled = isAdmin || lpLiveRemoteResultBubbleEnabled !== false;
+  if (!localBubbleEnabled || !remoteBubbleEnabled || descriptor.bubbleEnabled === false) {
+    lpClearLiveClassroomGameResultMarkers({ preserveState: true });
+    if (broadcast && isAdmin) {
+      lpLiveSendGameResultMarkerEvent({ action: "clear" });
+    }
+    return false;
+  }
+
+  const kings = lpLiveGetKingSquaresFromFen(fen);
+  let targets = [];
+  if (descriptor.type === "draw") {
+    const whiteKing = kings.find(king => king.side === "white");
+    const blackKing = kings.find(king => king.side === "black");
+    if (whiteKing && blackKing) targets = [whiteKing, blackKing];
+  } else if (descriptor.type === "resign" || descriptor.type === "mate") {
+    const loser = kings.find(king => king.side === descriptor.losingSide);
+    if (loser) targets = [loser];
+  }
+  if (!targets.length) return false;
+
+  const sameState = lpLiveGameResultMarkerEls.length === targets.length &&
+    previousResultState && previousResultState.type === descriptor.type &&
+    lpLiveFenPositionKey(previousResultState.fen) === lpLiveFenPositionKey(fen) &&
+    previousResultState.losingSide === (descriptor.losingSide || null) &&
+    lpLiveGameResultMarkerEls.every(marker => marker && marker.isConnected);
+  if (sameState) return true;
+
+  lpClearLiveClassroomGameResultMarkers({ preserveState: true });
+  // Restore the descriptor after the visual-only cleanup.
+  lpLiveGameResultState = {
+    action: "show",
+    type: descriptor.type,
+    result: descriptor.result || "*",
+    fen,
+    losingSide: descriptor.losingSide || null,
+    chapterIndex: descriptor.chapterIndex ?? currentIndex,
+    bubbleEnabled: descriptor.bubbleEnabled !== false,
+    roomCode: roomCode || null
+  };
+
+  const isDraw = descriptor.type === "draw";
+  const isMate = descriptor.type === "mate";
+  const annotation = isDraw
+    ? { ...studyAnnotations.equal, symbol: "=", label: "Draw" }
+    : isMate
+      ? { symbol: "#", label: "Mate", class: "anno-blunder", animationFontSize: "clamp(42px, 7vw, 76px)" }
+      : { symbol: "⚑", label: "Resign", class: "anno-blunder", animationFontSize: "clamp(42px, 7vw, 76px)" };
+
+  const colorProbe = document.createElement("span");
+  colorProbe.className = isDraw ? studyAnnotations.equal.class : "anno-blunder";
+  colorProbe.style.position = "absolute";
+  colorProbe.style.visibility = "hidden";
+  colorProbe.style.pointerEvents = "none";
+  document.body.appendChild(colorProbe);
+  const nagColor = getComputedStyle(colorProbe).color || (isDraw ? "#ff7ab8" : "#ff1744");
+  colorProbe.remove();
+
+  targets.forEach(king => {
+    const squareEl = boardEl.querySelector(".square-" + king.square);
+    if (!squareEl) return;
+
+    const marker = document.createElement("div");
+    marker.className = "lp-live-anno-marker lp-live-result-marker " + (annotation.class || "anno-equal");
+    marker.dataset.targetId = "live-" + (isDraw ? "draw" : isMate ? "mate" : "resign") + "-result-" + king.side;
+    marker.dataset.annotation = isDraw ? "equal" : isMate ? "checkmate-result" : "resign-result";
+    marker.dataset.liveGameResultAuto = "true";
+    marker.dataset.resultType = descriptor.type;
+    marker.dataset.positionFen = fen;
+    marker.dataset.targetSquare = king.square;
+    marker.dataset.losingSide = descriptor.losingSide || "both";
+    marker.textContent = isDraw ? studyAnnotations.equal.symbol : isMate ? "#" : "⚑";
+    marker.title = descriptor.type === "draw" ? "Game result: Draw" : descriptor.type === "mate" ? "Game result: Checkmate" : "Game result: Resignation / decisive non-checkmate";
+    marker.setAttribute("aria-label", marker.title);
+    marker.style.cssText = `
+      position:absolute; top:0; right:0; transform:translate(40%, -40%);
+      width:36px; height:36px; border-radius:50%; background:${nagColor}; color:#ffffff;
+      font-weight:900; font-size:22px; line-height:34px; display:flex;
+      align-items:center; justify-content:center; text-align:center;
+      pointer-events:none; box-shadow:0 0 3px rgba(0,0,0,0.6);
+      z-index:999;
+    `;
+
+    const targetId = marker.dataset.targetId;
+    if (typeof window.playOlympusAnnotationReveal === "function") {
+      window.playOlympusAnnotationReveal(
+        squareEl,
+        annotation,
+        nagColor,
+        marker,
+        targetId,
+        {
+          parallel: true,
+          scopeTarget: boardEl,
+          drawResultSequence: isDraw
+        }
+      );
+    } else {
+      const layer = typeof window.createOlympusLiveClassroomResultSquareLayer === "function"
+        ? window.createOlympusLiveClassroomResultSquareLayer(squareEl, targetId.replace(/^live-(?:draw|resign|mate)-result-/, ""))
+        : null;
+      if (layer) layer.appendChild(marker);
+      else { squareEl.style.position = "relative"; squareEl.appendChild(marker); }
+    }
+
+    lpLiveGameResultMarkerEls.push(marker);
+    if (window.OlympusAnnotationFade) {
+      window.OlympusAnnotationFade.schedule(
+        "live",
+        marker,
+        window.OlympusAnnotationFade.revealDurationMs()
+      );
+    }
+  });
+
+  if (broadcast && isAdmin) {
+    lpLiveSendGameResultMarkerEvent(lpLiveGameResultState);
+  }
+  return lpLiveGameResultMarkerEls.length > 0;
+}
+
+function lpRefreshLiveClassroomGameResultForCurrentPosition({ broadcast = true } = {}) {
+  if (!isAdmin) return null;
+  const target = window.lpLiveCurrentTarget;
+  const descriptor = lpLiveBuildGameResultDescriptor(target);
+  if (!descriptor) {
+    lpClearLiveClassroomGameResultMarkers({ broadcast });
+    return null;
+  }
+  descriptor.bubbleEnabled = typeof lpSfAnnotationBubbleEnabled === "undefined" || lpSfAnnotationBubbleEnabled !== false;
+  if (!descriptor.bubbleEnabled) {
+    lpClearLiveClassroomGameResultMarkers({ preserveState: true });
+    if (broadcast) lpLiveSendGameResultMarkerEvent({ action: "clear" });
+    return descriptor;
+  }
+  lpLiveRenderGameResultMarkers(descriptor, { broadcast });
+  return descriptor;
+}
+
+function lpOnLiveResultBubblePreferenceChanged(enabled) {
+  const value = !!enabled;
+  if (isAdmin) {
+    if (movesChannel) {
+      try {
+        movesChannel.send({
+          type: "broadcast",
+          event: "live_result_bubble_visibility",
+          payload: { enabled: value, roomCode: roomCode || null }
+        });
+      } catch (error) {
+        console.warn("Live Classroom result-bubble preference sync failed:", error);
+      }
+    }
+    if (value) lpRefreshLiveClassroomGameResultForCurrentPosition({ broadcast: true });
+    else lpClearLiveClassroomGameResultMarkers({ preserveState: true });
+  } else {
+    if (value && lpLiveGameResultState) {
+      lpLiveRenderGameResultMarkers(lpLiveGameResultState, { broadcast: false });
+    } else if (!value) {
+      lpClearLiveClassroomGameResultMarkers({ preserveState: true });
+    }
+  }
+}
+
+// Narrow hooks used by the existing Classroom engine drawer and channel sync.
+window.lpOnLiveResultBubblePreferenceChanged = lpOnLiveResultBubblePreferenceChanged;
+window.lpClearLiveClassroomGameResultMarkers = lpClearLiveClassroomGameResultMarkers;
+window.lpRefreshLiveClassroomGameResultForCurrentPosition = lpRefreshLiveClassroomGameResultForCurrentPosition;
+window.lpApplyRemoteLiveClassroomGameResult = function (data) {
+  if (!data || data.action === "clear") {
+    lpClearLiveClassroomGameResultMarkers();
+    return;
+  }
+  lpLiveRemoteResultBubbleEnabled = data.bubbleEnabled !== false;
+  lpLiveGameResultState = { ...data, action: "show" };
+  requestAnimationFrame(() => lpLiveRenderGameResultMarkers(lpLiveGameResultState, { broadcast: false }));
+};
+
 // Clear only the Live Classroom board's persistent annotation marker and
 // cancel the shared reveal animation before the displayed move changes.
-function lpClearLiveAnnotationVisuals(force = false) {
-  // A new displayed position always removes the previous bubble immediately.
-  // The timer controls visibility only while this position remains unchanged.
-  // Keep the force argument for compatibility with existing call sites.
+function lpClearLiveAnnotationVisuals(force = false, options = null) {
+  // Normal move-annotation refreshes may preserve the dedicated final-result
+  // layer. True navigation / room cleanup keeps the original full-clear path.
+  const preserveResultMarkers = !!(options && options.preserveResultMarkers === true);
   const liveBoard = document.getElementById("lpBoard");
 
   if (
     liveBoard &&
     typeof window.cancelOlympusAnnotationReveal === "function"
   ) {
-    window.cancelOlympusAnnotationReveal(liveBoard);
+    window.cancelOlympusAnnotationReveal(
+      liveBoard,
+      preserveResultMarkers ? { preserveResultLayers: true } : null
+    );
   }
   if (liveBoard) {
     liveBoard
-      .querySelectorAll(".lp-live-anno-marker, .olympus-anno-reveal")
+      .querySelectorAll(".lp-live-anno-marker:not(.lp-live-result-marker), .olympus-anno-reveal:not(.lp-live-result-marker)")
       .forEach(el => el.remove());
   }
+  // End-result overlays have their own wrapper-level portal. Keep both the
+  // DOM layer and descriptor alive only for an incoming event at the exact
+  // final FEN; actual position changes still clear and broadcast as before.
+  if (!preserveResultMarkers) lpClearLiveClassroomGameResultMarkers();
 }
 
 function lpSetLiveAnnotationTarget({
@@ -242316,12 +243863,24 @@ function lpSetLiveAnnotationTarget({
     (previousTarget.fen || null) === (fen || null)
   );
   const positionChanged = !nextTargetId || !sameDisplayedPosition;
+  const hadLiveGameResult = !!lpLiveGameResultState;
+  const preserveStudentFinalResult = !isAdmin && lpLiveIncomingAnnotationMatchesResult({
+    targetId: nextTargetId,
+    mode,
+    moveIndex,
+    fen
+  });
 
   // Manual moves, back/forward navigation, PGN/FEN loads and other target
-  // changes all clear the old bubble immediately, regardless of timer state.
-  // Repeated updates for the exact same position do not restart its timer.
+  // changes clear the previous result layer. A student-side sync event that
+  // still points at the exact final FEN is only a NAG refresh, not navigation.
   if (positionChanged) {
-    lpClearLiveAnnotationVisuals(true);
+    lpClearLiveAnnotationVisuals(true, {
+      preserveResultMarkers: preserveStudentFinalResult
+    });
+    if (isAdmin && hadLiveGameResult) {
+      lpLiveSendGameResultMarkerEvent({ action: "clear" });
+    }
   }
 
   if (
@@ -242430,6 +243989,14 @@ function lpSetLiveAnnotationTarget({
     fen
 
   };
+
+  // Evaluate only after a new displayed position. Repeated updates for the
+  // same target must not replay a result animation after its configured fade.
+  if (isAdmin && positionChanged) {
+    requestAnimationFrame(() => {
+      lpRefreshLiveClassroomGameResultForCurrentPosition({ broadcast: true });
+    });
+  }
 
 }
 // ==========================================
@@ -242918,6 +244485,15 @@ function loadPgnChapterToMainBoard(state) {
     }
   }
   previewIndex = state.moveIndex;
+
+  // Align the classroom result detector with the chapter's currently displayed
+  // move. At the final chapter move this enables PGN-result badges; earlier
+  // moves clear any previous chapter's result marker.
+  if (state.moveIndex > 0 && solutionMoves[state.moveIndex - 1]) {
+    lpSetLivePuzzleMoveTarget(state.moveIndex - 1, solutionMoves[state.moveIndex - 1], previewGame.fen());
+  } else {
+    lpSetLiveAnnotationTarget({ targetId: null, mode: "puzzle" });
+  }
 
   updatePuzzleCounter();
   setInitialOrientation();
@@ -258185,9 +259761,16 @@ function initLivePuzzleStockfish() {
     bubbleChk.onchange = () => {
       lpSfAnnotationBubbleEnabled = !!bubbleChk.checked;
       try { localStorage.setItem("olympusLiveAnnotationBubbleEnabled", lpSfAnnotationBubbleEnabled ? "true" : "false"); } catch (error) {}
-      // Rebuild only the current bubble. The annotation map, manual edits and
-      // broadcast classification remain untouched when visibility is toggled.
+      // Rebuild only the current move bubble; result badges have their own
+      // isolated visibility hook and are synced to students over movesChannel.
       try { reapplyAllLiveAnnotations(); } catch (error) {}
+      try {
+        if (typeof window.lpOnLiveResultBubblePreferenceChanged === "function") {
+          window.lpOnLiveResultBubblePreferenceChanged(lpSfAnnotationBubbleEnabled);
+        }
+      } catch (error) {
+        console.warn("Live result badge visibility update failed:", error);
+      }
     };
   }
   if (clearBtn) {
@@ -261476,6 +263059,13 @@ shareBtn.classList.toggle(
   "🌐 Analyis Sharing Started",
   false
 );
+      // Keep result badges aligned with the same shared-board permission and
+      // Annotation bubble preference as ordinary classroom annotations.
+      requestAnimationFrame(() => {
+        if (typeof lpOnLiveResultBubblePreferenceChanged === "function") {
+          lpOnLiveResultBubblePreferenceChanged(lpSfAnnotationBubbleEnabled);
+        }
+      });
 
       }
 
@@ -262703,7 +264293,8 @@ window.renderLiveMoveAnnotation = function(target) {
     anno,
     nagColor,
     marker,
-    targetId
+    targetId,
+    { preserveResultLayers: true }
   );
 
   if (window.OlympusAnnotationFade) {
@@ -262741,7 +264332,10 @@ function reapplyAllLiveAnnotations() {
   const liveBoardForReapply = document.getElementById("lpBoard");
   if (liveBoardForReapply) {
     if (typeof window.cancelOlympusAnnotationReveal === "function") {
-      window.cancelOlympusAnnotationReveal(liveBoardForReapply);
+      window.cancelOlympusAnnotationReveal(
+        liveBoardForReapply,
+        { preserveResultLayers: true }
+      );
     }
     liveBoardForReapply
       .querySelectorAll(".lp-live-anno-marker, .olympus-anno-reveal")
@@ -263207,9 +264801,16 @@ function lpClearAdminLiveAnnotationFromBoardClick(boardEl) {
 
   const annotationVisualRoot =
     document.getElementById("lpBoardWrapper") || boardEl;
-  const visibleMarker = annotationVisualRoot.querySelector(
+  const isOrdinaryLiveAnnotationVisual = (element) => {
+    if (!element) return false;
+    if (element.classList && element.classList.contains("lp-live-result-marker")) return false;
+    const visualTargetId = String(element.dataset && element.dataset.targetId || "");
+    if (/^live-(?:draw|resign|mate)-result-(?:white|black)$/.test(visualTargetId)) return false;
+    return true;
+  };
+  const visibleMarker = Array.from(annotationVisualRoot.querySelectorAll(
     ".lp-live-anno-marker[data-target-id], .olympus-anno-reveal[data-target-id]"
-  );
+  )).find(isOrdinaryLiveAnnotationVisual) || null;
 
   const currentTarget = window.lpLiveCurrentTarget;
   const targetId =
@@ -263217,9 +264818,9 @@ function lpClearAdminLiveAnnotationFromBoardClick(boardEl) {
     currentTarget?.targetId ||
     null;
 
-  const hasVisibleAnnotation = !!annotationVisualRoot.querySelector(
+  const hasVisibleAnnotation = Array.from(annotationVisualRoot.querySelectorAll(
     ".lp-live-anno-marker, .olympus-anno-reveal"
-  );
+  )).some(isOrdinaryLiveAnnotationVisual);
 
   const hasStoredAnnotation = !!(
     targetId &&
@@ -263247,7 +264848,10 @@ function lpClearAdminLiveAnnotationFromBoardClick(boardEl) {
   // Cancel only the Live Classroom board's reveal animation, then remove
   // its marker/reveal nodes. No Study or other board is touched.
   if (typeof window.cancelOlympusAnnotationReveal === "function") {
-    window.cancelOlympusAnnotationReveal(boardEl);
+    window.cancelOlympusAnnotationReveal(
+      boardEl,
+      { preserveResultLayers: true }
+    );
   }
   boardEl
     .querySelectorAll(".lp-live-anno-marker, .olympus-anno-reveal")
@@ -267088,6 +268692,12 @@ if (allowStudentAnalysisView) {
 
 }
 
+  // When sharing is enabled, synchronize the teacher's current Annotation
+  // bubble preference and any result already present at the selected end position.
+  if (allowStudentAnalysisView && isAdmin && typeof lpOnLiveResultBubblePreferenceChanged === "function") {
+    requestAnimationFrame(() => lpOnLiveResultBubblePreferenceChanged(lpSfAnnotationBubbleEnabled));
+  }
+
 }
 
 function onDragStart(source, piece) {
@@ -270103,6 +271713,40 @@ if (payload.event === "class_gallery_pan") {
       return;
     }
 
+    // Teacher-controlled visibility for automatic game-result king badges.
+    // This is separate from the per-student local NAG preference.
+    if (payload.event === "live_result_bubble_visibility") {
+      if (isAdmin) return;
+      const visibility = payload.payload || {};
+      if (visibility.roomCode && String(visibility.roomCode) !== String(roomCode)) return;
+      lpLiveRemoteResultBubbleEnabled = visibility.enabled !== false;
+      if (!lpLiveRemoteResultBubbleEnabled) {
+        lpClearLiveClassroomGameResultMarkers({ preserveState: true });
+      } else if (lpLiveGameResultState) {
+        lpLiveRenderGameResultMarkers(lpLiveGameResultState, { broadcast: false });
+      }
+      return;
+    }
+
+    // Automatic draw / resignation / checkmate marker state from the teacher.
+    // This follows the regular classroom moves channel, not the optional shared-
+    // analysis toggle. Students render the same animation locally on #lpBoard.
+    if (payload.event === "live_game_result_marker") {
+      if (isAdmin) return;
+      const resultData = payload.payload || {};
+      if (resultData.roomCode && String(resultData.roomCode) !== String(roomCode)) return;
+      if (resultData.action === "clear") {
+        lpClearLiveClassroomGameResultMarkers();
+        return;
+      }
+      lpLiveRemoteResultBubbleEnabled = resultData.bubbleEnabled !== false;
+      lpLiveGameResultState = { ...resultData, action: "show" };
+      requestAnimationFrame(() => {
+        lpLiveRenderGameResultMarkers(lpLiveGameResultState, { broadcast: false });
+      });
+      return;
+    }
+
     // Admin's Live annotation fade preference is shared with connected students.
     if (payload.event === "annotation_fade_settings") {
       if (isAdmin) return;
@@ -270145,7 +271789,10 @@ if (
   const receiverCurrentTargetId =
     window.lpLiveCurrentTarget?.targetId || null;
   if (receiverCurrentTargetId !== targetId) {
-    lpClearLiveAnnotationVisuals(true);
+    const keepFinalResultBadge = lpLiveIncomingAnnotationMatchesResult(data);
+    lpClearLiveAnnotationVisuals(true, {
+      preserveResultMarkers: keepFinalResultBadge
+    });
   }
 
   // Null updates remove the old target's bubble immediately on every client.
@@ -272353,6 +274000,8 @@ if (
   const data = payload.payload;
   if (!data || !data.fen) return;
 
+  lpClearLiveClassroomGameResultMarkers();
+  lpLiveRemoteResultBubbleEnabled = true;
   lpPuzzleCancelled = false;
   lpPuzzleSessionToken++;
   allowStudentAnalysisView = true;
@@ -272673,8 +274322,9 @@ if (
   // 🔥 ADMIN IGNORE
   if (isAdmin) return;
 
-  allowStudentAnalysisView =
-    false;
+  allowStudentAnalysisView = false;
+  lpLiveRemoteResultBubbleEnabled = false;
+  lpClearLiveClassroomGameResultMarkers();
 
   isAnalysisMode = false;
 
@@ -272802,6 +274452,7 @@ if (
     moveData
   } = payload.payload;
 
+  lpClearLiveClassroomGameResultMarkers();
   game.load(fen);
 
   board.orientation(
@@ -272910,7 +274561,9 @@ lpLiveLastMove,
 
 annotationFadeSettings: window.OlympusAnnotationFade
   ? window.OlympusAnnotationFade.get("live")
-  : { enabled: false, seconds: 5 }
+  : { enabled: false, seconds: 5 },
+  liveResultBubbleEnabled: !!allowStudentAnalysisView && (typeof lpSfAnnotationBubbleEnabled === "undefined" ? true : !!lpSfAnnotationBubbleEnabled),
+  liveResultState: allowStudentAnalysisView && lpLiveGameResultState ? { ...lpLiveGameResultState } : null
 }
 
   });
@@ -273125,6 +274778,17 @@ if (
     );
 
     updateBoardCoordinates();
+  }
+
+  // Restore the teacher's result-bubble preference and any active final-game
+  // marker for students who joined/reconnected after the result was reached.
+  lpLiveRemoteResultBubbleEnabled = data.liveResultBubbleEnabled !== false;
+  lpClearLiveClassroomGameResultMarkers();
+  if (allowStudentAnalysisView && data.liveResultState && data.liveResultBubbleEnabled !== false) {
+    lpLiveGameResultState = { ...data.liveResultState, action: "show" };
+    requestAnimationFrame(() => {
+      lpLiveRenderGameResultMarkers(lpLiveGameResultState, { broadcast: false });
+    });
   }
 
   // ================= TIMER =================
@@ -273382,6 +275046,8 @@ if (
     payload.payload || {};
 
   if (!data.fen) return;
+
+  lpClearLiveClassroomGameResultMarkers();
 
   // A valid admin-shared analysis position starts a new editable analysis session.
   lpPuzzleCancelled = false;
